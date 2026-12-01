@@ -149,6 +149,9 @@ type GenerateOptions struct {
 	SourceURL   string
 	Overrides   overrides
 	OverridesAt string
+	// DeclaredWindows is what the patch on disk already declares, keyed
+	// "<provider>/<model>". A regeneration never raises one of these.
+	DeclaredWindows map[string]int
 }
 
 // effortNames is the display name for an effort id. The listing gives ids only;
@@ -282,7 +285,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 			key := providerID + "/" + model.ID
 			modelOverride := opts.Overrides.Models[key]
 
-			window, note := windowFor(model, modelOverride, cap)
+			window, note := windowFor(model, modelOverride, cap, opts.DeclaredWindows[key])
 			maxTokens := model.MaxTokens
 			if modelOverride.MaxTokens > 0 {
 				maxTokens = modelOverride.MaxTokens
@@ -326,7 +329,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 // The rule is: an override wins; otherwise the advertised value is capped. A
 // route that advertises nothing gets the cap, because the catalog needs some
 // number and dsh-go's own assumption for an undeclared window is exactly this.
-func windowFor(model remoteModel, modelOverride override, cap int) (int, string) {
+func windowFor(model remoteModel, modelOverride override, cap, declared int) (int, string) {
 	advertised := model.ContextWindow
 	advertisedText := "none"
 	if advertised > 0 {
@@ -338,6 +341,19 @@ func windowFor(model remoteModel, modelOverride override, cap int) (int, string)
 			note += " (" + modelOverride.Reason + ")"
 		}
 		return modelOverride.ContextWindow, note
+	}
+	// A value the patch already declares is never raised by a regeneration.
+	// The number is what compaction sizes itself against, and it was chosen
+	// against measurements (see the opencode entry: 30000, after a 203k request
+	// was rejected). Leaving it to "someone remembers to write an override" is
+	// how a sync silently turned 30000 into 128000.
+	//
+	// The note only mentions inheritance when inheritance actually decided
+	// something. A file that already holds what the rule would write must keep
+	// its wording, or every regeneration rewrites the same numbers with a
+	// different comment and --check can never pass.
+	if declared > 0 && declared != ruleWindow(model, cap) {
+		return declared, fmt.Sprintf("advertised: %s; applied: %d (kept from the previous patch)", advertisedText, declared)
 	}
 	if advertised > 0 && advertised <= cap {
 		return advertised, fmt.Sprintf("advertised: %d; applied: %d", advertised, advertised)
@@ -471,9 +487,10 @@ func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 		return SyncResult{}, err
 	}
 	rendered, err := Generate(models, GenerateOptions{
-		SourceURL:   opts.SourceURL,
-		Overrides:   value,
-		OverridesAt: opts.OverridesPath,
+		SourceURL:       opts.SourceURL,
+		Overrides:       value,
+		OverridesAt:     opts.OverridesPath,
+		DeclaredWindows: declaredWindows(opts.OutPath),
 	})
 	if err != nil {
 		return SyncResult{}, err
@@ -525,4 +542,32 @@ func filepathDir(path string) string {
 		return "."
 	}
 	return path[:index]
+}
+
+// declaredWindows reads the windows the patch on disk already declares.
+//
+// A missing or unreadable patch is not an error: it means there is nothing to
+// preserve, and the first generation is exactly when there is not.
+func declaredWindows(path string) map[string]int {
+	catalog, err := LoadPatch(path)
+	if err != nil || catalog == nil {
+		return nil
+	}
+	out := map[string]int{}
+	for _, provider := range catalog.Providers {
+		for _, model := range provider.Models {
+			if model.ContextWindow > 0 {
+				out[provider.ID+"/"+model.ID] = model.ContextWindow
+			}
+		}
+	}
+	return out
+}
+
+// ruleWindow is the window the rules would choose with nothing carried over.
+func ruleWindow(model remoteModel, cap int) int {
+	if model.ContextWindow > 0 && model.ContextWindow <= cap {
+		return model.ContextWindow
+	}
+	return cap
 }

@@ -206,3 +206,103 @@ func TestGeneratedPatchLoads(t *testing.T) {
 		t.Fatalf("contextWindow = %d, want the capped 128000", route.ContextWindow)
 	}
 }
+
+// TestRegenerationNeverRaisesADeclaredWindow is the rule that stops a sync from
+// undoing a measured choice. The opencode route declares 30000 because a 203k
+// request was rejected on it; the listing says nothing for that route, so the
+// old cap rule would have written 128000 and quadrupled the compaction window.
+func TestRegenerationNeverRaisesADeclaredWindow(t *testing.T) {
+	models := []remoteModel{
+		remote("declared-small", "p", 0, "high"),
+		remote("declared-big", "p", 1000000, "high"),
+		remote("brand-new", "p", 0, "high"),
+	}
+	declared := map[string]int{
+		"p/declared-small": 30000,
+		// A declared value larger than the cap is still the declared value: the
+		// rule is "do not raise", not "quietly lower".
+		"p/declared-big": 200000,
+	}
+	out, err := Generate(models, GenerateOptions{
+		SourceURL:       "http://proxy",
+		Overrides:       overrides{Cap: 128000},
+		DeclaredWindows: declared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "applied: 30000 (kept from the previous patch)") {
+		t.Fatalf("the declared 30000 was not kept:\n%s", text)
+	}
+	if strings.Contains(text, "applied: 128000 (dsh-go's undeclared-window assumption)\n            contextWindow: 128000\n            reasoningEfforts:\n              low: Low\n              medium: Medium\n              high: High\n              xhigh: Xhigh\n              max: Max\n          - id: claude") {
+		t.Fatalf("a declared route was overwritten:\n%s", text)
+	}
+	// A model with nothing declared still falls back to the cap.
+	if !strings.Contains(text, "applied: 128000 (dsh-go's undeclared-window assumption)") {
+		t.Fatalf("the new route lost its fallback:\n%s", text)
+	}
+	// An override still wins over a declared value.
+	if !strings.Contains(text, "applied: 200000 (kept from the previous patch)") {
+		t.Fatalf("the declared large value was lowered or lost:\n%s", text)
+	}
+}
+
+// TestOverrideBeatsDeclared keeps the escape hatch: a measurement can move a
+// window, and that is the only thing allowed to.
+func TestOverrideBeatsDeclared(t *testing.T) {
+	models := []remoteModel{remote("m", "p", 0, "high")}
+	out, err := Generate(models, GenerateOptions{
+		SourceURL:       "http://proxy",
+		DeclaredWindows: map[string]int{"p/m": 30000},
+		Overrides: overrides{
+			Cap:    128000,
+			Models: map[string]override{"p/m": {ContextWindow: 20000, Reason: "measured again"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "applied: 20000 (measured again)") {
+		t.Fatalf("the override did not win:\n%s", out)
+	}
+}
+
+// TestSecondGenerationIsIdentical is what makes --check a gate: the first run
+// writes values the rules chose, and the second must produce the same bytes from
+// them. A note that mentions inheritance whenever a value was carried over broke
+// this: the numbers stayed identical while the comment changed every run.
+func TestSecondGenerationIsIdentical(t *testing.T) {
+	models := []remoteModel{
+		remote("advertised-none", "p", 0, "high"),
+		remote("measured", "p", 0, "high"),
+		remote("advertised-big", "p", 1000000, "high"),
+	}
+	overrides := overrides{
+		Cap: 128000,
+		Models: map[string]override{
+			"p/measured": {ContextWindow: 30000, Reason: "203k rejected"},
+		},
+	}
+	first, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: overrides})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Feed the first output back as the declared windows, the way the next run
+	// reads the file it just wrote.
+	declared := map[string]int{}
+	for key, window := range map[string]int{"p/advertised-none": 128000, "p/measured": 30000, "p/advertised-big": 128000} {
+		declared[key] = window
+	}
+	second, err := Generate(models, GenerateOptions{
+		SourceURL:       "http://proxy",
+		Overrides:       overrides,
+		DeclaredWindows: declared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("a second run changed the bytes:\n--- first\n%s\n--- second\n%s", first, second)
+	}
+}

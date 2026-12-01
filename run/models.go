@@ -38,6 +38,10 @@ func runModels(args []string, opts Options) {
 		command = args[0]
 		args = args[1:]
 	}
+	if command == "-h" || command == "--help" || command == "help" {
+		fmt.Print(modelsHelp)
+		return
+	}
 	switch command {
 	case "sync":
 		syncModels(args, opts)

@@ -27,8 +27,18 @@ byte-identical and `--check` is a gate rather than a diff nobody reads.
 request — that is exactly what was measured on the opencode route on 2026-11-24.
 Compaction sizes itself against the declared window, so copying the advertised
 number reintroduces over-window requests. The generator therefore applies, in
-order: an override; else `min(advertised, cap)`; else the cap. Every entry carries
-a comment naming what was advertised and what was applied.
+order:
+
+1. an override from `cordis.overrides.yml`;
+2. **a window the patch on disk already declares** — never raised;
+3. `min(advertised, cap)`;
+4. the cap.
+
+Rule 2 exists because rule 3 is not enough: the opencode route advertises nothing,
+so a first sync wrote the cap and took that route's compaction window from 30000 to
+128000. Relying on "someone remembers to write an override" is not a policy. The
+carried value is mentioned in the comment only when it actually decided something,
+so a second run produces identical bytes and `--check` stays a gate.
 
 **`protocol`.** The listing says `openai-responses` for the opencode routes while
 the patch in use says `openai-chat`, and sessions on it work. Changing the wire is

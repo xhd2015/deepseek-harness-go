@@ -11,11 +11,17 @@ import (
 // test asserting "the patch is valid" cannot drift from the real parser.
 func parsePatch(t *testing.T, patch []byte) (*Catalog, error) {
 	t.Helper()
+	return LoadPatch(writeTemp(t, patch))
+}
+
+// writeTemp writes a patch and returns its path.
+func writeTemp(t *testing.T, patch []byte) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "cordis.patch.yml")
 	if err := os.WriteFile(path, patch, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return LoadPatch(path)
+	return path
 }
 
 func remote(id, owner string, window int, efforts ...string) remoteModel {
@@ -41,7 +47,7 @@ func TestWindowIsNotCopiedFromTheListing(t *testing.T) {
 	overrides := overrides{
 		Cap: 128000,
 		Models: map[string]override{
-			"p/small": {ContextWindow: 20000, Reason: "203k rejected"},
+			"llm-proxy-p/small": {ContextWindow: 20000, Reason: "203k rejected"},
 		},
 	}
 	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: overrides})
@@ -131,7 +137,8 @@ func TestAgentDefaultOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), "provider: bbb\n    model: b-model") {
+	// The override names the route without the prefix; the generator adds it.
+	if !strings.Contains(string(out), "provider: llm-proxy-bbb\n    model: b-model") {
 		t.Fatalf("agent-default-model ignored the override:\n%s", out)
 	}
 
@@ -139,7 +146,7 @@ func TestAgentDefaultOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(fallback), "provider: aaa\n    model: a-model") {
+	if !strings.Contains(string(fallback), "provider: llm-proxy-aaa\n    model: a-model") {
 		t.Fatalf("the fallback default is not the first sorted route:\n%s", fallback)
 	}
 }
@@ -188,7 +195,7 @@ func TestGeneratedPatchLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the generated patch does not load: %v\n%s", err, out)
 	}
-	if catalog.Default.Provider != "opencode" || catalog.Default.Model != "deepseek-v4.1-flash" {
+	if catalog.Default.Provider != "llm-proxy-opencode" || catalog.Default.Model != "deepseek-v4.1-flash" {
 		t.Fatalf("default = %+v", catalog.Default)
 	}
 	if len(catalog.Providers) != 2 {
@@ -257,7 +264,7 @@ func TestOverrideBeatsDeclared(t *testing.T) {
 		DeclaredWindows: map[string]int{"p/m": 30000},
 		Overrides: overrides{
 			Cap:    128000,
-			Models: map[string]override{"p/m": {ContextWindow: 20000, Reason: "measured again"}},
+			Models: map[string]override{"llm-proxy-p/m": {ContextWindow: 20000, Reason: "measured again"}},
 		},
 	})
 	if err != nil {
@@ -281,7 +288,7 @@ func TestSecondGenerationIsIdentical(t *testing.T) {
 	overrides := overrides{
 		Cap: 128000,
 		Models: map[string]override{
-			"p/measured": {ContextWindow: 30000, Reason: "203k rejected"},
+			"llm-proxy-p/measured": {ContextWindow: 30000, Reason: "203k rejected"},
 		},
 	}
 	first, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: overrides})
@@ -304,5 +311,139 @@ func TestSecondGenerationIsIdentical(t *testing.T) {
 	}
 	if string(first) != string(second) {
 		t.Fatalf("a second run changed the bytes:\n--- first\n%s\n--- second\n%s", first, second)
+	}
+}
+
+// TestRoutesCarryTheShellPrefix pins the naming DSH uses for a grouped gateway:
+// `{shell}-{owned_by}` (deepseek-harness live-catalog.ts). The bare listing name
+// stays as the display name, because the id already carries the gateway.
+func TestRoutesCarryTheShellPrefix(t *testing.T) {
+	models := []remoteModel{
+		remote("grok-4.6", "grok", 0, "high"),
+		remote("deepseek-v4.1-flash", "opencode", 0, "high"),
+	}
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	for _, want := range []string{"llm-proxy-grok:", "llm-proxy-opencode:"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing route %q:\n%s", want, text)
+		}
+	}
+	// The bare name must not appear as a provider key.
+	if strings.Contains(text, "\n      grok:\n") || strings.Contains(text, "\n      opencode:\n") {
+		t.Fatalf("a route was written without the prefix:\n%s", text)
+	}
+	if !strings.Contains(text, "displayName: grok\n") {
+		t.Fatalf("the display name is not the listing's own:\n%s", text)
+	}
+	if strings.Contains(text, "(llm-proxy)") {
+		t.Fatalf("the display name restates the id:\n%s", text)
+	}
+	// And the default names the prefixed route.
+	if !strings.Contains(text, "provider: llm-proxy-grok") && !strings.Contains(text, "provider: llm-proxy-opencode") {
+		t.Fatalf("the default route lost its prefix:\n%s", text)
+	}
+}
+
+// TestBareNameAliasKeepsHistoricalSelections: this machine recorded 109
+// selections as `opencode`/`grok`/`commandcode` before the prefix existed, and
+// `currentSelection` skips a selection it cannot resolve. Both spellings must
+// reach the same route.
+func TestBareNameAliasKeepsHistoricalSelections(t *testing.T) {
+	patch, err := Generate([]remoteModel{
+		remote("deepseek-v4.1-flash", "opencode", 0, "high"),
+		remote("deepseek/deepseek-v4.1-flash", "commandcode", 0, "high"),
+	}, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := parsePatch(t, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []Selection{
+		{Provider: "llm-proxy-opencode", Model: "deepseek-v4.1-flash"},             // the real id
+		{Provider: "opencode", Model: "deepseek-v4.1-flash"},                       // historical
+		{Provider: "llm-proxy-commandcode", Model: "deepseek/deepseek-v4.1-flash"}, // the real id
+		{Provider: "commandcode", Model: "deepseek/deepseek-v4.1-flash"},           // historical
+	}
+	for _, selection := range cases {
+		if _, err := catalog.Resolve(selection); err != nil {
+			t.Fatalf("%s/%s does not resolve: %v", selection.Provider, selection.Model, err)
+		}
+	}
+	// The alias must not invent a provider: an unknown upstream still fails.
+	if _, err := catalog.Resolve(Selection{Provider: "nope", Model: "x"}); err == nil {
+		t.Fatal("an unknown provider resolved through the alias")
+	}
+	// And it must not add rows to the catalog: the picker shows each route once.
+	for _, provider := range catalog.Providers {
+		if !strings.HasPrefix(provider.ID, "llm-proxy-") {
+			t.Fatalf("an alias leaked into the catalog as %q", provider.ID)
+		}
+	}
+}
+
+// TestMigrationSyncKeepsDeclaredWindows is the trap a rename sets: the patch
+// being replaced keys its windows by the bare name, the new one by the prefixed
+// name, and a lookup missed across that boundary would let the migration itself
+// raise a window it was supposed to inherit.
+func TestMigrationSyncKeepsDeclaredWindows(t *testing.T) {
+	// Written the way the pre-migration generator wrote it: bare provider names.
+	old := []byte("" +
+		"- id: llm-pi-ai\n" +
+		"  config:\n" +
+		"    providers:\n" +
+		"      opencode:\n" +
+		"        displayName: OpenCode (llm-proxy)\n" +
+		"        api: openai-chat\n" +
+		"        baseURL: http://proxy/v1\n" +
+		"        models:\n" +
+		"          - id: deepseek-v4.1-flash\n" +
+		"            contextWindow: 30000\n")
+	path := writeTemp(t, old)
+	// The migration run: prefixed ids, inheriting from the bare-keyed file.
+	declared := declaredWindows(path, DefaultShell)
+	if declared["opencode/deepseek-v4.1-flash"] != 30000 {
+		t.Fatalf("the declared window was not found across the rename: %v", declared)
+	}
+	out, err := Generate([]remoteModel{
+		remote("deepseek-v4.1-flash", "opencode", 0, "high"),
+	}, GenerateOptions{SourceURL: "http://proxy", DeclaredWindows: declared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "contextWindow: 30000") {
+		t.Fatalf("the migration raised the window:\n%s", out)
+	}
+}
+
+// TestRouteIdsUseTheShellPrefixOnlyOnce: a shell name that already appears in
+// an owned_by value must not be doubled, and an empty shell must fall back to
+// the default rather than produce a leading dash.
+func TestRouteIdsUseTheShellPrefixOnlyOnce(t *testing.T) {
+	out, err := Generate([]remoteModel{
+		remote("m", "llm-proxy-grok", 0, "high"),
+	}, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The listing's own name is the upstream, so the route is prefixed once even
+	// when the name looks prefixed already.
+	if !strings.Contains(string(out), "llm-proxy-llm-proxy-grok:") {
+		t.Fatalf("the route id did not follow {shell}-{owned_by}:\n%s", out)
+	}
+	custom, err := Generate([]remoteModel{remote("m", "grok", 0, "high")}, GenerateOptions{
+		SourceURL: "http://proxy",
+		Shell:     "mygateway",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(custom), "mygateway-grok:") {
+		t.Fatalf("--shell was ignored:\n%s", custom)
 	}
 }

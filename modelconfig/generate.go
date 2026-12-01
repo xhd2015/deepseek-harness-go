@@ -52,6 +52,15 @@ const DefaultWindowCap = 128000
 // patch, beside it.
 const DefaultOverridesName = "cordis.overrides.yml"
 
+// DefaultShell is the route prefix the generated providers carry.
+//
+// DSH synthesizes a grouped gateway's routes as `{shell}-{owned_by}`
+// (deepseek-harness: packages/llm/llm-pi-ai/src/live-catalog.ts), and the shell
+// is named by whoever launches it. `llm-proxy` is the name this deployment uses
+// and the one every historical session already recorded, so it is the default
+// rather than a hard-coded string elsewhere.
+const DefaultShell = "llm-proxy"
+
 // override replaces or annotates one generated field. Reason is written into
 // the generated comment: a reviewer has to see why a value differs from what
 // the proxy advertises.
@@ -152,6 +161,8 @@ type GenerateOptions struct {
 	// DeclaredWindows is what the patch on disk already declares, keyed
 	// "<provider>/<model>". A regeneration never raises one of these.
 	DeclaredWindows map[string]int
+	// Shell prefixes every generated provider id. Empty means DefaultShell.
+	Shell string
 }
 
 // effortNames is the display name for an effort id. The listing gives ids only;
@@ -220,6 +231,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 	if apiKey == "" {
 		apiKey = "local-proxy"
 	}
+	shell := resolveShell(opts.Shell)
 
 	// Group by provider, ignoring a model with no owner: the patch keys
 	// providers by name and an unnamed one cannot be selected.
@@ -254,10 +266,15 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		list := byProvider[providerID]
 		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 		providerOverride := opts.Overrides.Providers[providerID]
+		// The route id carries the shell, the way DSH names a grouped gateway's
+		// routes: `{shell}-{owned_by}`. The listing's own name for the upstream
+		// is what a reader recognizes, so it is the display name -- repeating
+		// "(llm-proxy)" there would only restate the id.
+		routeID := shell + "-" + providerID
 
 		displayName := strings.TrimSpace(providerOverride.DisplayName)
 		if displayName == "" {
-			displayName = providerID + " (llm-proxy)"
+			displayName = providerID
 		}
 		api := strings.TrimSpace(providerOverride.API)
 		if api == "" {
@@ -268,7 +285,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 			reasoning = majorityDefaultEffort(list)
 		}
 
-		fmt.Fprintf(&out, "      %s:\n", providerID)
+		fmt.Fprintf(&out, "      %s:\n", routeID)
 		fmt.Fprintf(&out, "        displayName: %s\n", yamlScalar(displayName))
 		if providerOverride.Reason != "" {
 			fmt.Fprintf(&out, "        # %s\n", providerOverride.Reason)
@@ -282,10 +299,13 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		out.WriteString("        models:\n")
 
 		for _, model := range list {
-			key := providerID + "/" + model.ID
+			key := routeID + "/" + model.ID
 			modelOverride := opts.Overrides.Models[key]
 
-			window, note := windowFor(model, modelOverride, cap, opts.DeclaredWindows[key])
+			// Keyed by the listing's provider name, not the route id: the patch
+			// being replaced may predate the shell prefix, and a miss here would
+			// let a migration sync raise a window it was supposed to inherit.
+			window, note := windowFor(model, modelOverride, cap, opts.DeclaredWindows[providerID+"/"+model.ID])
 			maxTokens := model.MaxTokens
 			if modelOverride.MaxTokens > 0 {
 				maxTokens = modelOverride.MaxTokens
@@ -316,7 +336,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		}
 	}
 
-	defaultProvider, defaultModel := resolveDefault(opts.Overrides, providers, byProvider)
+	defaultProvider, defaultModel := resolveDefault(opts.Overrides, providers, byProvider, shell)
 	if defaultProvider != "" && defaultModel != "" {
 		fmt.Fprintf(&out, "- id: agent-default-model\n  config:\n    provider: %s\n    model: %s\n",
 			yamlScalar(defaultProvider), yamlScalar(defaultModel))
@@ -390,12 +410,15 @@ func majorityDefaultEffort(list []remoteModel) string {
 	return best
 }
 
-func resolveDefault(value overrides, providers []string, byProvider map[string][]remoteModel) (string, string) {
+func resolveDefault(value overrides, providers []string, byProvider map[string][]remoteModel, shell string) (string, string) {
+	// An override may name the route with or without the shell prefix: the
+	// prefix is this generator's business, and a hand-written file should not
+	// have to know how routes are spelled.
 	if value.Default != nil {
-		provider := strings.TrimSpace(value.Default.Provider)
+		provider := strings.TrimPrefix(strings.TrimSpace(value.Default.Provider), shell+"-")
 		model := strings.TrimSpace(value.Default.Model)
 		if provider != "" && model != "" {
-			return provider, model
+			return shell + "-" + provider, model
 		}
 	}
 	for _, provider := range providers {
@@ -404,7 +427,7 @@ func resolveDefault(value overrides, providers []string, byProvider map[string][
 			continue
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-		return provider, list[0].ID
+		return shell + "-" + provider, list[0].ID
 	}
 	return "", ""
 }
@@ -459,6 +482,8 @@ type SyncOptions struct {
 	Check bool
 	// DryRun prints the generated patch without writing it.
 	DryRun bool
+	// Shell prefixes every generated route id. Empty means DefaultShell.
+	Shell  string
 	Client *http.Client
 }
 
@@ -490,7 +515,8 @@ func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 		SourceURL:       opts.SourceURL,
 		Overrides:       value,
 		OverridesAt:     opts.OverridesPath,
-		DeclaredWindows: declaredWindows(opts.OutPath),
+		Shell:           opts.Shell,
+		DeclaredWindows: declaredWindows(opts.OutPath, resolveShell(opts.Shell)),
 	})
 	if err != nil {
 		return SyncResult{}, err
@@ -548,16 +574,20 @@ func filepathDir(path string) string {
 //
 // A missing or unreadable patch is not an error: it means there is nothing to
 // preserve, and the first generation is exactly when there is not.
-func declaredWindows(path string) map[string]int {
+// Keys are the listing's own provider name, with any shell prefix removed, so a
+// patch written before the prefix existed still matches what the listing calls
+// the same upstream.
+func declaredWindows(path, shell string) map[string]int {
 	catalog, err := LoadPatch(path)
 	if err != nil || catalog == nil {
 		return nil
 	}
 	out := map[string]int{}
 	for _, provider := range catalog.Providers {
+		bare := strings.TrimPrefix(provider.ID, shell+"-")
 		for _, model := range provider.Models {
 			if model.ContextWindow > 0 {
-				out[provider.ID+"/"+model.ID] = model.ContextWindow
+				out[bare+"/"+model.ID] = model.ContextWindow
 			}
 		}
 	}
@@ -570,4 +600,12 @@ func ruleWindow(model remoteModel, cap int) int {
 		return model.ContextWindow
 	}
 	return cap
+}
+
+// resolveShell returns the route prefix for a run.
+func resolveShell(value string) string {
+	if shell := strings.TrimSpace(value); shell != "" {
+		return shell
+	}
+	return DefaultShell
 }

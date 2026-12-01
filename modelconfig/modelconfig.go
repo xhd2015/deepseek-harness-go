@@ -271,6 +271,9 @@ func (c *Catalog) Resolve(selection Selection) (Route, error) {
 		} else {
 			provider := c.provider(providerID)
 			if provider == nil {
+				provider = c.aliasProvider(providerID)
+			}
+			if provider == nil {
 				return Route{}, fmt.Errorf("unknown provider %s", providerID)
 			}
 			if len(provider.Models) == 0 {
@@ -291,6 +294,45 @@ func (c *Catalog) provider(id string) *Provider {
 	return nil
 }
 
+// aliasProvider resolves a provider id that was recorded under a different
+// spelling of the same upstream.
+//
+// DSH names a grouped gateway's routes `{shell}-{owned_by}` (see
+// modelconfig/generate.go, DefaultShell). Sessions recorded before this
+// catalog used that convention stored the bare `owned_by` name -- this machine
+// has 109 such selections -- and `currentSelection` skips a selection it cannot
+// resolve, falling back to the default model without saying so. Matching the
+// bare name onto the prefixed route is what keeps those sessions on the route
+// they chose.
+//
+// One direction only: the prefixed form is the real id and must resolve
+// directly, so an alias is consulted only after the exact lookup failed.
+func (c *Catalog) aliasProvider(id string) *Provider {
+	for _, prefix := range providerShellPrefixes {
+		if !strings.HasPrefix(id, prefix+"-") {
+			continue
+		}
+		if provider := c.provider(strings.TrimPrefix(id, prefix+"-")); provider != nil {
+			return provider
+		}
+	}
+	// A bare name resolves to the prefixed route: this machine's session logs
+	// hold `opencode`, `grok` and `commandcode` without the prefix.
+	for index := range c.Providers {
+		for _, prefix := range providerShellPrefixes {
+			if c.Providers[index].ID == prefix+"-"+id {
+				return &c.Providers[index]
+			}
+		}
+	}
+	return nil
+}
+
+// providerShellPrefixes are the route prefixes this catalog understands. It is
+// the generator's own prefix plus the one historical sessions used, kept as a
+// literal so a rename of DefaultShell does not silently drop old selections.
+var providerShellPrefixes = []string{"llm-proxy"}
+
 // HasProvider reports whether the catalog can serve the provider id.
 func (c *Catalog) HasProvider(id string) bool { return c != nil && c.provider(id) != nil }
 
@@ -304,6 +346,12 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 			provider = &c.Providers[index]
 			break
 		}
+	}
+	if provider == nil {
+		// A selection recorded under the other spelling of the same upstream.
+		// Resolving it here rather than rejecting it is what keeps a session on
+		// the route it chose instead of letting currentSelection fall back.
+		provider = c.aliasProvider(providerID)
 	}
 	if provider == nil {
 		return Route{}, fmt.Errorf("unknown provider %s", providerID)

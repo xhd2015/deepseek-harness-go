@@ -66,11 +66,36 @@ agentDefault:
 
 ## Naming
 
-Providers keep the listing's `owned_by` name (`opencode`, `grok`, `commandcode`).
-`currentSelection` skips a selection the catalog cannot serve and falls back to
-the default (`agent/agent.go`), so renaming a provider silently moves every
-historical session onto another model. The names already stored must keep
-resolving; a rename needs a migration, not a regeneration.
+A generated route is `{shell}-{owned_by}`, with the shell defaulting to
+`llm-proxy` and `--shell` overriding it. This is DSH's rule for a grouped
+gateway, in `packages/llm/llm-pi-ai/src/live-catalog.ts` of deepseek-harness:
+
+```ts
+providers[`${shell.id}-${ownedBy}`] = { displayName: ownedBy, ... }
+```
+
+The shell is named by whoever launches the gateway, which is why it is a flag here
+and not a constant buried in the writer. `displayName` keeps the listing's own
+name: the id already carries the gateway, so `opencode (llm-proxy)` would only
+restate it.
+
+Bare names still resolve. `currentSelection` skips a selection the catalog cannot
+serve and falls back to the default (`agent/agent.go`) without saying so, so a
+name change is not cosmetic. Sessions recorded before the prefix existed — 109 on
+this machine — are matched onto the prefixed route by `Catalog.aliasProvider`,
+one direction only and never listed, so the picker shows each route once.
+
+Measured against this machine's 500 recorded selections: 192 resolved under the
+bare-name patch, 490 under the prefixed one. The ten that still do not are real
+gaps, not naming: `stub`/`opencode-go` providers that never existed here, and two
+model ids the gateway no longer lists.
+
+### baseURL is not part of the naming rule
+
+DSH gives an `anthropic-messages` route the bare origin, because its client
+appends `/v1/messages` itself. dsh-go appends only the path (`llm/stream.go`:
+`BaseURL + "/messages"`), so the generated `baseURL` keeps the `/v1` for every
+protocol. Copying the DSH shape here would request `origin/messages`.
 
 ## Proving a new protocol
 

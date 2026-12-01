@@ -22,6 +22,7 @@ Options:
       --url URL          proxy base url (default http://127.0.0.1:8890)
       --out FILE         patch to write (default <data-dir>/profiles/web/cordis.patch.yml)
       --overrides FILE   hand-written overrides (default cordis.overrides.yml beside --out)
+      --shell NAME       route prefix for generated provider ids (default llm-proxy)
       --check            exit 1 when the file on disk is out of date; write nothing
       --dry-run          print the patch; write nothing
   -h, --help             show help
@@ -56,6 +57,7 @@ func syncModels(args []string, opts Options) {
 		sourceURL     string
 		outPath       string
 		overridesPath string
+		shell         string
 		check         bool
 		dryRun        bool
 	)
@@ -63,6 +65,7 @@ func syncModels(args []string, opts Options) {
 		String("--url", &sourceURL).
 		String("--out", &outPath).
 		String("--overrides", &overridesPath).
+		String("--shell", &shell).
 		Bool("--check", &check).
 		Bool("--dry-run", &dryRun).
 		Help("-h,--help", modelsHelp).
@@ -98,6 +101,7 @@ func syncModels(args []string, opts Options) {
 		SourceURL:     sourceURL,
 		OutPath:       outPath,
 		OverridesPath: overridesPath,
+		Shell:         shell,
 		Check:         check,
 		DryRun:        dryRun,
 	})

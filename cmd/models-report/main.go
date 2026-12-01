@@ -20,6 +20,10 @@ import (
 func main() {
 	patch := ""
 	sessionsRoot := ""
+	// A probe session this tool did not create still counts as a conversation,
+	// so a run that produced one must be able to say so rather than inflate the
+	// denominator.
+	var exclude []string
 	for index := 1; index < len(os.Args); index++ {
 		switch os.Args[index] {
 		case "--patch":
@@ -28,6 +32,9 @@ func main() {
 		case "--sessions":
 			index++
 			sessionsRoot = os.Args[index]
+		case "--exclude":
+			index++
+			exclude = append(exclude, os.Args[index])
 		}
 	}
 	if patch == "" {
@@ -43,7 +50,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "models-report: %v\n", err)
 		os.Exit(1)
 	}
-	last, events := lastSelections(sessionsRoot)
+	last, events := lastSelections(sessionsRoot, exclude)
 	fmt.Printf("patch    %s\n", patch)
 	fmt.Printf("sessions %d with a recorded selection (%d selection events)\n", len(last), events)
 	fmt.Println()
@@ -100,7 +107,7 @@ func main() {
 // Per session, not per event: a session that changed models three times is one
 // conversation on the route it ended with, and counting every change would
 // weight a session by how often its reader switched.
-func lastSelections(root string) (map[string]modelconfig.Selection, int) {
+func lastSelections(root string, exclude []string) (map[string]modelconfig.Selection, int) {
 	plain, _ := filepath.Glob(filepath.Join(root, "*", "*", "session.v4.jsonl"))
 	zstd, _ := filepath.Glob(filepath.Join(root, "*", "*", "session.v4.jsonl.zstd"))
 	paths := append(plain, zstd...)
@@ -115,6 +122,9 @@ func lastSelections(root string) (map[string]modelconfig.Selection, int) {
 			raw, _ = os.ReadFile(path)
 		}
 		name := filepath.Base(filepath.Dir(path))
+		if matchesAny(name, exclude) {
+			continue
+		}
 		for _, line := range strings.Split(string(raw), "\n") {
 			var event struct {
 				Type string                     `json:"type"`
@@ -134,4 +144,15 @@ func lastSelections(root string) (map[string]modelconfig.Selection, int) {
 		}
 	}
 	return last, events
+}
+
+// matchesAny reports whether a session directory name contains one of the
+// substrings, so a probe can be named by whatever distinguishes it.
+func matchesAny(name string, needles []string) bool {
+	for _, needle := range needles {
+		if needle != "" && strings.Contains(name, needle) {
+			return true
+		}
+	}
+	return false
 }

@@ -127,11 +127,54 @@ Environment:
 
 Commands:
   serve                    run the web server (default)
+  models sync              regenerate the model route patch from llm-proxy
   version                  print the version
 `
 
+// valueFlags are the serve flags that consume the token after them. A
+// subcommand split has to skip those, or `--home models` would look like the
+// `models` command.
+var valueFlags = map[string]bool{
+	"-p": true, "--port": true, "-H": true, "--host": true,
+	"--home": true, "--data-dir": true, "--sessions-root": true,
+	"--session-compression": true, "--publish-listen-to": true,
+	"--assets-dir": true, "--token": true, "--proxy-to": true,
+	"--provider": true, "--model": true, "--reasoning": true,
+	"--protocol": true, "--models": true, "--base-url": true,
+	"--tool-root": true,
+}
+
+// splitCommand separates a subcommand and its own flags from the serve flags.
+//
+// The serve parser rejects a flag it does not declare, so `models sync
+// --dry-run` cannot reach the subcommand while the whole line goes through it:
+// the subcommand's flags are not serve flags. Splitting first keeps each parser
+// honest about what it accepts.
+// ownParser names the subcommands that parse their own flags. `serve` is not
+// one of them: its flags are the serve flags, so splitting there would drop
+// `serve --port 8399` on the floor.
+var ownParser = map[string]bool{"models": true}
+
+func splitCommand(args []string) (head []string, command string, tail []string) {
+	for index := 0; index < len(args); index++ {
+		token := args[index]
+		if strings.HasPrefix(token, "-") {
+			if valueFlags[token] {
+				index++
+			}
+			continue
+		}
+		if !ownParser[token] {
+			continue
+		}
+		return args[:index], token, args[index+1:]
+	}
+	return args, "", nil
+}
+
 // Main runs the command line.
 func Main(args []string) {
+	head, subcommand, rest := splitCommand(args)
 	var opts Options
 	var showVersion bool
 	remain, err := lessflags.Int("-p,--port", &opts.Port).
@@ -152,7 +195,7 @@ func Main(args []string) {
 		String("--tool-root", &opts.ToolRoot).
 		Bool("-v,--version", &showVersion).
 		Help("-h,--help", serveHelp).
-		Parse(args)
+		Parse(head)
 	if err != nil {
 		if errors.Is(err, lessflags.ErrHelp) {
 			return
@@ -166,18 +209,27 @@ func Main(args []string) {
 		return
 	}
 
-	command := "serve"
-	if len(remain) > 0 {
-		command = remain[0]
-		remain = remain[1:]
+	command := subcommand
+	subArgs := rest
+	if command == "" {
+		// No subcommand of its own: the first positional is the command, the
+		// way `dsh-go serve --port 8300` has always worked.
+		if len(remain) > 0 {
+			command = remain[0]
+			subArgs = remain[1:]
+		} else {
+			command = "serve"
+		}
 	}
 	switch command {
 	case "serve":
-		if len(remain) > 0 {
-			fmt.Fprintf(os.Stderr, "dsh-go: serve takes no arguments, got %q\n", remain)
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "dsh-go: serve takes no arguments, got %q\n", subArgs)
 			os.Exit(2)
 		}
 		serve(opts)
+	case "models":
+		runModels(subArgs, opts)
 	case "version":
 		printVersion()
 	default:

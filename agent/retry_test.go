@@ -213,3 +213,30 @@ func TestRetrySkipsNonRetryableFailures(t *testing.T) {
 		t.Fatalf("model calls = %d, want 1", got)
 	}
 }
+
+// TestFailedAttemptIsRecordedBeforeTheRetry: DSH settles each attempt separately and
+// writes assistant/attempt for the failed one (assistant-stream.ts), so a retried step
+// leaves a record of what the first try produced and does not merge two streams into
+// the message that replaced it.
+func TestFailedAttemptIsRecordedBeforeTheRetry(t *testing.T) {
+	model := &flakyModel{failures: 1, status: http.StatusInternalServerError}
+	runner, opened := retryFixture(t, model, llm.RetryPolicy{InitialDelayMs: 1, MaxDelayMs: 5})
+	if err := runRetryTurn(t, runner, opened); err != nil {
+		t.Fatalf("the turn failed: %v", err)
+	}
+	attempts, messages := 0, 0
+	for _, event := range opened.Events() {
+		switch event.Type {
+		case session.EventAssistantAttempt:
+			attempts++
+		case session.EventAssistantMessage:
+			messages++
+		}
+	}
+	if attempts != 1 {
+		t.Fatalf("attempt rows = %d, want 1 for the failed try", attempts)
+	}
+	if messages != 1 {
+		t.Fatalf("assistant messages = %d, want 1 for the successful answer", messages)
+	}
+}

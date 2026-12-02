@@ -37,29 +37,36 @@ func (r *Runner) streamWithRetry(
 	route modelconfig.Route,
 	client *llm.Client,
 	request llm.Request,
-	deliver func(llm.Chunk) error,
-) (llm.Completion, error) {
+	begin func() *session.AssistantAttempt,
+	settle func(*session.AssistantAttempt),
+) (llm.Completion, *session.AssistantAttempt, error) {
 	policy := r.cfg.RetryPolicy.WithDefaults()
 	emitted := 0
+	// Every attempt gets its own accumulator: a retry that reused the previous one
+	// would record two streams as one message, and the failed attempt's rows would be
+	// attributed to the answer that replaced it. DSH settles each attempt separately
+	// (assistant-stream.ts) and writes assistant/attempt for the failed ones.
+	var attempt *session.AssistantAttempt
 	push := func(chunk llm.Chunk) error {
 		emitted++
-		if deliver == nil {
+		if attempt == nil {
 			return nil
 		}
-		return deliver(chunk)
+		return attempt.Push(chunk)
 	}
 	for retry := 0; ; retry++ {
 		emitted = 0
+		attempt = begin()
 		completion, err := client.Stream(ctx, request, push)
 		if err == nil {
-			return completion, nil
+			return completion, attempt, nil
 		}
 		if ctx.Err() != nil {
-			return completion, err
+			return completion, attempt, err
 		}
 		// A turn that already streamed content cannot be replayed from the top.
 		if emitted > 0 {
-			return completion, err
+			return completion, attempt, err
 		}
 		// A provider that refuses the request until some images are gone is not a
 		// failed attempt: repairing the surface and resending spends no retry budget,
@@ -68,7 +75,7 @@ func (r *Runner) streamWithRetry(
 			failure.Code == "IMAGE_OFFLOAD_REQUIRED" && failure.OffloadImages > 0 {
 			dropped, offloadErr := r.offloadImagesForFailure(sess, failure)
 			if offloadErr != nil {
-				return completion, err
+				return completion, attempt, err
 			}
 			if dropped > 0 {
 				r.logf("session %s: offloaded %d images on the provider's demand", sess.ID(), dropped)
@@ -77,12 +84,15 @@ func (r *Runner) streamWithRetry(
 		}
 		code := failureCodeOf(err)
 		if !policy.Retryable(code) || !policy.Allowed(retry+1) {
-			return completion, err
+			return completion, attempt, err
 		}
 		delay, ok := policy.Delay(retry+1, providerRetryAfterMs(err), llm.SampleJitter())
 		if !ok {
-			return completion, err
+			return completion, attempt, err
 		}
+		// The failed attempt becomes a durable record before the retry starts, the way
+		// DSH writes assistant/attempt ahead of the next request.
+		settle(attempt)
 		retryID := retryIDOf(sess)
 		if _, logErr := sess.Append(session.EventLlmRetry, map[string]any{
 			"retryId":    retryID,
@@ -97,11 +107,11 @@ func (r *Runner) streamWithRetry(
 			"failure":    map[string]any{"code": code, "message": failureMessageOf(err)},
 		}); logErr != nil {
 			r.logf("session %s: retry record: %v", sess.ID(), logErr)
-			return completion, err
+			return completion, attempt, err
 		}
 		select {
 		case <-ctx.Done():
-			return completion, err
+			return completion, attempt, err
 		case <-time.After(delay):
 		}
 		if _, logErr := sess.Append(session.EventLlmRetryStarted, map[string]any{
@@ -111,7 +121,7 @@ func (r *Runner) streamWithRetry(
 			"retry":   retry + 1,
 		}); logErr != nil {
 			r.logf("session %s: retry-started record: %v", sess.ID(), logErr)
-			return completion, err
+			return completion, attempt, err
 		}
 	}
 }

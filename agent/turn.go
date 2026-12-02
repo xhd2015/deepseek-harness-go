@@ -201,15 +201,17 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		if turn == 1 && step == 1 {
 			r.maybeGenerateTitle(sess, route, client)
 		}
-		attempt := sess.BeginAssistantAttempt(turn, step)
-		completion, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
+		completion, attempt, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
 			Model:           route.Model,
 			ReasoningEffort: route.ReasoningEffort,
 			Messages:        r.history(sess),
 			Tools:           r.tools.toolsFor(presetIDOf(sess)),
 			SessionID:       sess.ID(),
-		}, func(chunk llm.Chunk) error {
-			return attempt.Push(chunk)
+		}, func() *session.AssistantAttempt {
+			return sess.BeginAssistantAttempt(turn, step)
+		}, func(failed *session.AssistantAttempt) {
+			r.appendAttempt(sess, turn, step, failed)
+			failed.Abandon()
 		})
 		if streamErr != nil {
 			r.settleFailedAttempt(ctx, sess, turn, step, route, attempt, completion, streamErr)

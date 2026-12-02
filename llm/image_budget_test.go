@@ -82,3 +82,48 @@ func contains(text, part string) bool {
 		return false
 	})())
 }
+
+// TestDefaultImageBudgetUsesTheInlineQuantum: this backend sends images inline
+// (base64), so the default budget must round with the inline quantum. The raw 64 MiB
+// quantum against a 20 MiB inline ceiling would round a small overflow past the
+// ceiling and offload every image.
+func TestDefaultImageBudgetUsesTheInlineQuantum(t *testing.T) {
+	budget := DefaultImageBudget()
+	if budget.ByteQuantum != DefaultInlineImageOffloadByteQuantum {
+		t.Fatalf("byteQuantum = %d, want the inline quantum %d", budget.ByteQuantum, DefaultInlineImageOffloadByteQuantum)
+	}
+	if budget.ByteQuantum > budget.MaxBytes {
+		t.Fatalf("byteQuantum %d exceeds maxBytes %d", budget.ByteQuantum, budget.MaxBytes)
+	}
+}
+
+// TestInlineOverflowOffloadsOnlyTheOldest is the case the wrong quantum broke: two
+// 12 MiB inline images against a 20 MiB ceiling overflow by 4 MiB, which rounds to one
+// 10 MiB quantum -- one image, not both.
+func TestInlineOverflowOffloadsOnlyTheOldest(t *testing.T) {
+	budget := DefaultImageBudget()
+	lengths := []int64{12 << 20, 12 << 20}
+	if got := RequiredImageOffload(lengths, budget); got != 1 {
+		t.Fatalf("offloaded %d of 2 images, want 1", got)
+	}
+	// The failure mode, stated as a test: the raw quantum would take both.
+	if got := RequiredImageOffload(lengths, ImageBudget{MaxImages: 600, MaxBytes: 20 << 20, CountQuantum: 20, ByteQuantum: 64 << 20}); got != 2 {
+		t.Fatalf("the raw quantum offloaded %d images, expected the two-image failure this pins", got)
+	}
+}
+
+// TestImageBudgetRejectsAQuantumAboveItsCeiling keeps DSH's load-time invariant.
+func TestImageBudgetRejectsAQuantumAboveItsCeiling(t *testing.T) {
+	bad := ImageBudget{MaxImages: 600, MaxBytes: 20 << 20, CountQuantum: 20, ByteQuantum: 64 << 20}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("a quantum above the ceiling was accepted")
+	}
+	if err := DefaultImageBudget().Validate(); err != nil {
+		t.Fatalf("the default budget is invalid: %v", err)
+	}
+	// WithDefaults clamps what a caller hands over, so the arithmetic cannot use the
+	// oversized quantum even when the caller never validates.
+	if got := bad.WithDefaults(); got.ByteQuantum > got.MaxBytes {
+		t.Fatalf("clamped budget still has quantum %d > max %d", got.ByteQuantum, got.MaxBytes)
+	}
+}

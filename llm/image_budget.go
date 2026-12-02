@@ -21,9 +21,18 @@ const (
 	// DefaultImageOffloadCountQuantum rounds an image count up to a step, so one
 	// request does not offload a single image and immediately need another.
 	DefaultImageOffloadCountQuantum = 20
-	// DefaultImageOffloadByteQuantum rounds a byte excess up to 64 MiB.
+	// DefaultImageOffloadByteQuantum rounds a byte excess up to 64 MiB. It belongs to
+	// the raw representation, where a request carries at most
+	// DefaultMaxRequestFilesBytes. This backend sends images inline (base64), so the
+	// inline quantum below is the one the default budget uses.
 	DefaultImageOffloadByteQuantum int64 = 64 << 20
 	// DefaultInlineImageOffloadByteQuantum rounds an inline excess up to 10 MiB.
+	//
+	// DSH pairs each representation with its own ceiling and quantum
+	// (packages/llm/llm-deepseek/src/images.ts): raw is 128 MiB with a 64 MiB
+	// quantum, inline is 20 MiB with a 10 MiB quantum. Using the raw quantum against
+	// an inline budget rounds a 4 MiB overflow up to 64 MiB and offloads every image
+	// instead of the oldest one.
 	DefaultInlineImageOffloadByteQuantum int64 = 10 << 20
 )
 
@@ -41,7 +50,7 @@ func DefaultImageBudget() ImageBudget {
 		MaxImages:    DefaultMaxImagesPerRequest,
 		MaxBytes:     DefaultMaxInlineRequestImageBytes,
 		CountQuantum: DefaultImageOffloadCountQuantum,
-		ByteQuantum:  DefaultImageOffloadByteQuantum,
+		ByteQuantum:  DefaultInlineImageOffloadByteQuantum,
 	}
 }
 
@@ -60,7 +69,32 @@ func (b ImageBudget) WithDefaults() ImageBudget {
 	if b.ByteQuantum > 0 {
 		d.ByteQuantum = b.ByteQuantum
 	}
+	// The invariant DSH enforces when it loads a budget
+	// (packages/llm/llm-deepseek/src/config.ts): a quantum can never exceed the
+	// budget it is rounding. A larger one would round any overflow past the ceiling
+	// and offload everything, so it is clamped rather than trusted.
+	if d.ByteQuantum > d.MaxBytes {
+		d.ByteQuantum = d.MaxBytes
+	}
+	if d.CountQuantum > d.MaxImages {
+		d.CountQuantum = d.MaxImages
+	}
 	return d
+}
+
+// Validate reports a budget that breaks DSH's invariant: a quantum larger than the
+// budget it rounds. Callers that accept a declared budget from a file report this
+// instead of silently clamping what the file asked for.
+func (b ImageBudget) Validate() error {
+	resolved := b.WithDefaults()
+	if b.MaxBytes > 0 && b.ByteQuantum > b.MaxBytes {
+		return fmt.Errorf("image budget: byteQuantum (%d) exceeds maxBytes (%d)", b.ByteQuantum, b.MaxBytes)
+	}
+	if b.MaxImages > 0 && b.CountQuantum > b.MaxImages {
+		return fmt.Errorf("image budget: countQuantum (%d) exceeds maxImages (%d)", b.CountQuantum, b.MaxImages)
+	}
+	_ = resolved
+	return nil
 }
 
 // RequiredImageOffload returns how many of the oldest images must be replaced for a

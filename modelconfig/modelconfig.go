@@ -393,6 +393,12 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 	if effort != "" && len(model.Efforts) > 0 && !hasEffort(model.Efforts, effort) {
 		return Route{}, fmt.Errorf("unknown reasoning effort %s for %s/%s", effort, providerID, modelID)
 	}
+	// A declared image budget is checked rather than clamped: a quantum above the
+	// ceiling it rounds is a configuration mistake (DSH rejects it at load), and
+	// silently repairing it would hide which numbers the file actually asked for.
+	if err := model.ImageBudget.Validate(); err != nil {
+		return Route{}, fmt.Errorf("%s/%s: %w", providerID, modelID, err)
+	}
 	return Route{
 		Selection: Selection{
 			Provider:        provider.ID,

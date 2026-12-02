@@ -136,3 +136,30 @@ func modelIDs(efforts []Effort) []string {
 	}
 	return ids
 }
+
+// TestDeclaredImageBudgetIsValidated: a patch that declares a quantum above its
+// ceiling is rejected when the route resolves, the way DSH rejects such a budget at
+// load, instead of being silently repaired into different numbers.
+func TestDeclaredImageBudgetIsValidated(t *testing.T) {
+	catalog, err := parsePatch(t, []byte(`- id: p
+  config:
+    providers:
+      - id: p
+        api: openai-chat
+        baseURL: http://x
+        models:
+          - id: m
+            contextWindow: 1000
+            images:
+              maxImages: 10
+              maxBytes: 20971520
+              countQuantum: 2
+              byteQuantum: 67108864
+`))
+	if err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+	if _, err := catalog.Resolve(Selection{Provider: "p", Model: "m"}); err == nil {
+		t.Fatal("a quantum above the ceiling resolved without complaint")
+	}
+}

@@ -14,7 +14,7 @@ import (
 // `compaction/prune` shadow price followed immediately by the replacement — so a
 // reader can subtract the old node's cost without keeping per-node prices.
 
-// Prune defaults, matching DSH's tool-result pruner.
+// Prune defaults, matching DSH's compaction-tool-result-pruner.
 const (
 	// pruneThresholdChars is the size above which a result is worth cutting.
 	pruneThresholdChars = 8192
@@ -24,6 +24,32 @@ const (
 	// pruneTailChars is what stays from the end, where the conclusion usually is.
 	pruneTailChars = 1024
 )
+
+// PruneConfig is the pruner's policy. A zero field keeps the default, so a caller
+// that only wants to move one number writes only that one.
+type PruneConfig struct {
+	ThresholdChars int
+	HeadChars      int
+	TailChars      int
+}
+
+// withDefaults fills the unset fields with DSH's values.
+func (c PruneConfig) withDefaults() PruneConfig {
+	out := c
+	if out.ThresholdChars <= 0 {
+		out.ThresholdChars = pruneThresholdChars
+	}
+	if out.HeadChars < 0 {
+		out.HeadChars = pruneHeadChars
+	}
+	if out.HeadChars == 0 {
+		out.HeadChars = pruneHeadChars
+	}
+	if out.TailChars <= 0 {
+		out.TailChars = pruneTailChars
+	}
+	return out
+}
 
 // pruneMarker is the text that marks the cut. It is deliberately loud: a model
 // that reads a silently shortened result will assume nothing was removed.
@@ -43,6 +69,7 @@ type PruneResult struct {
 // is not sent to the model, so cutting it again would spend writes on bytes nobody
 // reads.
 func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
+	policy := r.cfg.Prune.withDefaults()
 	result := PruneResult{}
 	surface := opened.Surface()
 	for _, event := range surface {
@@ -63,7 +90,7 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 		if !ok {
 			continue
 		}
-		pruned, removed := pruneBlocks(blocks)
+		pruned, removed := pruneBlocksWith(blocks, policy)
 		if pruned == nil {
 			continue
 		}
@@ -99,15 +126,20 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 
 // pruneBlocks cuts the text middle of one result, or reports that it fits.
 func pruneBlocks(blocks []any) ([]any, int) {
+	return pruneBlocksWith(blocks, PruneConfig{}.withDefaults())
+}
+
+// pruneBlocksWith is pruneBlocks under an explicit policy.
+func pruneBlocksWith(blocks []any, policy PruneConfig) ([]any, int) {
 	total := 0
 	for _, block := range blocks {
 		total += blockChars(block)
 	}
-	if total <= pruneThresholdChars {
+	if total <= policy.ThresholdChars {
 		return nil, 0
 	}
-	removedStart := pruneHeadChars
-	removedEnd := total - pruneTailChars
+	removedStart := policy.HeadChars
+	removedEnd := total - policy.TailChars
 	if removedEnd <= removedStart {
 		return nil, 0
 	}

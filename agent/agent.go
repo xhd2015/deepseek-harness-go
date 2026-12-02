@@ -92,6 +92,9 @@ type Config struct {
 	// ModelsPath is the patch file the catalog was loaded from. Empty means the
 	// catalog came from the single-route fallback.
 	ModelsPath string
+	// Prune is the tool-result pruner policy. Zero fields keep DSH's defaults
+	// (8192 chars kept as output, 4096 from the head, 1024 from the tail).
+	Prune PruneConfig
 	// RetryPolicy is the provider retry policy for model calls. Zero values fall
 	// back to llm.DefaultRetryPolicy(), which is DSH's factory policy.
 	RetryPolicy llm.RetryPolicy

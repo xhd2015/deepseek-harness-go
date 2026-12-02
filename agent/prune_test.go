@@ -149,3 +149,23 @@ func last(text string, n int) string {
 	}
 	return text[len(text)-n:]
 }
+
+// TestPrunePolicyIsConfigurable keeps the defaults but lets a caller move one
+// number: DSH's pruner takes thresholdChars/headChars/tailChars as configuration,
+// and its defaults are the ones this backend already used.
+func TestPrunePolicyIsConfigurable(t *testing.T) {
+	if got := (PruneConfig{}).withDefaults(); got.ThresholdChars != pruneThresholdChars ||
+		got.HeadChars != pruneHeadChars || got.TailChars != pruneTailChars {
+		t.Fatalf("defaults = %+v, want %d/%d/%d", got, pruneThresholdChars, pruneHeadChars, pruneTailChars)
+	}
+	// A result between the default threshold and a lowered one is cut only by the
+	// configured policy.
+	text := strings.Repeat("a", 2000)
+	blocks := []any{map[string]any{"type": "text", "text": text}}
+	if _, removed := pruneBlocksWith(blocks, PruneConfig{}.withDefaults()); removed != 0 {
+		t.Fatalf("the default policy cut a %d-char result", len(text))
+	}
+	if _, removed := pruneBlocksWith(blocks, PruneConfig{ThresholdChars: 1000, HeadChars: 400, TailChars: 400}); removed == 0 {
+		t.Fatal("a lowered threshold did not cut the result")
+	}
+}

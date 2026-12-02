@@ -115,7 +115,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 	// loop already stops on its own the moment the model stops calling tools.
 	for step := 1; ; step++ {
 		if ctx.Err() != nil {
-			r.endTurn(sess, turn, abortedReason())
+			r.endTurn(sess, turn, haltedReason(ctx))
 			return
 		}
 		if step > 1 {
@@ -236,7 +236,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		r.answerMissingToolResults(sess, turn, step, calls)
 		r.endStep(sess, turn, step)
 		if ctx.Err() != nil {
-			r.endTurn(sess, turn, abortedReason())
+			r.endTurn(sess, turn, haltedReason(ctx))
 			return
 		}
 	}
@@ -449,7 +449,7 @@ func (r *Runner) settleFailedAttempt(
 			attempt.Abandon()
 		}
 		r.endStep(sess, turn, step)
-		r.endTurn(sess, turn, abortedReason())
+		r.endTurn(sess, turn, haltedReason(ctx))
 		return
 	}
 	r.appendAttempt(sess, turn, step, attempt)

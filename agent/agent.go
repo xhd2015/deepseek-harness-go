@@ -128,7 +128,7 @@ type Runner struct {
 	tools   *ToolExecutor
 
 	mu             sync.Mutex
-	cancels        map[string]context.CancelFunc
+	cancels        map[string]context.CancelCauseFunc
 	onStatus       func(sessionID string, running bool)
 	pendingNotices map[string][]string
 	waking         map[string]bool
@@ -136,6 +136,11 @@ type Runner struct {
 	// log. The follow-up must start only after the current turn has fully unwound,
 	// because Start refuses a session that is still running.
 	pendingFollowup map[string]bool
+	// paused marks a session whose last turn was suspended rather than stopped.
+	paused map[string]bool
+	// maintenance marks a session whose agent is busy with work that opens no turn.
+	maintenance        map[string]bool
+	maintenanceCancels map[string]context.CancelCauseFunc
 	// approvals carries pending escalation questions between a tool call and the
 	// page that answers it.
 	approvals *approvalGate
@@ -224,16 +229,19 @@ func New(cfg Config) *Runner {
 	// the hook can be used. Building it first and assigning here is what makes an
 	// escalation reach the page instead of failing closed forever.
 	created := &Runner{
-		cfg:             cfg,
-		catalog:         catalog,
-		clients:         clients,
-		tools:           tools,
-		cancels:         map[string]context.CancelFunc{},
-		pendingNotices:  map[string][]string{},
-		pendingFollowup: map[string]bool{},
-		approvals:       newApprovalGate(),
-		approvalWait:    5 * time.Minute,
-		waking:          map[string]bool{},
+		cfg:                cfg,
+		catalog:            catalog,
+		clients:            clients,
+		tools:              tools,
+		cancels:            map[string]context.CancelCauseFunc{},
+		paused:             map[string]bool{},
+		maintenance:        map[string]bool{},
+		maintenanceCancels: map[string]context.CancelCauseFunc{},
+		pendingNotices:     map[string][]string{},
+		pendingFollowup:    map[string]bool{},
+		approvals:          newApprovalGate(),
+		approvalWait:       5 * time.Minute,
+		waking:             map[string]bool{},
 	}
 	runner = created
 	return created
@@ -295,7 +303,13 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 		r.mu.Unlock()
 		return false
 	}
-	ctx, cancel := context.WithCancel(parent)
+	if r.maintenance[id] {
+		// Maintenance needs the agent to itself: a turn opening here would read a
+		// surface the job is rewriting.
+		r.mu.Unlock()
+		return false
+	}
+	ctx, cancel := context.WithCancelCause(parent)
 	r.cancels[id] = cancel
 	req.Session.SetBusy(true)
 	r.notifyStatusLocked(id, true)
@@ -331,7 +345,7 @@ func (r *Runner) Cancel(sessionID string) bool {
 	if !ok {
 		return false
 	}
-	cancel()
+	cancel(errUserCancel)
 	return true
 }
 
@@ -339,10 +353,15 @@ func (r *Runner) Cancel(sessionID string) bool {
 func (r *Runner) Close() {
 	r.mu.Lock()
 	pending := r.cancels
-	r.cancels = map[string]context.CancelFunc{}
+	r.cancels = map[string]context.CancelCauseFunc{}
+	maintenance := r.maintenanceCancels
+	r.maintenanceCancels = map[string]context.CancelCauseFunc{}
 	r.mu.Unlock()
 	for _, cancel := range pending {
-		cancel()
+		cancel(errDisposed)
+	}
+	for _, cancel := range maintenance {
+		cancel(errDisposed)
 	}
 	r.tools.closeJobs()
 }

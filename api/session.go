@@ -257,6 +257,40 @@ func (s *Service) cancel(args json.RawMessage) (any, error) {
 	return map[string]any{"accepted": true}, nil
 }
 
+// pause answers session/pause: the running turn is suspended and its queued input
+// kept, so a later resume continues from the same history.
+func (s *Service) pause(args json.RawMessage) (any, error) {
+	var request struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := decodeRequest(args, &request); err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
+	if s.cfg.Runner == nil {
+		return map[string]any{"paused": false}, nil
+	}
+	return map[string]any{"paused": s.cfg.Runner.Pause(request.SessionID)}, nil
+}
+
+// resume answers session/resume: a paused session opens a new turn on the history it
+// already has, with no message injected.
+func (s *Service) resume(args json.RawMessage) (any, error) {
+	var request struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := decodeRequest(args, &request); err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
+	if s.cfg.Runner == nil {
+		return map[string]any{"resumed": false}, nil
+	}
+	opened, err := s.openSession(request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"resumed": s.cfg.Runner.Resume(request.SessionID, opened)}, nil
+}
+
 // page answers session/page.
 func (s *Service) page(args json.RawMessage) (any, error) {
 	var request pageRequest

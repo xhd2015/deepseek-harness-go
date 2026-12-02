@@ -22,6 +22,16 @@ type titleModel struct {
 	titleAnswer string
 	titleCalls  int
 	turnCalls   int
+	// block holds a turn request open until it is closed, so a test can pause a turn
+	// while it is in flight.
+	block chan struct{}
+}
+
+// setBlock replaces the blocking channel.
+func (m *titleModel) setBlock(ch chan struct{}) {
+	m.mu.Lock()
+	m.block = ch
+	m.mu.Unlock()
 }
 
 func (m *titleModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +46,13 @@ func (m *titleModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = raw
 	}
 	text := "ok"
+	m.mu.Lock()
+	block := m.block
+	m.mu.Unlock()
+	if block != nil && !strings.Contains(string(body), "Create a concise title") {
+		// A turn request waits here until the test releases it.
+		<-block
+	}
 	m.mu.Lock()
 	if strings.Contains(string(body), "Create a concise title") {
 		m.titleCalls++

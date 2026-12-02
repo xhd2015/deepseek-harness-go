@@ -205,6 +205,10 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.prompt(args)
 	case "session/cancel":
 		return s.cancel(args)
+	case "session/pause":
+		return s.pause(args)
+	case "session/resume":
+		return s.resume(args)
 	case "session/page":
 		return s.page(args)
 	case "session/projections":

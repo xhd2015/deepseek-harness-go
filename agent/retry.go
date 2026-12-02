@@ -61,6 +61,20 @@ func (r *Runner) streamWithRetry(
 		if emitted > 0 {
 			return completion, err
 		}
+		// A provider that refuses the request until some images are gone is not a
+		// failed attempt: repairing the surface and resending spends no retry budget,
+		// which is what DSH's image-offload reaction does.
+		if failure, ok := err.(*llm.Failure); ok && failure != nil &&
+			failure.Code == "IMAGE_OFFLOAD_REQUIRED" && failure.OffloadImages > 0 {
+			dropped, offloadErr := r.offloadImagesForFailure(sess, failure)
+			if offloadErr != nil {
+				return completion, err
+			}
+			if dropped > 0 {
+				r.logf("session %s: offloaded %d images on the provider's demand", sess.ID(), dropped)
+				continue
+			}
+		}
 		code := failureCodeOf(err)
 		if !policy.Retryable(code) || !policy.Allowed(retry+1) {
 			return completion, err

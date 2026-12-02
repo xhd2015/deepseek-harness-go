@@ -113,12 +113,19 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 		// set of failure codes (RATE_LIMIT, SERVER, TIMEOUT), so reporting every
 		// non-2xx as one "HTTP_ERROR" would leave the policy nothing to match and
 		// silently disable retries.
-		return retryableStatus(response.StatusCode), &Failure{
+		failure := &Failure{
 			Code:         failureCodeForStatus(response.StatusCode),
 			Message:      errorMessage(payload, response.Status),
 			StatusCode:   response.StatusCode,
 			RetryAfterMs: retryAfterMs(response.Header.Get("Retry-After")),
 		}
+		// A provider that names its own condition keeps that name: the code is what
+		// the caller acts on, and "INVALID_REQUEST" would hide a demand it can satisfy.
+		if providerCode, offloadImages := providerFailure(payload); providerCode != "" {
+			failure.Code = providerCode
+			failure.OffloadImages = offloadImages
+		}
+		return retryableStatus(response.StatusCode), failure
 	}
 	contentType := response.Header.Get("Content-Type")
 	jsonBody := strings.Contains(contentType, "application/json")
@@ -2080,4 +2087,19 @@ func retryAfterMs(value string) int64 {
 		}
 	}
 	return 0
+}
+
+// providerFailure reads the code and image demand a provider named in its error
+// body. Both are optional: an ordinary 4xx has neither.
+func providerFailure(payload []byte) (string, int) {
+	var parsed struct {
+		Error struct {
+			Code          string `json:"code"`
+			OffloadImages int    `json:"offloadImages"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return "", 0
+	}
+	return strings.TrimSpace(parsed.Error.Code), parsed.Error.OffloadImages
 }

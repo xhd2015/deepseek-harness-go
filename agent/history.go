@@ -54,6 +54,7 @@ type transcriptMessage struct {
 // edit changes what the agent reads without changing any message's identity.
 func (r *Runner) history(sess *session.Session) []llm.Message {
 	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(sess)}}
+	offloaded := offloadedImageIndexes(sess)
 	sources := []int64{-1}
 	// The surface, not the raw log. Compaction replaces a span by recording a
 	// summary and the range it stands for; reading every event would hand the model
@@ -107,10 +108,18 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 			// history is rebuilt from these events for EVERY request, so a user
 			// row that dropped them would make the model blind to the screenshot on
 			// the very first turn -- not only after a second message arrives.
+			images, notes := splitOffloadedImages(r.userImages(stored.Content), offloaded[event.Seq])
+			if len(notes) > 0 {
+				// The placeholder is part of the message, so the model learns why an
+				// image it was told about is not there any more.
+				content := strings.Join(append([]string{text.String()}, notes...), "\n\n")
+				text.Reset()
+				text.WriteString(strings.TrimSpace(content))
+			}
 			messages = append(messages, llm.Message{
 				Role:    "user",
 				Content: text.String(),
-				Images:  r.userImages(stored.Content),
+				Images:  images,
 			})
 			sources = append(sources, event.Seq)
 		case session.EventAssistantMessage:

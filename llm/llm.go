@@ -228,6 +228,9 @@ type Failure struct {
 	// header), or zero when it named none. The retry policy honours it up to its
 	// own ceiling.
 	RetryAfterMs int64 `json:"-"`
+	// OffloadImages is how many of the oldest images the provider requires to be
+	// replaced before it will accept the request. Zero means it did not ask.
+	OffloadImages int `json:"offloadImages,omitempty"`
 }
 
 // Error implements error.

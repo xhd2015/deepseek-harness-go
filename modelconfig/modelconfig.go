@@ -41,7 +41,10 @@ type Model struct {
 	ContextWindow int      `json:"contextWindow,omitempty"`
 	MaxTokens     int      `json:"maxTokens,omitempty"`
 	Efforts       []Effort `json:"efforts,omitempty"`
-	DefaultEffort string   `json:"defaultEffort,omitempty"`
+	// ImageBudget overrides the per-request image allowance for this model. Empty
+	// (all zero) means the route uses llm.DefaultImageBudget().
+	ImageBudget   llm.ImageBudget `json:"images,omitempty"`
+	DefaultEffort string          `json:"defaultEffort,omitempty"`
 	// InputModalities is the declared set of accepted modalities, e.g. ["text","image"].
 	InputModalities []string `json:"inputModalities,omitempty"`
 }
@@ -83,6 +86,9 @@ type Route struct {
 	// InputModalities is what the resolved route declared it accepts. Empty means
 	// undeclared, which callers treat as capable.
 	InputModalities []string
+	// ImageBudget is this route's per-request image allowance. Zero fields mean the
+	// caller applies llm.DefaultImageBudget().
+	ImageBudget llm.ImageBudget
 	// Efforts is the model's declared reasoning ladder, lowest first. An auxiliary
 	// call that does not need depth (a session title) picks the first entry.
 	Efforts []Effort
@@ -403,6 +409,7 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 
 		InputModalities: model.InputModalities,
 		Efforts:         model.Efforts,
+		ImageBudget:     model.ImageBudget,
 	}, nil
 }
 

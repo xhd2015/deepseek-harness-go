@@ -141,6 +141,14 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		// Proactive layer: a request that would exceed the route's image budget
+		// drops its oldest images now, so the provider never has to reject it.
+		if dropped, err := r.enforceImageBudget(sess, imageBudgetOf(route.ImageBudget)); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
+		} else if dropped > 0 {
+			r.logf("session %s: offloaded %d images to fit the request budget", sess.ID(), dropped)
+		}
 		// The runtime snapshot is refreshed per step, the way DSH's projection runs
 		// inside step(): a section that changed since the last snapshot replaces it,
 		// and an unchanged one writes nothing.

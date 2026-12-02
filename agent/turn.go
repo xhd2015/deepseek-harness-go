@@ -137,6 +137,10 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		if err := r.logRequestContext(sess, route); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
+		}
 		attempt := sess.BeginAssistantAttempt(turn, step)
 		completion, streamErr := client.Stream(ctx, llm.Request{
 			Model:           route.Model,
@@ -510,6 +514,49 @@ func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route
 	}
 	_, err := sess.Append(session.EventRequestHeader, map[string]any{"header": header, "reason": reason})
 	return err
+}
+
+// requestContext is the route and window in force for one request, the row a
+// context panel divides occupancy by.
+type requestContext struct {
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+}
+
+// logRequestContext records which model and window the request was made against.
+//
+// DSH emits the same row (packages/core/agent-loop/src/agent.ts) and appends it
+// only when one of these values changed, so a long turn carries one row per
+// change instead of one per step. Without it a reader can see usage but has no
+// window to divide it by, which is why a session could report token totals and
+// still show no context percentage.
+func (r *Runner) logRequestContext(sess *session.Session, route modelconfig.Route) error {
+	current := requestContext{
+		Provider:      route.Provider,
+		Model:         route.Model,
+		ContextWindow: route.ContextWindow,
+	}
+	if previous, ok := lastRequestContext(sess.Events()); ok && previous == current {
+		return nil
+	}
+	_, err := sess.Append(session.EventRequestContext, current)
+	return err
+}
+
+// lastRequestContext reads the most recently recorded context row.
+func lastRequestContext(events []session.Event) (requestContext, bool) {
+	for index := len(events) - 1; index >= 0; index-- {
+		if events[index].Type != session.EventRequestContext {
+			continue
+		}
+		var payload requestContext
+		if json.Unmarshal(events[index].Data, &payload) != nil {
+			continue
+		}
+		return payload, true
+	}
+	return requestContext{}, false
 }
 
 // lastRequestHeader reads the most recent recorded envelope.

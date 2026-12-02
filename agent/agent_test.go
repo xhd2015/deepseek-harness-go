@@ -122,6 +122,9 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		session.EventSessionTitle,
 		session.EventStepStart,
 		session.EventRequestHeader,
+		// The route and window this request used, the row a context panel divides
+		// occupancy by. It sits after the header because it is written with it.
+		session.EventRequestContext,
 		session.EventAssistantMessage,
 		session.EventStepEnd,
 		session.EventTurnEnd,
@@ -139,8 +142,12 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 			t.Fatalf("event %d has seq %d time %d", i, event.Seq, event.Time)
 		}
 	}
-	if events[5].SurfaceOp == nil || events[9].SurfaceOp == nil {
-		t.Fatalf("messages are not surface events: %+v", events)
+	// Located by type: the turn's event list gains a row whenever a new fact is
+	// recorded, and an index here would point at the wrong event afterwards.
+	userEvent := eventOfType(t, events, session.EventUserMessage)
+	assistantEvent := eventOfType(t, events, session.EventAssistantMessage)
+	if userEvent.SurfaceOp == nil || assistantEvent.SurfaceOp == nil {
+		t.Fatalf("messages are not surface events: %v", typesOf(events))
 	}
 
 	// The user message carries the raw text parts and the rpc metadata.
@@ -153,7 +160,7 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		Role   string         `json:"role"`
 		ID     string         `json:"id"`
 	}
-	decode(t, events[5].Data, &user)
+	decode(t, userEvent.Data, &user)
 	if len(user.Content) != 1 || user.Content[0].Text != "hi there\nsecond line" {
 		t.Fatalf("user content = %+v", user.Content)
 	}
@@ -182,7 +189,7 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 			} `json:"source"`
 		} `json:"message"`
 	}
-	decode(t, events[9].Data, &assistant)
+	decode(t, assistantEvent.Data, &assistant)
 	if assistant.Turn != 1 || assistant.Step != 1 {
 		t.Fatalf("assistant turn/step = %d/%d", assistant.Turn, assistant.Step)
 	}
@@ -209,7 +216,7 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 			Kind string `json:"kind"`
 		} `json:"source"`
 	}
-	decode(t, events[6].Data, &title)
+	decode(t, eventOfType(t, events, session.EventSessionTitle).Data, &title)
 	if title.Title != "hi there" || title.Source.Kind != "fallback" {
 		t.Fatalf("title = %+v", title)
 	}
@@ -703,4 +710,94 @@ func TestTurnIsNotCappedAtAStepCount(t *testing.T) {
 			t.Fatalf("turn end reason = %+v", data.Reason)
 		}
 	}
+}
+
+// TestTurnRecordsTheRequestContext is the row a context panel divides occupancy
+// by. DSH writes it (packages/core/agent-loop/src/agent.ts) and writes it only
+// when the provider, model or window changed; without it a session reports tokens
+// but has no window, so the panel can show totals and still show no percentage.
+func TestTurnRecordsTheRequestContext(t *testing.T) {
+	toolCall := func(n int) string {
+		return "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-` + strconv.Itoa(n) +
+			`","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" +
+			"data: [DONE]\n\n"
+	}
+	model := &scriptedModel{bodies: []string{
+		toolCall(0),
+		toolCall(1),
+		"data: " + `{"choices":[{"delta":{"content":"done"}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+			"data: [DONE]\n\n",
+	}}
+	server := httptest.NewServer(model)
+	t.Cleanup(server.Close)
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened, err := store.Create(t.TempDir(), "std-no-subagent")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	runner := New(Config{
+		Client:   llm.New(llm.Config{BaseURL: server.URL, Model: "fake-model", APIKey: "k"}),
+		Provider: "fake-provider",
+		Model:    "fake-model",
+	})
+	t.Cleanup(runner.Close)
+	if !runner.Start(context.Background(), PromptRequest{
+		Session: opened, Content: []ContentPart{{Type: "text", Text: "run"}}, RPCID: "rpc-ctx",
+	}) {
+		t.Fatal("Start reported the session was busy")
+	}
+	waitIdle(t, runner, opened)
+
+	var rows []struct {
+		Provider      string `json:"provider"`
+		Model         string `json:"model"`
+		ContextWindow int    `json:"contextWindow"`
+	}
+	for _, event := range opened.Events() {
+		if event.Type != session.EventRequestContext {
+			continue
+		}
+		var row struct {
+			Provider      string `json:"provider"`
+			Model         string `json:"model"`
+			ContextWindow int    `json:"contextWindow"`
+		}
+		if err := json.Unmarshal(event.Data, &row); err != nil {
+			t.Fatalf("context row: %v", err)
+		}
+		rows = append(rows, struct {
+			Provider      string `json:"provider"`
+			Model         string `json:"model"`
+			ContextWindow int    `json:"contextWindow"`
+		}{row.Provider, row.Model, row.ContextWindow})
+	}
+	// Three steps, one unchanged route: one row, not three.
+	if len(rows) != 1 {
+		t.Fatalf("context rows = %d, want 1 for an unchanged route", len(rows))
+	}
+	if rows[0].ContextWindow <= 0 {
+		t.Fatalf("context row carries no window: %+v", rows[0])
+	}
+	if rows[0].Provider == "" || rows[0].Model == "" {
+		t.Fatalf("context row names no route: %+v", rows[0])
+	}
+}
+
+// eventOfType returns the one event of this type, or fails.
+func eventOfType(t *testing.T, events []session.Event, typ string) session.Event {
+	t.Helper()
+	for _, event := range events {
+		if event.Type == typ {
+			return event
+		}
+	}
+	t.Fatalf("no %s event among %v", typ, typesOf(events))
+	return session.Event{}
 }

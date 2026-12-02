@@ -365,27 +365,6 @@ func (r *Runner) ensurePreamble(sess *session.Session) error {
 			return err
 		}
 	}
-	// The catalog is injected once, before the first turn: a model that cannot see
-	// a skill's name cannot ask for it, and the `skill` tool would be reachable
-	// only by guessing.
-	if !seen[skillCatalogEventType] {
-		if catalog := renderSkillCatalog(r.skillsFor(sess)); catalog != "" {
-			if _, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
-				"role":    "user",
-				"id":      session.NewID(),
-				"content": []any{map[string]any{"type": "text", "text": catalog}},
-				"source": map[string]any{
-					"kind": "skill-catalog",
-					"form": "catalog",
-					// The entries are recorded beside the prose, so a consumer that
-					// lists skills does not have to parse the model-facing block.
-					"entries": skillCatalogEntries(r.skillsFor(sess)),
-				},
-			}); err != nil {
-				return err
-			}
-		}
-	}
 	// Older sessions predate the model catalog. Give them a valid selection
 	// instead of leaving the composer stuck on an unusable route.
 	if _, err := r.catalog.Resolve(modelconfig.Selection{

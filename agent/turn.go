@@ -141,6 +141,24 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		// The runtime snapshot is refreshed per step, the way DSH's projection runs
+		// inside step(): a section that changed since the last snapshot replaces it,
+		// and an unchanged one writes nothing.
+		if text, sections, ok := r.runtimeContextPayload(sess); ok {
+			source := map[string]any{"kind": runtimeContextKind, "form": runtimeContextForm}
+			if sections != nil {
+				source["sections"] = sections
+			}
+			if _, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
+				"role":    "user",
+				"id":      session.NewID(),
+				"content": []any{map[string]any{"type": "text", "text": text}},
+				"source":  source,
+			}); err != nil {
+				r.finishStepError(sess, turn, step, err)
+				return
+			}
+		}
 		// Before the request is built: the prompt the model is about to receive must
 		// already be the one the log says it received. Only a changed section writes
 		// a row, so a steady session adds nothing here.

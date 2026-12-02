@@ -58,6 +58,8 @@ func newAskFixture(t *testing.T, question string) *fixture {
 		Client:   llm.New(llm.Config{BaseURL: model.URL, Model: "fake-model", APIKey: "k"}),
 		Provider: "fake-provider",
 		Model:    "fake-model",
+		// An auxiliary title call would compete with the blocking question model.
+		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
 	service := New(Config{

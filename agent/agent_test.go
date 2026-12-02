@@ -94,6 +94,11 @@ func newTestAgent(t *testing.T, fake *fakeModel) (*Runner, *session.Session) {
 		Client:   llm.New(llm.Config{BaseURL: server.URL, Model: "fake-model", APIKey: "k"}),
 		Provider: "fake-provider",
 		Model:    "fake-model",
+		// The title provider makes an auxiliary model call in the background, which
+		// would add a session/title row at a time these tests cannot predict: they
+		// assert the exact event list of a turn. Its own behavior is covered by
+		// title_test.go, which drives a model that answers title calls separately.
+		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
 	return runner, opened
@@ -577,6 +582,10 @@ func TestTurnRunsASecondToolCallingStep(t *testing.T) {
 		Client:   llm.New(llm.Config{BaseURL: server.URL, Model: "fake-model", APIKey: "k"}),
 		Provider: "fake-provider",
 		Model:    "fake-model",
+		// The scripted model answers requests in order, so an auxiliary title call
+		// would consume the next scripted turn. This test is about decoding tool
+		// calls, not titles.
+		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
 

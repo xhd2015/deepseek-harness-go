@@ -77,6 +77,11 @@ func newFixture(t *testing.T) *fixture {
 		Model:    "fake-model",
 		Store:    store,
 		DSHHome:  dshHome,
+		// The title provider makes an auxiliary model call in the background. These
+		// fixtures model the API surface, so an extra call would arrive at a moment
+		// their assertions do not expect. The provider has its own tests in
+		// agent/title_test.go.
+		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
 	cwd := filepath.Join(root, "project")

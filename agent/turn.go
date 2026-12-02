@@ -141,6 +141,13 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		// After the route is on record, so the title call can use the same route the
+		// turn does. It runs in the background: a name is decoration and must not
+		// delay the first token. Only the first step of the first turn can qualify,
+		// which maybeGenerateTitle decides from the log.
+		if turn == 1 && step == 1 {
+			r.maybeGenerateTitle(sess, route, client)
+		}
 		attempt := sess.BeginAssistantAttempt(turn, step)
 		completion, streamErr := client.Stream(ctx, llm.Request{
 			Model:           route.Model,

@@ -258,6 +258,8 @@ func newBlockingFixture(t *testing.T, release chan struct{}) *fixture {
 		Provider: "fake-provider",
 		Model:    "fake-model",
 		Store:    store,
+		// Compaction tests assert exact model call counts.
+		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
 	service := New(Config{

@@ -92,7 +92,11 @@ type Config struct {
 	// ModelsPath is the patch file the catalog was loaded from. Empty means the
 	// catalog came from the single-route fallback.
 	ModelsPath string
-	Logf       func(format string, args ...any)
+	// DisableTitleProvider turns off the model-backed session title, leaving the
+	// deterministic placeholder written from the first message. The provider is on
+	// by default because DSH ships it in its base composition.
+	DisableTitleProvider bool
+	Logf                 func(format string, args ...any)
 }
 
 // PromptRequest is one accepted prompt.

@@ -83,6 +83,9 @@ type Route struct {
 	// InputModalities is what the resolved route declared it accepts. Empty means
 	// undeclared, which callers treat as capable.
 	InputModalities []string
+	// Efforts is the model's declared reasoning ladder, lowest first. An auxiliary
+	// call that does not need depth (a session title) picks the first entry.
+	Efforts []Effort
 }
 
 // LoadPatch reads a cordis patch file. A missing file or a patch without any
@@ -399,6 +402,7 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		MaxTokens:     model.MaxTokens,
 
 		InputModalities: model.InputModalities,
+		Efforts:         model.Efforts,
 	}, nil
 }
 

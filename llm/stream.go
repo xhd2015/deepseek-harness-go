@@ -1706,6 +1706,14 @@ func openAIMessages(messages []Message) []any {
 			if role == "developer" {
 				role = "system"
 			}
+			if len(message.Images) > 0 {
+				// A user turn with images is sent as content parts, the same shape
+				// tool results use. Emitting only the text here is what made a
+				// prompt image invisible to the model even though the history
+				// carried it.
+				out = append(out, map[string]any{"role": role, "content": openAIToolContent(message)})
+				continue
+			}
 			out = append(out, map[string]any{"role": role, "content": message.Content})
 		}
 	}
@@ -1783,6 +1791,10 @@ func anthropicMessages(messages []Message) (string, []any) {
 			}
 			out = append(out, map[string]any{"role": "assistant", "content": blocks})
 		default:
+			if len(message.Images) > 0 {
+				out = append(out, map[string]any{"role": "user", "content": anthropicToolContent(message)})
+				continue
+			}
 			out = append(out, map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": message.Content}}})
 		}
 	}
@@ -1951,6 +1963,10 @@ func encodeResponsesRequest(req Request) []byte {
 		case "developer":
 			input = append(input, map[string]any{"role": "system", "content": message.Content})
 		default:
+			if len(message.Images) > 0 {
+				input = append(input, map[string]any{"role": message.Role, "content": responsesToolContent(message)})
+				continue
+			}
 			input = append(input, map[string]any{"role": message.Role, "content": message.Content})
 		}
 	}

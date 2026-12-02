@@ -42,6 +42,8 @@ type Model struct {
 	MaxTokens     int      `json:"maxTokens,omitempty"`
 	Efforts       []Effort `json:"efforts,omitempty"`
 	DefaultEffort string   `json:"defaultEffort,omitempty"`
+	// InputModalities is the declared set of accepted modalities, e.g. ["text","image"].
+	InputModalities []string `json:"inputModalities,omitempty"`
 }
 
 // Provider groups models that share one wire protocol and endpoint.
@@ -78,6 +80,9 @@ type Route struct {
 	APIKey        string
 	ContextWindow int
 	MaxTokens     int
+	// InputModalities is what the resolved route declared it accepts. Empty means
+	// undeclared, which callers treat as capable.
+	InputModalities []string
 }
 
 // LoadPatch reads a cordis patch file. A missing file or a patch without any
@@ -157,6 +162,12 @@ type modelPatch struct {
 	ContextWindow    int               `yaml:"contextWindow"`
 	MaxTokens        int               `yaml:"maxTokens"`
 	ReasoningEfforts map[string]string `yaml:"reasoningEfforts"`
+	// InputModalities names what this model accepts besides text. Absent means
+	// "undeclared", which this backend treats as capable rather than refusing an
+	// image: the gateway is the authority on its own routes, and a catalog that
+	// had to be updated before any screenshot could be sent would be worse than
+	// a provider error on the few routes that truly cannot read one.
+	InputModalities []string `yaml:"inputModalities"`
 }
 
 func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
@@ -198,11 +209,12 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 				continue
 			}
 			model := Model{
-				ID:            modelID,
-				Name:          firstNonEmpty(modelPatch.Name, modelID),
-				Description:   modelPatch.Description,
-				ContextWindow: modelPatch.ContextWindow,
-				MaxTokens:     modelPatch.MaxTokens,
+				ID:              modelID,
+				Name:            firstNonEmpty(modelPatch.Name, modelID),
+				Description:     modelPatch.Description,
+				ContextWindow:   modelPatch.ContextWindow,
+				MaxTokens:       modelPatch.MaxTokens,
+				InputModalities: modelPatch.InputModalities,
 			}
 			if normalizeEffort(patch.Reasoning) != "off" {
 				for effortID := range modelPatch.ReasoningEfforts {
@@ -385,6 +397,8 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		APIKey:        provider.APIKey,
 		ContextWindow: model.ContextWindow,
 		MaxTokens:     model.MaxTokens,
+
+		InputModalities: model.InputModalities,
 	}, nil
 }
 
@@ -552,3 +566,28 @@ func mappingValue(node *yaml.Node, key string) *yaml.Node {
 // and a long session would simply start failing instead of being compacted.
 // Declaring the real window in the catalog always wins.
 const DefaultContextWindow = 128000
+
+// AcceptsImage reports whether this model declared the image modality.
+//
+// Undeclared is not "no": the catalog is generated from a gateway that does not
+// publish modalities, so refusing every undeclared route would break screenshots
+// on all of them. A route that truly cannot read an image says so, and the
+// provider is the authority that answers.
+func (m Model) AcceptsImage() bool { return declaresModality(m.InputModalities, "image") }
+
+// AcceptsImage reports whether this route's model declared the image modality.
+func (r Route) AcceptsImage() bool { return declaresModality(r.InputModalities, "image") }
+
+// declaresModality interprets the declared set, treating "no declaration" as
+// capable and an explicit list as authoritative.
+func declaresModality(modalities []string, want string) bool {
+	if len(modalities) == 0 {
+		return true
+	}
+	for _, modality := range modalities {
+		if strings.EqualFold(strings.TrimSpace(modality), want) {
+			return true
+		}
+	}
+	return false
+}

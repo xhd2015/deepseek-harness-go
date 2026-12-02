@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 
@@ -9,16 +10,26 @@ import (
 )
 
 type transcriptBlock struct {
-	Type       string `json:"type"`
-	Text       string `json:"text"`
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Arguments  string `json:"arguments"`
-	Attachment *struct {
-		AttachmentID string `json:"attachmentId"`
-		MediaType    string `json:"mediaType"`
-		Name         string `json:"name"`
-	} `json:"attachment"`
+	Type      string `json:"type"`
+	Text      string `json:"text"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+	// MediaType and Data are the INLINE form: what a caller sent before the bytes
+	// were stored. A log written by this backend keeps Attachment below instead,
+	// but an older event, or one written by a caller that stored nothing, carries
+	// these, and dropping them here silently loses the image.
+	MediaType  string         `json:"mediaType"`
+	Data       string         `json:"data"`
+	Attachment *attachmentRef `json:"attachment"`
+}
+
+// attachmentRef is the durable form: the bytes live in the content-addressed
+// store and the log holds only this reference.
+type attachmentRef struct {
+	AttachmentID string `json:"attachmentId"`
+	MediaType    string `json:"mediaType"`
+	Name         string `json:"name"`
 }
 
 type transcriptSource struct {
@@ -92,7 +103,15 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 				}
 				text.WriteString(block.Text)
 			}
-			messages = append(messages, llm.Message{Role: "user", Content: text.String()})
+			// The images a user sent are part of the turn, not decoration. The
+			// history is rebuilt from these events for EVERY request, so a user
+			// row that dropped them would make the model blind to the screenshot on
+			// the very first turn -- not only after a second message arrives.
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: text.String(),
+				Images:  r.userImages(stored.Content),
+			})
 			sources = append(sources, event.Seq)
 		case session.EventAssistantMessage:
 			var stored struct {
@@ -190,6 +209,62 @@ func applyMessageEdits(messages []llm.Message, sources []int64, events []session
 
 // toolImages reloads inline image blocks referenced by a stored tool result.
 // A missing attachment is skipped rather than failing the whole history.
+// userImages resolves the images one user turn carried.
+//
+// Two forms are read: the durable attachment reference this backend writes, and
+// whatever an older log holds. An unreadable attachment is skipped rather than
+// failing the turn -- a pruned object must not make an entire conversation
+// unusable.
+func (r *Runner) userImages(blocks []transcriptBlock) []llm.Image {
+	var images []llm.Image
+	for _, block := range blocks {
+		if block.Type != "image" {
+			continue
+		}
+		if block.Attachment != nil && block.Attachment.AttachmentID != "" {
+			data, err := r.tools.loadAttachment(block.Attachment.AttachmentID)
+			if err != nil || len(data) == 0 {
+				continue
+			}
+			images = append(images, llm.Image{
+				MediaType: firstNonEmpty(block.Attachment.MediaType, block.MediaType, sniffImageMediaType(data)),
+				Data:      data,
+				Name:      block.Attachment.Name,
+			})
+			continue
+		}
+		if strings.TrimSpace(block.Data) == "" {
+			continue
+		}
+		raw := block.Data
+		if strings.HasPrefix(raw, "data:") {
+			if comma := strings.Index(raw, ","); comma >= 0 {
+				raw = raw[comma+1:]
+			}
+		}
+		data, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		images = append(images, llm.Image{
+			MediaType: firstNonEmpty(block.MediaType, sniffImageMediaType(data)),
+			Data:      data,
+			Name:      block.Name,
+		})
+	}
+	return images
+}
+
+// firstNonEmpty returns the first non-empty value.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func (r *Runner) toolImages(blocks []transcriptBlock) []llm.Image {
 	var images []llm.Image
 	for _, block := range blocks {

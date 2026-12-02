@@ -25,8 +25,14 @@ type ContentPart struct {
 	Type      string `json:"type"`
 	Text      string `json:"text,omitempty"`
 	MediaType string `json:"mediaType,omitempty"`
-	Data      string `json:"data,omitempty"`
-	Name      string `json:"name,omitempty"`
+	// Data is the caller's bytes on the way in; the log never keeps them. An
+	// image whose bytes are stored carries AttachmentID instead.
+	Data string `json:"data,omitempty"`
+	Name string `json:"name,omitempty"`
+	// AttachmentID records the content-addressed store entry holding the bytes,
+	// `sha256:<hex>`. This is the form the durable history keeps, so a later
+	// turn reads the image without re-inlining it.
+	AttachmentID string `json:"attachmentId,omitempty"`
 }
 
 // TextContent returns the concatenated text parts.
@@ -230,6 +236,11 @@ func New(cfg Config) *Runner {
 
 // Catalog returns the model catalog this runner routes over.
 func (r *Runner) Catalog() *modelconfig.Catalog { return r.catalog }
+
+// History is the model-visible transcript this session would be sent, which is
+// what a surface verifying "did the model see this" must read. Exported for
+// tests and for hosts that render the projection themselves.
+func (r *Runner) History(sess *session.Session) []llm.Message { return r.history(sess) }
 
 // ModelsPath returns the patch file the catalog was loaded from, or "" when it
 // came from the single-route fallback.
@@ -631,12 +642,25 @@ func contentPartsJSON(parts []ContentPart) []any {
 		case "text":
 			out = append(out, map[string]any{"type": "text", "text": part.Text})
 		case "image":
-			out = append(out, map[string]any{
-				"type":      "image",
-				"mediaType": part.MediaType,
-				"data":      part.Data,
-				"name":      part.Name,
-			})
+			// The durable form is an attachment reference, never the bytes: the
+			// history is rebuilt from these events on every turn, so an inlined
+			// base64 payload would be re-sent to the model with each request.
+			entry := map[string]any{"type": "image", "mediaType": part.MediaType}
+			if part.Name != "" {
+				entry["name"] = part.Name
+			}
+			if part.AttachmentID != "" {
+				entry["attachment"] = map[string]any{
+					"attachmentId": part.AttachmentID,
+					"mediaType":    part.MediaType,
+					"name":         part.Name,
+				}
+			} else if part.Data != "" {
+				// Only reachable for a caller that stores its own bytes; the
+				// prompt RPC always stores first.
+				entry["data"] = part.Data
+			}
+			out = append(out, entry)
 		default:
 			continue
 		}

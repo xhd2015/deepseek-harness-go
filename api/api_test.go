@@ -66,11 +66,17 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("NewStore: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	// One harness home for the whole fixture: the service writes prompt images
+	// there and the runner reads them back through its tool executor, so pointing
+	// only one of them at the temp dir would make the image unreadable in the test
+	// while production works.
+	dshHome := filepath.Join(root, ".dsh-go")
 	runner := agent.New(agent.Config{
 		Client:   llm.New(llm.Config{BaseURL: model.URL, Model: "fake-model", APIKey: "k"}),
 		Provider: "fake-provider",
 		Model:    "fake-model",
 		Store:    store,
+		DSHHome:  dshHome,
 	})
 	t.Cleanup(runner.Close)
 	cwd := filepath.Join(root, "project")
@@ -80,6 +86,7 @@ func newFixture(t *testing.T) *fixture {
 		DefaultCwd:  cwd,
 		AgentPreset: "std-no-subagent",
 		HomeDir:     root,
+		DSHHome:     dshHome,
 	})
 	// Mirror the production wiring: the notifier publishes the question and the
 	// answer comes back through $events/result, so the tool call is released by the
@@ -598,14 +605,26 @@ func TestPromptCancelRename(t *testing.T) {
 func TestPromptRejectsUnsupportedContent(t *testing.T) {
 	f := newFixture(t)
 	opened := f.createSession(t)
+	// A file reference has no wire encoding in this backend, so it stays
+	// unsupported. An image does not: it is stored and read back (see
+	// TestPromptImageIsStoredAsAnAttachment).
 	f.invoke(t, "session/prompt", map[string]any{
 		"request": map[string]any{
 			"requestId": "rpc-2",
 			"sessionId": opened.ID(),
 			"mode":      "queue",
-			"content":   []map[string]any{{"type": "image", "data": "…"}},
+			"content":   []map[string]any{{"type": "file", "name": "a.pdf"}},
 		},
 	}).mustFail(t, CodeUnimplemented)
+	// A malformed image is a bad request, not an unimplemented one.
+	f.invoke(t, "session/prompt", map[string]any{
+		"request": map[string]any{
+			"requestId": "rpc-3",
+			"sessionId": opened.ID(),
+			"mode":      "queue",
+			"content":   []map[string]any{{"type": "image", "data": "not base64!!"}},
+		},
+	}).mustFail(t, CodeBadRequest)
 	f.invoke(t, "session/prompt", map[string]any{
 		"request": map[string]any{"sessionId": "missing", "content": []map[string]any{{"type": "text", "text": "hi"}}},
 	}).mustFail(t, CodeNotFound)

@@ -163,6 +163,7 @@ func (s *Service) prompt(args json.RawMessage) (any, error) {
 		return nil, fail(CodeBadRequest, err.Error())
 	}
 	parts := make([]agent.ContentPart, 0, len(request.Content))
+	images := 0
 	for _, part := range request.Content {
 		switch part.Type {
 		case "text":
@@ -170,14 +171,43 @@ func (s *Service) prompt(args json.RawMessage) (any, error) {
 				continue
 			}
 			parts = append(parts, part)
-		case "image", "file":
-			return nil, fail(CodeUnimplemented, fmt.Sprintf("%s prompt content is not implemented by dsh-go", part.Type))
+		case "image":
+			images++
+			if images > maxPromptImagesPerMessage {
+				return nil, fail(CodeBadRequest, fmt.Sprintf(
+					"prompt carries more than %d images", maxPromptImagesPerMessage))
+			}
+			// The caller sends bytes; the log keeps an attachment reference. A log
+			// that inlined base64 would grow by the image on every turn and would
+			// re-send every past image with each request (see agent/history.go,
+			// which rebuilds the history from these events).
+			stored, err := s.storePromptImage(part)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, stored)
+		case "file":
+			// A file reference needs a reader the model is told about, which this
+			// backend has no encoding for. Answering it as an image or as text
+			// would silently change what the model sees.
+			return nil, fail(CodeUnimplemented, "file prompt content is not implemented by dsh-go")
 		default:
 			return nil, fail(CodeBadRequest, fmt.Sprintf("unsupported prompt content type %q", part.Type))
 		}
 	}
 	if len(parts) == 0 {
 		return nil, fail(CodeBadRequest, "prompt needs at least one text part")
+	}
+	if images > 0 {
+		// A route that declared itself text-only is refused here, with a sentence
+		// that names the model, instead of sending it bytes its decoder rejects
+		// and surfacing the provider's parse error. An undeclared route is let
+		// through: the catalog is generated from a gateway that publishes no
+		// modalities, so refusing those would break every screenshot.
+		if route, ok := s.sessionRoute(request.SessionID); ok && !route.AcceptsImage() {
+			return nil, fail(CodeBadRequest, fmt.Sprintf(
+				"model %s/%s does not accept image input", route.Provider, route.Model))
+		}
 	}
 	// A slash command sent as prose is still a command. The composer sends
 	// `/compact` both ways depending on the surface, and treating the prose form as

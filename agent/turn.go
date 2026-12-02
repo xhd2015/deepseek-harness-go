@@ -217,6 +217,9 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 
 		calls, callErr := r.appendToolCalls(sess, turn, step, completion.Blocks)
 		if callErr != nil {
+			// A call appended before the failure has no result yet; answer it before
+			// the step ends so the history stays sendable.
+			r.answerMissingToolResults(sess, turn, step, calls)
 			r.finishStepError(sess, turn, step, callErr)
 			return
 		}
@@ -228,6 +231,9 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		for _, call := range calls {
 			r.runTool(ctx, sess, turn, step, call)
 		}
+		// Every committed call must be answered, including one whose tool never ran
+		// because the step was cancelled.
+		r.answerMissingToolResults(sess, turn, step, calls)
 		r.endStep(sess, turn, step)
 		if ctx.Err() != nil {
 			r.endTurn(sess, turn, abortedReason())
@@ -327,7 +333,9 @@ func (r *Runner) appendToolCalls(sess *session.Session, turn, step int, blocks [
 			"arguments": block.Arguments,
 		})
 		if err != nil {
-			return nil, err
+			// Return what was already committed: the caller answers those calls
+			// instead of leaving them without a result.
+			return calls, err
 		}
 		calls = append(calls, pendingCall{block: block, seq: event.Seq})
 	}
@@ -659,4 +667,57 @@ func toolNamesOf(tools any) []string {
 		}
 	}
 	return names
+}
+
+// answerMissingToolResults writes a result for every call this step committed that
+// has none.
+//
+// DSH does the same on the failure path (ToolCallRecovery, agent.ts:606-617): a step
+// that throws must not leave a tool/call without a tool/result, because the next
+// request would show the model a call it never got an answer to and the provider
+// rejects such a history. dsh-go writes each result as the tool finishes, so the gap
+// is narrower -- a call whose tool never ran, or whose result could not be written,
+// still needs an answer.
+func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int, calls []pendingCall) {
+	if len(calls) == 0 {
+		return
+	}
+	answered := map[int64]bool{}
+	for _, event := range sess.Events() {
+		if event.Type != session.EventToolResult {
+			continue
+		}
+		for _, source := range event.SourceEventSeqs {
+			answered[source] = true
+		}
+	}
+	for _, call := range calls {
+		if answered[call.seq] {
+			continue
+		}
+		outcome := ToolOutcome{
+			Text:    "the step ended before this tool produced a result",
+			IsError: true,
+		}
+		data := map[string]any{
+			"turn": turn,
+			"step": step,
+			"message": map[string]any{
+				"id":         session.NewID(),
+				"role":       "tool",
+				"toolCallId": call.block.ID,
+				"content":    toolResultContent(outcome, call.block.ID),
+				"source":     map[string]any{"kind": "tool", "callId": call.block.ID},
+				"isError":    true,
+			},
+			"error": map[string]any{
+				"name":   "ToolError",
+				"code":   "TOOL_ERROR",
+				"reason": outcome.Text,
+			},
+		}
+		if _, err := sess.AppendWithSource(session.EventToolResult, data, []int64{call.seq}); err != nil {
+			r.logf("session %s: recover tool result for call %s: %v", sess.ID(), call.block.ID, err)
+		}
+	}
 }

@@ -141,6 +141,13 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		// Before the request is built: the prompt the model is about to receive must
+		// already be the one the log says it received. Only a changed section writes
+		// a row, so a steady session adds nothing here.
+		if err := r.commitSystemPrompt(sess, turn, step); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
+		}
 		// After the route is on record, so the title call can use the same route the
 		// turn does. It runs in the background: a name is decoration and must not
 		// delay the first token. Only the first step of the first turn can qualify,

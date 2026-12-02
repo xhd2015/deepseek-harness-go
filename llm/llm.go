@@ -224,6 +224,10 @@ type Failure struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`
 	StatusCode int    `json:"-"`
+	// RetryAfterMs is the wait the provider itself asked for (a Retry-After
+	// header), or zero when it named none. The retry policy honours it up to its
+	// own ceiling.
+	RetryAfterMs int64 `json:"-"`
 }
 
 // Error implements error.
@@ -262,7 +266,32 @@ func (c *Client) Model() string { return c.cfg.Model }
 
 // Complete consumes one streaming completion and returns the whole answer.
 func (c *Client) Complete(ctx context.Context, req Request) (Completion, error) {
-	return c.Stream(ctx, req, nil)
+	// A convenience caller has no session to record a retry in, so it applies the
+	// default policy itself. The agent does not use this path: it needs the retry
+	// recorded (see agent/retry.go), so it drives Stream attempt by attempt.
+	policy := DefaultRetryPolicy()
+	for retry := 0; ; retry++ {
+		completion, err := c.Stream(ctx, req, nil)
+		if err == nil {
+			return completion, nil
+		}
+		if ctx.Err() != nil {
+			return completion, err
+		}
+		failure, ok := err.(*Failure)
+		if !ok || !policy.Retryable(failure.Code) || !policy.Allowed(retry+1) {
+			return completion, err
+		}
+		delay, wait := policy.Delay(retry+1, failure.RetryAfterMs, SampleJitter())
+		if !wait {
+			return completion, err
+		}
+		select {
+		case <-ctx.Done():
+			return completion, err
+		case <-time.After(delay):
+		}
+	}
 }
 
 func errorMessage(payload []byte, status string) string {

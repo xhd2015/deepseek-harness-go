@@ -149,7 +149,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.maybeGenerateTitle(sess, route, client)
 		}
 		attempt := sess.BeginAssistantAttempt(turn, step)
-		completion, streamErr := client.Stream(ctx, llm.Request{
+		completion, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
 			Model:           route.Model,
 			ReasoningEffort: route.ReasoningEffort,
 			Messages:        r.history(sess),

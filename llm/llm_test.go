@@ -118,7 +118,7 @@ func TestCompleteReportsProviderErrors(t *testing.T) {
 	if !errors.As(err, &failure) {
 		t.Fatalf("error = %v, want *Failure", err)
 	}
-	if failure.Code != "HTTP_ERROR" || failure.StatusCode != http.StatusUnauthorized {
+	if failure.Code != "INVALID_REQUEST" || failure.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("failure = %+v", failure)
 	}
 	if failure.Message != "bad key" {

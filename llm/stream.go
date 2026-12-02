@@ -48,33 +48,20 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 		}
 		return nil
 	}
-	var last error
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return Completion{}, ctx.Err()
-			case <-time.After(time.Second):
-			}
-		}
-		before := emitted
-		retry, err := c.streamOnce(ctx, encoded, req.SessionID, deliver)
-		if err == nil {
-			completion := acc.completion()
-			if !hasVisibleContent(completion) {
-				return Completion{}, &Failure{Code: "EMPTY_RESPONSE", Message: "model returned no content"}
-			}
-			return completion, nil
-		}
+	// One attempt per call. The retry loop belongs to the caller, which owns the
+	// session and can record why an attempt was repeated; a retry decided down here
+	// would be invisible in the log. See agent/retry.go for that loop.
+	if _, err := c.streamOnce(ctx, encoded, req.SessionID, deliver); err != nil {
 		if ctx.Err() != nil {
 			return acc.completion(), ctx.Err()
 		}
-		last = err
-		if emitted > before || !retry {
-			return acc.completion(), err
-		}
+		return acc.completion(), err
 	}
-	return acc.completion(), last
+	completion := acc.completion()
+	if !hasVisibleContent(completion) {
+		return Completion{}, &Failure{Code: "EMPTY_RESPONSE", Message: "model returned no content"}
+	}
+	return completion, nil
 }
 
 func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID string, emit func(Chunk) error) (bool, error) {
@@ -117,15 +104,20 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		return true, &Failure{Code: "NETWORK", Message: err.Error()}
+		return true, &Failure{Code: "TRANSPORT", Message: err.Error()}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
-		return response.StatusCode >= 500 || response.StatusCode == 429, &Failure{
-			Code:       "HTTP_ERROR",
-			Message:    errorMessage(payload, response.Status),
-			StatusCode: response.StatusCode,
+		// The code names the condition, not the transport: the retry policy is a
+		// set of failure codes (RATE_LIMIT, SERVER, TIMEOUT), so reporting every
+		// non-2xx as one "HTTP_ERROR" would leave the policy nothing to match and
+		// silently disable retries.
+		return retryableStatus(response.StatusCode), &Failure{
+			Code:         failureCodeForStatus(response.StatusCode),
+			Message:      errorMessage(payload, response.Status),
+			StatusCode:   response.StatusCode,
+			RetryAfterMs: retryAfterMs(response.Header.Get("Retry-After")),
 		}
 	}
 	contentType := response.Header.Get("Content-Type")
@@ -2046,4 +2038,46 @@ func setIfAbsent(headers http.Header, name, value string) {
 	if headers.Get(name) == "" {
 		headers.Set(name, value)
 	}
+}
+
+// failureCodeForStatus maps an HTTP status to the failure code DSH's retry policy
+// reasons about.
+func failureCodeForStatus(status int) string {
+	switch {
+	case status == 429:
+		return "RATE_LIMIT"
+	case status == 408:
+		return "TIMEOUT"
+	case status >= 500:
+		return "SERVER"
+	default:
+		return "INVALID_REQUEST"
+	}
+}
+
+// retryableStatus reports whether a status is worth another attempt. The policy
+// still decides: this only says the failure is the kind a retry can fix.
+func retryableStatus(status int) bool {
+	return status >= 500 || status == 429 || status == 408
+}
+
+// retryAfterMs reads a Retry-After header, which may be a delta in seconds or an
+// HTTP date. An unparseable value yields zero, leaving the local backoff in charge.
+func retryAfterMs(value string) int64 {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		return int64(seconds) * 1000
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(when); wait > 0 {
+			return wait.Milliseconds()
+		}
+	}
+	return 0
 }

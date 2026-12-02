@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -230,10 +231,23 @@ func (r *Runner) compactionResultCheck(opened *session.Session, budget *session.
 }
 
 // surfaceTokens is the size of the conversation part of the next request.
-func surfaceTokens(opened *session.Session) int64 {
+func (r *Runner) surfaceTokens(opened *session.Session) int64 {
+	// Measure the conversation that would be sent, not the rows that recorded it.
+	//
+	// An assistant/message row carries the whole replayed stream beside the message,
+	// and the replay copy is never sent: in a nine-turn session it was 2.28 MB of
+	// the 3.17 MB a turn was measured as, so every turn looked 3.6x larger than the
+	// request and crossed the threshold again the moment it started. The history
+	// builder already knows what travels, so the estimate reads from it.
+	messages := r.history(opened)
 	measured := int64(0)
-	for _, node := range opened.Surface() {
-		measured += estimateTokens(string(node.Data))
+	for i, message := range messages {
+		// The first message is the system prompt; requestFrameBreakdown measures it
+		// on its own and adding it here would count it twice.
+		if i == 0 && message.Role == "system" {
+			continue
+		}
+		measured += estimateMessageTokens(message)
 	}
 	return measured
 }
@@ -253,7 +267,7 @@ func (r *Runner) requestFrameTokens(opened *session.Session) int64 {
 // requestFrameBreakdown is the three parts, for a diagnostic that has to say which
 // one is responsible.
 func (r *Runner) requestFrameBreakdown(opened *session.Session) (surface, system, tools int64) {
-	surface = surfaceTokens(opened)
+	surface = r.surfaceTokens(opened)
 	if prompt := r.systemPromptFor(opened); prompt != "" {
 		system = estimateTokens(prompt)
 	}
@@ -434,4 +448,47 @@ func (r *Runner) SetCompactionWindow(tokens int64) {
 	}
 	r.cfg.Compaction.ContextWindowTokens = tokens
 	r.mu.Unlock()
+}
+
+// The estimator DSH uses (packages/llm/token-meter/src/estimate.ts): a fixed
+// CHARS_PER_TOKEN, a small fixed cost per block, and a fixed cost per role. It is
+// deliberately crude and deliberately stable -- the same message must measure the
+// same on every pass, or a compaction would chase a moving number.
+const (
+	charsPerToken = 4
+	blockOverhead = 4
+	roleOverhead  = 4
+)
+
+// estimateMessageTokens prices one message the way it will be sent.
+func estimateMessageTokens(message llm.Message) int64 {
+	total := int64(roleOverhead)
+	if message.Content != "" {
+		total += blockOverhead + estimateChars(message.Content)
+	}
+	for _, block := range message.Blocks {
+		total += blockOverhead + estimateChars(block.Text)
+		if block.Name != "" {
+			total += estimateChars(block.Name)
+		}
+		if block.Arguments != "" {
+			total += estimateChars(block.Arguments)
+		}
+	}
+	for _, image := range message.Images {
+		// An image travels as a reference plus its bytes; the reference is what the
+		// estimator can see, and the bytes are billed by the provider's own rule.
+		total += blockOverhead + estimateChars(image.MediaType) + estimateChars(image.Name)
+	}
+	if len(message.ToolCallID) > 0 {
+		total += estimateChars(message.ToolCallID)
+	}
+	return total
+}
+
+func estimateChars(text string) int64 {
+	if text == "" {
+		return 0
+	}
+	return int64((len(text) + charsPerToken - 1) / charsPerToken)
 }

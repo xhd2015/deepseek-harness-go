@@ -92,6 +92,9 @@ type Config struct {
 	// ModelsPath is the patch file the catalog was loaded from. Empty means the
 	// catalog came from the single-route fallback.
 	ModelsPath string
+	// RetryPolicy is the provider retry policy for model calls. Zero values fall
+	// back to llm.DefaultRetryPolicy(), which is DSH's factory policy.
+	RetryPolicy llm.RetryPolicy
 	// DisableTitleProvider turns off the model-backed session title, leaving the
 	// deterministic placeholder written from the first message. The provider is on
 	// by default because DSH ships it in its base composition.

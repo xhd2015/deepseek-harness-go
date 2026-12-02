@@ -42,12 +42,6 @@ import (
 // DefaultProxyURL is where llm-proxy serves its aggregate catalog.
 const DefaultProxyURL = "http://127.0.0.1:8890"
 
-// DefaultWindowCap bounds a window the listing advertises. dsh-go compacts
-// against the declared number, and an optimistic one is the bug that limit was
-// meant to prevent; the routes here have rejected requests well under a
-// megatoken.
-const DefaultWindowCap = 128000
-
 // DefaultOverridesName is the hand-written file merged into the generated
 // patch, beside it.
 const DefaultOverridesName = "cordis.overrides.yml"
@@ -75,7 +69,6 @@ type override struct {
 
 // overrides is the hand-written half of the patch.
 type overrides struct {
-	Cap       int                 `yaml:"cap"`
 	BaseURL   string              `yaml:"baseURL"`
 	APIKey    string              `yaml:"apiKey"`
 	Providers map[string]override `yaml:"providers"`
@@ -158,9 +151,6 @@ type GenerateOptions struct {
 	SourceURL   string
 	Overrides   overrides
 	OverridesAt string
-	// DeclaredWindows is what the patch on disk already declares, keyed
-	// "<provider>/<model>". A regeneration never raises one of these.
-	DeclaredWindows map[string]int
 	// Shell prefixes every generated provider id. Empty means DefaultShell.
 	Shell string
 }
@@ -218,10 +208,6 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 	if len(models) == 0 {
 		return nil, fmt.Errorf("no models to write")
 	}
-	cap := opts.Overrides.Cap
-	if cap <= 0 {
-		cap = DefaultWindowCap
-	}
 	baseURL := strings.TrimSpace(opts.Overrides.BaseURL)
 	if baseURL == "" {
 		source := strings.TrimRight(opts.SourceURL, "/")
@@ -257,9 +243,10 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 	fmt.Fprintf(&out, "# %d providers, %d models. Do not edit by hand: edit %s and re-run.\n",
 		len(providers), len(models), filepathBaseOr(opts.OverridesAt, DefaultOverridesName))
 	out.WriteString("#\n")
-	out.WriteString("# contextWindow is the number compaction sizes itself against, so it is not\n")
-	out.WriteString("# copied from the listing: a route can advertise far more than it accepts.\n")
-	fmt.Fprintf(&out, "# Cap: %d. A route that advertises less keeps its own value.\n", cap)
+	out.WriteString("# contextWindow is the listing's own value, verbatim, the way DSH reads it\n")
+	out.WriteString("# (packages/llm/llm-pi-ai/src/live-catalog.ts capacity() takes the first\n")
+	out.WriteString("# positive number and does not bound it). A model that advertises none gets no\n")
+	out.WriteString("# line, and compaction falls back to the catalog default window.\n")
 
 	out.WriteString("- id: llm-pi-ai\n  config:\n    providers:\n")
 	for _, providerID := range providers {
@@ -305,7 +292,7 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 			// Keyed by the listing's provider name, not the route id: the patch
 			// being replaced may predate the shell prefix, and a miss here would
 			// let a migration sync raise a window it was supposed to inherit.
-			window, note := windowFor(model, modelOverride, cap, opts.DeclaredWindows[providerID+"/"+model.ID])
+			window, note := windowFor(model, modelOverride)
 			maxTokens := model.MaxTokens
 			if modelOverride.MaxTokens > 0 {
 				maxTokens = modelOverride.MaxTokens
@@ -346,10 +333,16 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 
 // windowFor decides the declared window and the comment that explains it.
 //
-// The rule is: an override wins; otherwise the advertised value is capped. A
-// route that advertises nothing gets the cap, because the catalog needs some
-// number and dsh-go's own assumption for an undeclared window is exactly this.
-func windowFor(model remoteModel, modelOverride override, cap, declared int) (int, string) {
+// The rule is DSH's: an override wins, otherwise the advertised value is used
+// verbatim. capacity() in packages/llm/llm-pi-ai/src/live-catalog.ts takes the
+// first positive number and does not bound it, so a route that advertises a
+// megatoken is recorded as one.
+//
+// A model that advertises nothing gets no window rather than an invented one.
+// Compaction then falls back to the catalog default window, the nearest thing to
+// DSH's behavior: DSH refuses a model without a window when compaction is
+// configured, instead of guessing one.
+func windowFor(model remoteModel, modelOverride override) (int, string) {
 	advertised := model.ContextWindow
 	advertisedText := "none"
 	if advertised > 0 {
@@ -362,26 +355,10 @@ func windowFor(model remoteModel, modelOverride override, cap, declared int) (in
 		}
 		return modelOverride.ContextWindow, note
 	}
-	// A value the patch already declares is never raised by a regeneration.
-	// The number is what compaction sizes itself against, and it was chosen
-	// against measurements (see the opencode entry: 30000, after a 203k request
-	// was rejected). Leaving it to "someone remembers to write an override" is
-	// how a sync silently turned 30000 into 128000.
-	//
-	// The note only mentions inheritance when inheritance actually decided
-	// something. A file that already holds what the rule would write must keep
-	// its wording, or every regeneration rewrites the same numbers with a
-	// different comment and --check can never pass.
-	if declared > 0 && declared != ruleWindow(model, cap) {
-		return declared, fmt.Sprintf("advertised: %s; applied: %d (kept from the previous patch)", advertisedText, declared)
-	}
-	if advertised > 0 && advertised <= cap {
+	if advertised > 0 {
 		return advertised, fmt.Sprintf("advertised: %d; applied: %d", advertised, advertised)
 	}
-	if advertised > cap {
-		return cap, fmt.Sprintf("advertised: %d; applied: %d (capped; the route may accept less)", advertised, cap)
-	}
-	return cap, fmt.Sprintf("advertised: none; applied: %d (dsh-go's undeclared-window assumption)", cap)
+	return 0, "advertised: none; no window declared, compaction uses the catalog default"
 }
 
 // majorityDefaultEffort picks the effort most of a provider's models start on.
@@ -512,11 +489,10 @@ func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 		return SyncResult{}, err
 	}
 	rendered, err := Generate(models, GenerateOptions{
-		SourceURL:       opts.SourceURL,
-		Overrides:       value,
-		OverridesAt:     opts.OverridesPath,
-		Shell:           opts.Shell,
-		DeclaredWindows: declaredWindows(opts.OutPath, resolveShell(opts.Shell)),
+		SourceURL:   opts.SourceURL,
+		Overrides:   value,
+		OverridesAt: opts.OverridesPath,
+		Shell:       opts.Shell,
 	})
 	if err != nil {
 		return SyncResult{}, err
@@ -568,38 +544,6 @@ func filepathDir(path string) string {
 		return "."
 	}
 	return path[:index]
-}
-
-// declaredWindows reads the windows the patch on disk already declares.
-//
-// A missing or unreadable patch is not an error: it means there is nothing to
-// preserve, and the first generation is exactly when there is not.
-// Keys are the listing's own provider name, with any shell prefix removed, so a
-// patch written before the prefix existed still matches what the listing calls
-// the same upstream.
-func declaredWindows(path, shell string) map[string]int {
-	catalog, err := LoadPatch(path)
-	if err != nil || catalog == nil {
-		return nil
-	}
-	out := map[string]int{}
-	for _, provider := range catalog.Providers {
-		bare := strings.TrimPrefix(provider.ID, shell+"-")
-		for _, model := range provider.Models {
-			if model.ContextWindow > 0 {
-				out[bare+"/"+model.ID] = model.ContextWindow
-			}
-		}
-	}
-	return out
-}
-
-// ruleWindow is the window the rules would choose with nothing carried over.
-func ruleWindow(model remoteModel, cap int) int {
-	if model.ContextWindow > 0 && model.ContextWindow <= cap {
-		return model.ContextWindow
-	}
-	return cap
 }
 
 // resolveShell returns the route prefix for a run.

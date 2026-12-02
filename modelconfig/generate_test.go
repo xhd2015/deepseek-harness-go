@@ -35,17 +35,18 @@ func remote(id, owner string, window int, efforts ...string) remoteModel {
 	}
 }
 
-// TestWindowIsNotCopiedFromTheListing pins the rule that keeps compaction
-// honest: a route can advertise a megatoken and still reject a 203k request, so
-// the declared window is capped unless an override says otherwise.
-func TestWindowIsNotCopiedFromTheListing(t *testing.T) {
+// TestWindowFollowsTheListing pins DSH's rule: the advertised window is used
+// verbatim, and a model that advertises none gets no window rather than an
+// invented one. capacity() in packages/llm/llm-pi-ai/src/live-catalog.ts takes
+// the first positive number and never bounds it, so a megatoken route really is
+// recorded as a megatoken.
+func TestWindowFollowsTheListing(t *testing.T) {
 	models := []remoteModel{
 		remote("big", "p", 1000000, "high"),
 		remote("small", "p", 30000, "high"),
 		remote("none", "p", 0, "high"),
 	}
 	overrides := overrides{
-		Cap: 128000,
 		Models: map[string]override{
 			"llm-proxy-p/small": {ContextWindow: 20000, Reason: "203k rejected"},
 		},
@@ -56,17 +57,21 @@ func TestWindowIsNotCopiedFromTheListing(t *testing.T) {
 	}
 	text := string(out)
 
-	if !strings.Contains(text, "advertised: 1000000; applied: 128000") {
-		t.Fatalf("the capped route does not say what it advertises:\n%s", text)
+	if !strings.Contains(text, "advertised: 1000000; applied: 1000000") {
+		t.Fatalf("the advertised window was not used verbatim:\n%s", text)
 	}
-	if !strings.Contains(text, "contextWindow: 128000") {
-		t.Fatalf("the advertised megatoken survived the cap:\n%s", text)
+	if !strings.Contains(text, "contextWindow: 1000000") {
+		t.Fatalf("the advertised megatoken was lost:\n%s", text)
 	}
 	if !strings.Contains(text, "advertised: 30000; applied: 20000 (203k rejected)") {
 		t.Fatalf("an override lost its reason:\n%s", text)
 	}
-	if !strings.Contains(text, "advertised: none; applied: 128000") {
-		t.Fatalf("an undeclared window did not fall back to the assumption:\n%s", text)
+	// Nothing is invented for a model that declares nothing.
+	if strings.Contains(text, "advertised: none; no window declared, compaction uses the catalog default\n            contextWindow:") {
+		t.Fatalf("an undeclared window was invented:\n%s", text)
+	}
+	if !strings.Contains(text, "advertised: none; no window declared, compaction uses the catalog default") {
+		t.Fatalf("an undeclared window is not explained:\n%s", text)
 	}
 }
 
@@ -178,7 +183,6 @@ func TestGeneratedPatchLoads(t *testing.T) {
 		remote("deepseek-v4.1-flash", "opencode", 0, "low", "high", "max"),
 	}
 	value := overrides{
-		Cap: 128000,
 		Providers: map[string]override{
 			"commandcode": {API: "anthropic-messages", DisplayName: "Command Code (llm-proxy)"},
 		},
@@ -208,70 +212,31 @@ func TestGeneratedPatchLoads(t *testing.T) {
 	if route.Protocol != "anthropic-messages" {
 		t.Fatalf("protocol = %q, want anthropic-messages", route.Protocol)
 	}
-	// The window that reaches compaction is the capped one, not the advertised.
-	if route.ContextWindow != 128000 {
-		t.Fatalf("contextWindow = %d, want the capped 128000", route.ContextWindow)
+	// The window that reaches compaction is the advertised one.
+	if route.ContextWindow != 1000000 {
+		t.Fatalf("contextWindow = %d, want the advertised 1000000", route.ContextWindow)
 	}
 }
 
-// TestRegenerationNeverRaisesADeclaredWindow is the rule that stops a sync from
-// undoing a measured choice. The opencode route declares 30000 because a 203k
-// request was rejected on it; the listing says nothing for that route, so the
-// old cap rule would have written 128000 and quadrupled the compaction window.
-func TestRegenerationNeverRaisesADeclaredWindow(t *testing.T) {
-	models := []remoteModel{
-		remote("declared-small", "p", 0, "high"),
-		remote("declared-big", "p", 1000000, "high"),
-		remote("brand-new", "p", 0, "high"),
-	}
-	declared := map[string]int{
-		"p/declared-small": 30000,
-		// A declared value larger than the cap is still the declared value: the
-		// rule is "do not raise", not "quietly lower".
-		"p/declared-big": 200000,
-	}
+// TestOverrideBeatsTheAdvertisedWindow keeps the escape hatch: a measurement can
+// move a window, and that is the only thing allowed to contradict the listing.
+func TestOverrideBeatsTheAdvertisedWindow(t *testing.T) {
+	models := []remoteModel{remote("m", "p", 1000000, "high")}
 	out, err := Generate(models, GenerateOptions{
-		SourceURL:       "http://proxy",
-		Overrides:       overrides{Cap: 128000},
-		DeclaredWindows: declared,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(out)
-	if !strings.Contains(text, "applied: 30000 (kept from the previous patch)") {
-		t.Fatalf("the declared 30000 was not kept:\n%s", text)
-	}
-	if strings.Contains(text, "applied: 128000 (dsh-go's undeclared-window assumption)\n            contextWindow: 128000\n            reasoningEfforts:\n              low: Low\n              medium: Medium\n              high: High\n              xhigh: Xhigh\n              max: Max\n          - id: claude") {
-		t.Fatalf("a declared route was overwritten:\n%s", text)
-	}
-	// A model with nothing declared still falls back to the cap.
-	if !strings.Contains(text, "applied: 128000 (dsh-go's undeclared-window assumption)") {
-		t.Fatalf("the new route lost its fallback:\n%s", text)
-	}
-	// An override still wins over a declared value.
-	if !strings.Contains(text, "applied: 200000 (kept from the previous patch)") {
-		t.Fatalf("the declared large value was lowered or lost:\n%s", text)
-	}
-}
-
-// TestOverrideBeatsDeclared keeps the escape hatch: a measurement can move a
-// window, and that is the only thing allowed to.
-func TestOverrideBeatsDeclared(t *testing.T) {
-	models := []remoteModel{remote("m", "p", 0, "high")}
-	out, err := Generate(models, GenerateOptions{
-		SourceURL:       "http://proxy",
-		DeclaredWindows: map[string]int{"p/m": 30000},
+		SourceURL: "http://proxy",
 		Overrides: overrides{
-			Cap:    128000,
 			Models: map[string]override{"llm-proxy-p/m": {ContextWindow: 20000, Reason: "measured again"}},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(out), "applied: 20000 (measured again)") {
-		t.Fatalf("the override did not win:\n%s", out)
+	text := string(out)
+	if !strings.Contains(text, "advertised: 1000000; applied: 20000 (measured again)") {
+		t.Fatalf("the override did not win:\n%s", text)
+	}
+	if strings.Contains(text, "contextWindow: 1000000") {
+		t.Fatalf("the advertised value leaked past the override:\n%s", text)
 	}
 }
 
@@ -286,7 +251,6 @@ func TestSecondGenerationIsIdentical(t *testing.T) {
 		remote("advertised-big", "p", 1000000, "high"),
 	}
 	overrides := overrides{
-		Cap: 128000,
 		Models: map[string]override{
 			"llm-proxy-p/measured": {ContextWindow: 30000, Reason: "203k rejected"},
 		},
@@ -295,16 +259,11 @@ func TestSecondGenerationIsIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Feed the first output back as the declared windows, the way the next run
-	// reads the file it just wrote.
-	declared := map[string]int{}
-	for key, window := range map[string]int{"p/advertised-none": 128000, "p/measured": 30000, "p/advertised-big": 128000} {
-		declared[key] = window
-	}
+	// A second run over the same listing and overrides: with no carried-over
+	// state left, the bytes must match or --check could never pass.
 	second, err := Generate(models, GenerateOptions{
-		SourceURL:       "http://proxy",
-		Overrides:       overrides,
-		DeclaredWindows: declared,
+		SourceURL: "http://proxy",
+		Overrides: overrides,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -384,40 +343,6 @@ func TestBareNameAliasKeepsHistoricalSelections(t *testing.T) {
 		if !strings.HasPrefix(provider.ID, "llm-proxy-") {
 			t.Fatalf("an alias leaked into the catalog as %q", provider.ID)
 		}
-	}
-}
-
-// TestMigrationSyncKeepsDeclaredWindows is the trap a rename sets: the patch
-// being replaced keys its windows by the bare name, the new one by the prefixed
-// name, and a lookup missed across that boundary would let the migration itself
-// raise a window it was supposed to inherit.
-func TestMigrationSyncKeepsDeclaredWindows(t *testing.T) {
-	// Written the way the pre-migration generator wrote it: bare provider names.
-	old := []byte("" +
-		"- id: llm-pi-ai\n" +
-		"  config:\n" +
-		"    providers:\n" +
-		"      opencode:\n" +
-		"        displayName: OpenCode (llm-proxy)\n" +
-		"        api: openai-chat\n" +
-		"        baseURL: http://proxy/v1\n" +
-		"        models:\n" +
-		"          - id: deepseek-v4.1-flash\n" +
-		"            contextWindow: 30000\n")
-	path := writeTemp(t, old)
-	// The migration run: prefixed ids, inheriting from the bare-keyed file.
-	declared := declaredWindows(path, DefaultShell)
-	if declared["opencode/deepseek-v4.1-flash"] != 30000 {
-		t.Fatalf("the declared window was not found across the rename: %v", declared)
-	}
-	out, err := Generate([]remoteModel{
-		remote("deepseek-v4.1-flash", "opencode", 0, "high"),
-	}, GenerateOptions{SourceURL: "http://proxy", DeclaredWindows: declared})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(out), "contextWindow: 30000") {
-		t.Fatalf("the migration raised the window:\n%s", out)
 	}
 }
 

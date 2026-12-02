@@ -23,22 +23,14 @@ byte-identical and `--check` is a gate rather than a diff nobody reads.
 
 ## Two fields are not copied
 
-**`contextWindow`.** A route can advertise `1000000` and still reject a `203k`
-request — that is exactly what was measured on the opencode route on 2026-11-24.
-Compaction sizes itself against the declared window, so copying the advertised
-number reintroduces over-window requests. The generator therefore applies, in
-order:
-
-1. an override from `cordis.overrides.yml`;
-2. **a window the patch on disk already declares** — never raised;
-3. `min(advertised, cap)`;
-4. the cap.
-
-Rule 2 exists because rule 3 is not enough: the opencode route advertises nothing,
-so a first sync wrote the cap and took that route's compaction window from 30000 to
-128000. Relying on "someone remembers to write an override" is not a policy. The
-carried value is mentioned in the comment only when it actually decided something,
-so a second run produces identical bytes and `--check` stays a gate.
+**`contextWindow`.** The listing's value is used verbatim, the way DSH reads it:
+`capacity()` in `packages/llm/llm-pi-ai/src/live-catalog.ts` returns the first
+positive number and does not bound it, so a route that advertises a megatoken is
+recorded as a megatoken. A model that advertises nothing gets no `contextWindow`
+line instead of an invented one; compaction then falls back to the catalog default
+window. An override is the only thing that may contradict the listing, and it is
+for a measurement (see the opencode entry: 30000, after a 203k request was
+rejected there).
 
 **`protocol`.** The listing says `openai-responses` for the opencode routes while
 the patch in use says `openai-chat`, and sessions on it work. Changing the wire is

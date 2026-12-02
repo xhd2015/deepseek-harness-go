@@ -117,6 +117,11 @@ type PromptRequest struct {
 	// Continuation opens a turn without appending a user message. History
 	// injection and editing use it to let the agent act on committed events.
 	Continuation bool
+	// Mode is where a prompt goes when the session is already running: "queue"
+	// (the default) waits for the next turn, "steer" is inserted at the current
+	// turn's next step boundary. DSH keeps the same two queues
+	// (packages/core/agent-loop/src/inbox.ts).
+	Mode string
 }
 
 // Runner serializes turns per session.
@@ -136,6 +141,8 @@ type Runner struct {
 	// log. The follow-up must start only after the current turn has fully unwound,
 	// because Start refuses a session that is still running.
 	pendingFollowup map[string]bool
+	// inboxes holds prompts that arrived while a turn was running.
+	inboxes map[string]*inbox
 	// paused marks a session whose last turn was suspended rather than stopped.
 	paused map[string]bool
 	// maintenance marks a session whose agent is busy with work that opens no turn.
@@ -301,7 +308,10 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	r.mu.Lock()
 	if _, running := r.cancels[id]; running {
 		r.mu.Unlock()
-		return false
+		// Busy is not an error: the prompt waits in the queue its mode names, the
+		// way DSH's inbox does. Returning false here used to make the page show a
+		// failure for a prompt that should simply have waited.
+		return r.enqueue(id, req)
 	}
 	if r.maintenance[id] {
 		// Maintenance needs the agent to itself: a turn opening here would read a

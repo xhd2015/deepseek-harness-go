@@ -224,14 +224,16 @@ func (s *Service) prompt(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if request.Mode == "steer" {
-		s.cfg.Runner.Cancel(request.SessionID)
-	}
+	// The mode decides where a prompt goes when the session is already running:
+	// "steer" is inserted at the current turn's next step boundary, "queue" waits for
+	// the next turn. Neither cancels the running turn -- cancelling would discard the
+	// tool call in flight, which is what this used to do.
 	started := s.cfg.Runner.Start(context.Background(), agent.PromptRequest{
 		Session:        opened,
 		Content:        parts,
 		RPCID:          request.RequestID,
 		ClientTimeZone: request.ClientTimeZone,
+		Mode:           request.Mode,
 	})
 	if !started {
 		return nil, &mux.Failure{

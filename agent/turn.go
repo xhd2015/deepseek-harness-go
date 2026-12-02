@@ -23,12 +23,32 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) {
 	if err := r.ensurePreamble(sess); err != nil {
 		r.logf("session %s: preamble: %v", sess.ID(), err)
 	}
-	turn := nextTurn(sess.Events())
-	// A bug in one model turn must cost that turn, not the process: without
-	// this, a decoder fault leaves the turn open and takes every other session
-	// down with it.
-	defer r.recoverTurn(sess, turn)
-	r.driveTurn(ctx, req, sess, turn)
+	for {
+		turn := nextTurn(sess.Events())
+		// A bug in one model turn must cost that turn, not the process: without
+		// this, a decoder fault leaves the turn open and takes every other session
+		// down with it.
+		func() {
+			defer r.recoverTurn(sess, turn)
+			r.driveTurn(ctx, req, sess, turn)
+		}()
+		// A prompt queued for the next turn runs without waiting for the page to ask
+		// again: DSH's inbox drains at the turn boundary, not on a new request.
+		// A steered prompt that arrived too late for a step boundary is promoted to the
+		// next turn rather than dropped: the reader sent it, so it must run.
+		r.promoteSteered(sess.ID())
+		if ctx.Err() != nil {
+			// A paused or cancelled turn keeps its queue: the reader's unsent work
+			// must survive a suspension, which is what DSH's keepInbox means. Taking
+			// a prompt here would drop it, because this turn is over.
+			return
+		}
+		next, ok := r.takeNextTurn(sess.ID())
+		if !ok {
+			return
+		}
+		req = next
+	}
 }
 
 // driveTurn runs one turn, from its opening event to its close.
@@ -235,6 +255,17 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// because the step was cancelled.
 		r.answerMissingToolResults(sess, turn, step, calls)
 		r.endStep(sess, turn, step)
+		// A prompt steered during this step joins the turn at this boundary: it
+		// becomes a user message the next request carries, without cancelling the
+		// turn that produced the tool results above.
+		if queued, ok := r.takeNextStep(sess.ID()); ok && ctx.Err() == nil {
+			if err := r.appendQueuedUser(sess, queued); err != nil {
+				r.logf("session %s: append steered prompt: %v", sess.ID(), err)
+				r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+				return
+			}
+			continue
+		}
 		if ctx.Err() != nil {
 			r.endTurn(sess, turn, haltedReason(ctx))
 			return

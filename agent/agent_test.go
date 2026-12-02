@@ -293,8 +293,13 @@ func TestCancelAbortsTheTurn(t *testing.T) {
 
 	runner.Start(context.Background(), PromptRequest{Session: opened, Content: []ContentPart{{Type: "text", Text: "slow"}}})
 	waitFor(t, func() bool { return runner.Busy(opened.ID()) && opened.Busy() })
-	if runner.Start(context.Background(), PromptRequest{Session: opened, Content: []ContentPart{{Type: "text", Text: "again"}}}) {
-		t.Fatal("Start accepted a second concurrent turn")
+	// A prompt that arrives while a turn runs is queued for the next turn, not
+	// refused: DSH's inbox holds it (packages/core/agent-loop/src/inbox.ts).
+	if !runner.Start(context.Background(), PromptRequest{Session: opened, Content: []ContentPart{{Type: "text", Text: "again"}}}) {
+		t.Fatal("a prompt arriving during a turn was refused instead of queued")
+	}
+	if turns, steps := runner.queued(opened.ID()); turns != 1 || steps != 0 {
+		t.Fatalf("queue = %d turn / %d step, want 1/0", turns, steps)
 	}
 	if !runner.Cancel(opened.ID()) {
 		t.Fatal("Cancel reported no running turn")

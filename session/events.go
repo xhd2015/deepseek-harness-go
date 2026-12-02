@@ -10,9 +10,14 @@ const (
 	EventApprovalDecided  = "approval/decided"
 	EventModelSelection   = "model/selection"
 	// EventAgentPreset records a preset switch the session made after creation.
-	EventAgentPreset      = "agent/preset"
-	EventRequestHeader    = "request/header"
-	EventRequestContext   = "request/context"
+	EventAgentPreset    = "agent/preset"
+	EventRequestHeader  = "request/header"
+	EventRequestContext = "request/context"
+	// EventRequestFrame prices the request a step sends: the conversation, the system
+	// prompt, and the tool schema. DSH reports these through token-meter's breakdown
+	// projection; recording them per request lets any client read the same three
+	// numbers without re-folding the log.
+	EventRequestFrame     = "request/frame"
 	EventTurnStart        = "turn/start"
 	EventTurnEnd          = "turn/end"
 	EventStepStart        = "step/start"
@@ -60,6 +65,7 @@ var KnownEventTypes = map[string]bool{
 	EventAgentPreset:      true,
 	EventRequestHeader:    true,
 	EventRequestContext:   true,
+	EventRequestFrame:     true,
 	EventTurnStart:        true,
 	EventTurnEnd:          true,
 	EventStepStart:        true,

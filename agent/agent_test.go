@@ -130,6 +130,9 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		// The route and window this request used, the row a context panel divides
 		// occupancy by. It sits after the header because it is written with it.
 		session.EventRequestContext,
+		// The three parts of the frame this request sent, priced where the route,
+		// system prompt and tool schema were all in hand.
+		session.EventRequestFrame,
 		// The system prompt the request carried, written because this session had
 		// recorded none yet: a step that changes no section adds no row.
 		session.EventSystemMessage,

@@ -492,3 +492,20 @@ func estimateChars(text string) int64 {
 	}
 	return int64((len(text) + charsPerToken - 1) / charsPerToken)
 }
+
+// logRequestFrame records the three parts of the request this step is about to send.
+//
+// systemPromptFor is deliberately the computed prompt, not the recorded one: a session
+// written before system rows existed still sends a real system prompt, and reporting 0
+// for it would hide that cost inside the conversation's part.
+func (r *Runner) logRequestFrame(sess *session.Session, route modelconfig.Route) error {
+	surface, system, tools := r.requestFrameBreakdown(sess)
+	_, err := sess.Append(session.EventRequestFrame, map[string]any{
+		"provider": route.Provider,
+		"model":    route.Model,
+		"surface":  surface,
+		"system":   system,
+		"tools":    tools,
+	})
+	return err
+}

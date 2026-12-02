@@ -161,6 +161,14 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
+		// The frame this step actually sends, priced once here where the route, the
+		// system prompt and the tool schema are all in hand. A client reads the three
+		// numbers off the log instead of re-deriving them, and an incremental reader
+		// folds one row per request rather than the whole artifact.
+		if err := r.logRequestFrame(sess, route); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
+		}
 		// Proactive layer: a request that would exceed the route's image budget
 		// drops its oldest images now, so the provider never has to reject it.
 		if dropped, err := r.enforceImageBudget(sess, imageBudgetOf(route.ImageBudget)); err != nil {

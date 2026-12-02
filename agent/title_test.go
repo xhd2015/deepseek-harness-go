@@ -171,6 +171,44 @@ func TestTitleProviderReplacesTheFallback(t *testing.T) {
 	if n := titleRequestCount(opened.Events()); n != 1 {
 		t.Fatalf("title requests = %d, want 1", n)
 	}
+	// The audit row must name the strategy, the exact message it sent, and the cap
+	// it applied; without those a reader cannot tell what produced the title.
+	var record struct {
+		TitleProvider   string `json:"titleProvider"`
+		MaxTokens       int    `json:"maxTokens"`
+		ReasoningEffort string `json:"reasoningEffort"`
+		Messages        []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	for _, event := range opened.Events() {
+		if event.Type == session.EventSessionTitleLlmRequest {
+			if err := json.Unmarshal(event.Data, &record); err != nil {
+				t.Fatalf("title request record: %v", err)
+			}
+		}
+	}
+	if record.TitleProvider != titleProviderID {
+		t.Fatalf("titleProvider = %q, want %q", record.TitleProvider, titleProviderID)
+	}
+	if record.MaxTokens != titleMaxOutputTokens {
+		t.Fatalf("maxTokens = %d, want %d", record.MaxTokens, titleMaxOutputTokens)
+	}
+	if len(record.Messages) != 1 || record.Messages[0].Role != "user" {
+		t.Fatalf("messages = %+v, want the one user message", record.Messages)
+	}
+	if len(record.Messages[0].Content) != 1 || !strings.Contains(record.Messages[0].Content[0].Text, "check the notification trigger") {
+		t.Fatalf("the recorded message does not carry the input: %+v", record.Messages[0].Content)
+	}
+	if record.ReasoningEffort != "" {
+		// This fixture's route declares no ladder, so the field must be absent
+		// rather than an empty claim of a choice.
+		t.Fatalf("reasoningEffort = %q on a route with no ladder", record.ReasoningEffort)
+	}
 	if titleCalls, _ := model.counts(); titleCalls != 1 {
 		t.Fatalf("model title calls = %d, want 1", titleCalls)
 	}

@@ -33,9 +33,9 @@ const (
 	// a reader of either log sees the same word.
 	titleProviderID = "session-title-first-prompt-llm"
 
-	titleTargetWords        = 5
+	titleTargetWords         = 5
 	titleTargetCJKCharacters = 10
-	titleMaxInputBytes      = 4096
+	titleMaxInputBytes       = 4096
 	// titleMaxOutputTokens is the ceiling against runaway output, not a length
 	// target: the prompt keeps titles short while reasoning still counts here.
 	titleMaxOutputTokens = 4096
@@ -189,21 +189,38 @@ func (r *Runner) generateTitle(sess *session.Session, client *llm.Client, reques
 		r.logf("session %s: title: %v", sess.ID(), err)
 		return
 	}
+	system := titleSystemPrompt()
 	// The request is logged before dispatch so the log explains where a title came
 	// from even when the call never answers.
 	messageSeqs := make([]int64, 0, len(request.humans))
 	for _, human := range request.humans {
 		messageSeqs = append(messageSeqs, human.Seq)
 	}
-	if _, err := sess.Append(session.EventSessionTitleLlmRequest, map[string]any{
+	record := map[string]any{
 		"titleProvider": titleProviderID,
 		"messageSeqs":   messageSeqs,
 		"route": map[string]any{
 			"provider": request.route.Provider,
 			"model":    request.route.Model,
 		},
-		"system": titleSystemPrompt(),
-	}); err != nil {
+		"system": system,
+		// The exact user message the call was made with, in the same shape DSH
+		// records: the system prompt is its own field, so this holds one element.
+		// Without it the record says a strategy ran but not what it was given.
+		"messages": []map[string]any{{
+			"role":    "user",
+			"content": []map[string]any{{"type": "text", "text": input}},
+			"source":  map[string]any{"kind": "dsh-session-title-llm"},
+		}},
+		"maxTokens": titleMaxOutputTokens,
+	}
+	// Omitted rather than empty when the route declared no ladder, matching DSH:
+	// an absent field means "the route's own default", an empty one would claim a
+	// choice nobody made.
+	if request.effort != "" {
+		record["reasoningEffort"] = request.effort
+	}
+	if _, err := sess.Append(session.EventSessionTitleLlmRequest, record); err != nil {
 		r.logf("session %s: title request record: %v", sess.ID(), err)
 		return
 	}
@@ -216,7 +233,7 @@ func (r *Runner) generateTitle(sess *session.Session, client *llm.Client, reques
 		MaxTokens:       titleMaxOutputTokens,
 		SessionID:       sess.ID(),
 		Messages: []llm.Message{
-			{Role: "system", Content: titleSystemPrompt()},
+			{Role: "system", Content: system},
 			{Role: "user", Content: input},
 		},
 	}, func(llm.Chunk) error { return nil })

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -622,6 +623,84 @@ func TestTurnRunsASecondToolCallingStep(t *testing.T) {
 			if data.Reason.Kind == "error" {
 				t.Fatalf("turn ended with an error: %s", event.Data)
 			}
+		}
+	}
+}
+
+// TestTurnIsNotCappedAtAStepCount is the behavior a fixed step cap broke: a task
+// that legitimately needs more steps than the old default of 8 must run to its
+// own end, not be truncated and reported as an error.
+//
+// DSH has no count for this. Its loop is `while (true)` and exits on a step with
+// no tool calls, on max-tokens, or on abort
+// (packages/core/agent-loop/src/agent.ts), so a turn lasts exactly as long as the
+// model keeps asking for tools.
+func TestTurnIsNotCappedAtAStepCount(t *testing.T) {
+	const toolSteps = 11 // more than the old default of 8
+	toolCall := func(n int) string {
+		return "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-` + strconv.Itoa(n) +
+			`","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]}}]}` + "\n\n" +
+			"data: " + `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" +
+			"data: [DONE]\n\n"
+	}
+	bodies := make([]string, 0, toolSteps+1)
+	for n := 0; n < toolSteps; n++ {
+		bodies = append(bodies, toolCall(n))
+	}
+	bodies = append(bodies,
+		"data: "+`{"choices":[{"delta":{"content":"finished"}}]}`+"\n\n"+
+			"data: "+`{"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+			"data: [DONE]\n\n")
+	model := &scriptedModel{bodies: bodies}
+	server := httptest.NewServer(model)
+	t.Cleanup(server.Close)
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened, err := store.Create(t.TempDir(), "std-no-subagent")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	runner := New(Config{
+		Client:   llm.New(llm.Config{BaseURL: server.URL, Model: "fake-model", APIKey: "k"}),
+		Provider: "fake-provider",
+		Model:    "fake-model",
+	})
+	t.Cleanup(runner.Close)
+	if !runner.Start(context.Background(), PromptRequest{
+		Session: opened, Content: []ContentPart{{Type: "text", Text: "keep working"}}, RPCID: "rpc-long",
+	}) {
+		t.Fatal("Start reported the session was busy")
+	}
+	waitIdle(t, runner, opened)
+
+	if got := model.steps(); got != toolSteps+1 {
+		t.Fatalf("model was called %d times, want %d (one per step)", got, toolSteps+1)
+	}
+	events := opened.Events()
+	for _, event := range events {
+		if event.Type != session.EventTurnEnd {
+			continue
+		}
+		var data struct {
+			Reason struct {
+				Kind  string `json:"kind"`
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			} `json:"reason"`
+		}
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			t.Fatalf("turn end: %v", err)
+		}
+		if data.Reason.Kind == "error" {
+			t.Fatalf("a %d-step turn must complete, got %s: %s", toolSteps, data.Reason.Error.Code, event.Data)
+		}
+		if data.Reason.Kind != "completed" {
+			t.Fatalf("turn end reason = %+v", data.Reason)
 		}
 	}
 }

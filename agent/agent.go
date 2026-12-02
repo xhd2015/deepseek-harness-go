@@ -92,9 +92,7 @@ type Config struct {
 	// ModelsPath is the patch file the catalog was loaded from. Empty means the
 	// catalog came from the single-route fallback.
 	ModelsPath string
-	// MaxSteps caps model steps per turn. Zero uses the default of 8.
-	MaxSteps int
-	Logf     func(format string, args ...any)
+	Logf       func(format string, args ...any)
 }
 
 // PromptRequest is one accepted prompt.
@@ -158,9 +156,6 @@ func New(cfg Config) *Runner {
 	}
 	if cfg.SystemPrompt == "" {
 		cfg.SystemPrompt = DefaultSystemPrompt
-	}
-	if cfg.MaxSteps <= 0 {
-		cfg.MaxSteps = 8
 	}
 	tools := NewToolExecutor(cfg.ToolRoot)
 	tools.SetPolicy(cfg.PermissionPreset, cfg.SandboxMode)

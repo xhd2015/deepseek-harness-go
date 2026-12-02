@@ -104,7 +104,16 @@ func (r *Runner) startContinuationTurn(sess *session.Session, _ PromptRequest, t
 }
 
 func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, route modelconfig.Route, client *llm.Client) {
-	for step := 1; step <= r.cfg.MaxSteps; step++ {
+	// A turn is bounded by what the model asks for, not by a step count: it runs
+	// while each step returns tool calls and ends at the first step that returns
+	// none. That is the rule DSH uses -- its loop is `while (true)` and exits on a
+	// step with no tool calls, on max-tokens, on abort, or when the turn has no
+	// further input (packages/core/agent-loop/src/agent.ts).
+	//
+	// A fixed cap is not a safety net here: it truncates exactly the long tasks
+	// that legitimately need many steps and reports them as an error, while the
+	// loop already stops on its own the moment the model stops calling tools.
+	for step := 1; ; step++ {
 		if ctx.Err() != nil {
 			r.endTurn(sess, turn, abortedReason())
 			return
@@ -178,13 +187,6 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		r.endStep(sess, turn, step)
 		if ctx.Err() != nil {
 			r.endTurn(sess, turn, abortedReason())
-			return
-		}
-		if step == r.cfg.MaxSteps {
-			r.endTurn(sess, turn, map[string]any{
-				"kind":  "error",
-				"error": map[string]any{"code": "MAX_STEPS", "message": fmt.Sprintf("turn reached the %d-step limit", r.cfg.MaxSteps)},
-			})
 			return
 		}
 	}

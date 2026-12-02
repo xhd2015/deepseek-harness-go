@@ -135,3 +135,27 @@ func TestRequestFrameStableAcrossTurns(t *testing.T) {
 		t.Fatalf("surface did not grow: %d -> %d", frames[0].Surface, frames[1].Surface)
 	}
 }
+
+// TestRequestFrameBreakdownIsReadOnly: the entry a reader uses for a log without a
+// recorded frame must not write one. A frame that was never sent must not be recorded
+// as if it had been.
+func TestRequestFrameBreakdownIsReadOnly(t *testing.T) {
+	runner, opened, _ := newTitleFixture(t, "Name")
+	if _, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+		"content": []map[string]any{{"type": "text", "text": "historical"}},
+		"source":  map[string]any{"kind": "user"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(opened.Events())
+	surface, system, tools := runner.RequestFrameBreakdown(opened)
+	if surface <= 0 || system <= 0 || tools <= 0 {
+		t.Fatalf("breakdown = %d/%d/%d, want three positive parts", surface, system, tools)
+	}
+	if got := len(opened.Events()); got != before {
+		t.Fatalf("the read-only breakdown wrote %d events", got-before)
+	}
+	if frames := requestFrames(t, opened); len(frames) != 0 {
+		t.Fatalf("the breakdown recorded %d request/frame rows", len(frames))
+	}
+}

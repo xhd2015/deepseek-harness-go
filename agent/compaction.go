@@ -509,3 +509,16 @@ func (r *Runner) logRequestFrame(sess *session.Session, route modelconfig.Route)
 	})
 	return err
 }
+
+// RequestFrameBreakdown reports the three parts of the frame this session would send
+// now: the conversation, the system prompt (computed when no row records it), and the
+// tool schema.
+//
+// It exists for a reader holding a log that has no request/frame row -- a session
+// written before frames were recorded. It is read-only and prices one frame, so a
+// caller must cache the answer rather than ask per view; nothing here writes to the
+// log, because a frame that was never sent must not be recorded as if it had been.
+func (r *Runner) RequestFrameBreakdown(sess *session.Session) (surface, system, tools int64) {
+	surface, system, tools = r.requestFrameBreakdown(sess)
+	return surface, system, tools
+}

@@ -293,6 +293,26 @@ func (s *Service) resume(args json.RawMessage) (any, error) {
 	return map[string]any{"resumed": s.cfg.Runner.Resume(request.SessionID, opened)}, nil
 }
 
+// breakdown answers session/breakdown: the request frame a session would send now, for
+// a reader whose log predates the request/frame row. Read-only and cached by the caller.
+func (s *Service) breakdown(args json.RawMessage) (any, error) {
+	var request struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := decodeRequest(args, &request); err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
+	if s.cfg.Runner == nil {
+		return nil, fail(CodeUnimplemented, "no runner is configured")
+	}
+	opened, err := s.openSession(request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	surface, system, tools := s.cfg.Runner.RequestFrameBreakdown(opened)
+	return map[string]any{"surface": surface, "system": system, "tools": tools}, nil
+}
+
 // page answers session/page.
 func (s *Service) page(args json.RawMessage) (any, error) {
 	var request pageRequest

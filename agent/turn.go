@@ -695,10 +695,10 @@ func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int,
 		if answered[call.seq] {
 			continue
 		}
-		outcome := ToolOutcome{
-			Text:    "the step ended before this tool produced a result",
-			IsError: true,
-		}
+		// The wording and code are the session repair module's: a call that started
+		// and lost its result is an unknown outcome, which the model must not retry
+		// blindly when the tool may have had side effects.
+		text, code, name := session.CloserWording(session.CloseCauseInterrupted, true)
 		data := map[string]any{
 			"turn": turn,
 			"step": step,
@@ -706,15 +706,11 @@ func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int,
 				"id":         session.NewID(),
 				"role":       "tool",
 				"toolCallId": call.block.ID,
-				"content":    toolResultContent(outcome, call.block.ID),
+				"content":    []any{map[string]any{"type": "text", "text": text}},
 				"source":     map[string]any{"kind": "tool", "callId": call.block.ID},
 				"isError":    true,
 			},
-			"error": map[string]any{
-				"name":   "ToolError",
-				"code":   "TOOL_ERROR",
-				"reason": outcome.Text,
-			},
+			"error": map[string]any{"name": name, "code": code},
 		}
 		if _, err := sess.AppendWithSource(session.EventToolResult, data, []int64{call.seq}); err != nil {
 			r.logf("session %s: recover tool result for call %s: %v", sess.ID(), call.block.ID, err)

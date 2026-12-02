@@ -455,6 +455,16 @@ func lastSelection(sess *session.Session) modelconfig.Selection {
 }
 
 func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, text string) error {
+	// A log whose tail turn was never closed came back from a crash. Closing it
+	// before this turn opens keeps the request sendable -- providers reject a
+	// dangling tool call -- and tells the model an interrupted call's outcome is
+	// unknown rather than safe to retry. It runs here, before turn/start, because
+	// after that this very turn is the open one.
+	if closers := session.OpenTurnClosers(sess.Events(), session.CloseCauseInterrupted); len(closers) > 0 {
+		if _, err := sess.AppendEvents(closers); err != nil {
+			return err
+		}
+	}
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {
 		return err
 	}

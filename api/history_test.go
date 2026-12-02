@@ -255,6 +255,19 @@ func TestForkCopiesPrefixAndClosesOpenTurn(t *testing.T) {
 	if _, err := source.Append(session.EventStepStart, map[string]any{"turn": 1, "step": 1}); err != nil {
 		t.Fatalf("step/start: %v", err)
 	}
+	// The assistant message that requested the call, then the call itself: the repair
+	// module tracks pending calls from assistant content, the way DSH's does.
+	if _, err := source.Append(session.EventAssistantMessage, map[string]any{
+		"turn": 1, "step": 1,
+		"message": map[string]any{
+			"role": "assistant",
+			"content": []any{map[string]any{
+				"type": "tool-call", "id": "call-open", "name": "bash", "arguments": `{"cmd":"sleep 900"}`,
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("assistant message: %v", err)
+	}
 	if _, err := source.Append(session.EventToolCall, map[string]any{
 		"turn": 1, "step": 1, "callId": "call-open", "name": "bash", "arguments": `{"cmd":"sleep 900"}`,
 	}); err != nil {
@@ -310,7 +323,10 @@ func TestForkCopiesPrefixAndClosesOpenTurn(t *testing.T) {
 					Code string `json:"code"`
 				} `json:"error"`
 			}
-			if err := json.Unmarshal(event.Data, &data); err == nil && data.Error.Code == "FORKED" {
+			// The seed is closed by the same repair module a crash uses, so the code is
+			// the outcome one and the wording is the forked variant -- not a second
+			// bespoke "FORKED" marker that would tell the model nothing.
+			if err := json.Unmarshal(event.Data, &data); err == nil && data.Error.Code == session.ToolOutcomeUnknown {
 				sawForkedResult = true
 			}
 		case session.EventTurnEnd:
@@ -327,12 +343,39 @@ func TestForkCopiesPrefixAndClosesOpenTurn(t *testing.T) {
 	if !sawSeed || !sawForkedResult || !sawForkedTurn {
 		t.Fatalf("child seed=%v forkedResult=%v forkedTurn=%v", sawSeed, sawForkedResult, sawForkedTurn)
 	}
+	// The synthesized result speaks to the model with the forked wording, and the
+	// closed turn keeps the real turn number instead of a placeholder.
+	for _, event := range events {
+		if event.Type != session.EventToolResult {
+			continue
+		}
+		var stored struct {
+			Turn    int `json:"turn"`
+			Message struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil || stored.Error.Code != session.ToolOutcomeUnknown {
+			continue
+		}
+		if stored.Turn != 1 {
+			t.Fatalf("repaired turn = %d, want the real turn 1", stored.Turn)
+		}
+		if len(stored.Message.Content) == 0 || !strings.Contains(stored.Message.Content[0].Text, "The history inherited by this branch") {
+			t.Fatalf("the repair does not carry the forked wording: %+v", stored.Message.Content)
+		}
+	}
 	// The child ends idle: its last row closes the turn it inherited open.
 	if last := events[len(events)-1]; last.Type != session.EventTurnEnd {
 		t.Fatalf("child ends with %s", last.Type)
 	}
 	// The source log is untouched.
-	if got := len(source.Events()); got != 4 {
+	if got := len(source.Events()); got != 5 {
 		t.Fatalf("source grew to %d events", got)
 	}
 	// A not-a-directory fork cwd is refused rather than silently falling back.

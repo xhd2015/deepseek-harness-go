@@ -536,88 +536,32 @@ func (s *Service) fork(args json.RawMessage) (any, error) {
 	return map[string]any{"sessionId": child.ID()}, nil
 }
 
-// forkedPrefix copies the inclusive prefix through boundary and closes it the
-// way DSH builds a fork seed: an inherited marker, then forked closers.
+// forkedPrefix copies the inclusive prefix through boundary and closes it the way
+// DSH builds a fork seed (packages/core/session/src/fork.ts): the inherited marker is
+// pushed, then the same openTurnClosers a crash-repair uses, with the forked cause.
+//
+// Reusing that module is the point. A second hand-written closer here would drift from
+// it -- the two codes would merge again into one, and the model would lose the wording
+// that says the parent may have completed the call after the fork point, so it must
+// verify external state instead of retrying blindly.
 func forkedPrefix(events []session.Event, boundary int64) []session.Event {
 	prefix := make([]session.Event, 0, boundary+2)
-	openCalls := map[string]int64{}
-	openStep := ""
-	openTurn := int64(-1)
 	for index := 0; index <= int(boundary) && index < len(events); index++ {
-		event := events[index]
-		prefix = append(prefix, event)
-		switch event.Type {
-		case session.EventTurnStart:
-			openTurn = event.Seq
-		case session.EventTurnEnd:
-			openTurn = -1
-			openStep = ""
-			openCalls = map[string]int64{}
-		case session.EventStepStart:
-			openStep = event.Type
-		case session.EventStepEnd:
-			openStep = ""
-		case session.EventToolCall:
-			var data struct {
-				CallID string `json:"callId"`
-			}
-			if err := json.Unmarshal(event.Data, &data); err == nil && data.CallID != "" {
-				openCalls[data.CallID] = event.Seq
-			}
-		case session.EventToolResult:
-			var data struct {
-				Message struct {
-					ToolCallID string `json:"toolCallId"`
-				} `json:"message"`
-			}
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				delete(openCalls, data.Message.ToolCallID)
-			}
-		}
+		prefix = append(prefix, events[index])
 	}
-	// A call without its result would make the child's history non-replayable,
-	// so the seed closes it with a forked error result.
-	for callID, seq := range openCalls {
-		prefix = append(prefix, session.Event{
-			Type: session.EventToolResult,
-			Data: mustRaw(map[string]any{
-				"turn": 0,
-				"step": 1,
-				"message": map[string]any{
-					"role":       "tool",
-					"id":         session.NewID(),
-					"toolCallId": callID,
-					"content":    []any{map[string]any{"type": "text", "text": "forked before this tool returned"}},
-					"source":     map[string]any{"kind": "tool", "callId": callID},
-					"isError":    true,
-				},
-				"error": map[string]any{
-					"name":   "ToolError",
-					"code":   "FORKED",
-					"reason": "the fork boundary cut this call before it returned",
-				},
-			}),
-			SurfaceOp:       session.SplitSurface,
-			SourceEventSeqs: []int64{seq},
-		})
-	}
-	prefix = append(prefix, session.Event{
+	marker := session.Event{
 		Type: session.EventSessionEndSeed,
 		Data: mustRaw(map[string]any{"inherited": true}),
-	})
-	if openStep != "" {
-		prefix = append(prefix, session.Event{
-			Type: session.EventStepEnd,
-			Data: mustRaw(map[string]any{"turn": 0, "step": 1}),
-		})
 	}
-	if openTurn >= 0 {
-		prefix = append(prefix, session.Event{
-			Type: session.EventTurnEnd,
-			Data: mustRaw(map[string]any{"turn": 0, "reason": map[string]any{"kind": session.TurnForked}}),
-		})
+	if len(prefix) > 0 {
+		// The marker is a real event for the closer scan: its sequence continues the
+		// prefix and its time is the prefix's, so the closers stay deterministic.
+		last := prefix[len(prefix)-1]
+		marker.Seq = last.Seq + 1
+		marker.Time = last.Time
 	}
-	return prefix
+	prefix = append(prefix, marker)
+	return append(prefix, session.OpenTurnClosers(prefix, session.CloseCauseForked)...)
 }
 
 // startWithModel answers the create path with an initial selection: the route is

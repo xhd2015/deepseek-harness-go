@@ -52,18 +52,18 @@ func TestSummaryFallsBackWhenTheModelFails(t *testing.T) {
 	}
 }
 
-// TestSpanTranscriptKeepsTheNewestText is why the cap is applied from the end: the
+// TestSpanMessagesKeepTheNewestText is why the cap is applied from the end: the
 // span nearest the kept tail is what the summary has to carry forward.
-func TestSpanTranscriptKeepsTheNewestText(t *testing.T) {
+func TestSpanMessagesKeepTheNewestText(t *testing.T) {
 	events := []session.Event{
 		{Seq: 1, Type: session.EventUserMessage, Data: []byte(`{"content":[{"type":"text","text":"OLDEST"}]}`)},
 		{Seq: 2, Type: session.EventUserMessage, Data: []byte(`{"content":[{"type":"text","text":"NEWEST"}]}`)},
 	}
-	text := spanTranscript(events, session.SeqRange{Start: 1, End: 2}, 20)
-	if strings.Contains(text, "OLDEST") {
-		t.Fatalf("the cap kept the oldest text: %q", text)
+	messages := spanMessages(events, session.SeqRange{Start: 1, End: 2}, 6)
+	if len(messages) != 1 {
+		t.Fatalf("messages = %d, want the newest only", len(messages))
 	}
-	if !strings.Contains(text, "NEWEST") {
-		t.Fatalf("the cap dropped the newest text: %q", text)
+	if !strings.Contains(messages[0].Content, "NEWEST") {
+		t.Fatalf("kept = %q, want the newest", messages[0].Content)
 	}
 }

@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
+	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -30,130 +30,181 @@ const (
 	compactionSummaryInputChars = 120_000
 )
 
+// The summarization directive, delivered as the FINAL user message after the
+// replayed conversation, exactly as DSH words it (compaction-basic/src/
+// summarizer.ts: COMPACTION_INSTRUCTION). Keeping it last is what makes the call a
+// prefix of the conversation, so a provider's warm cache still applies.
+const compactionInstruction = "You are now acting as a compaction engine for this AI coding assistant. " +
+	"Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work " +
+	"with no loss of essential context.\n\n" +
+	"Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose " +
+	"paragraphs. Write \"(none)\" for an empty section — never drop a section.\n\n" +
+	"## Primary Request and Intent\n- [the user's original and evolving goals; quote verbatim where the exact wording matters]\n\n" +
+	"## Key Technical Concepts\n- [technologies, frameworks, patterns, and conventions in play]\n\n" +
+	"## Files and Code\n- [exact path: why it matters, key changes or snippets]\n\n" +
+	"## Errors and Fixes\n- [error: how it was resolved, plus any related user feedback]\n\n" +
+	"## Pending Jobs\n- [explicitly requested work not yet completed]\n\n" +
+	"## Current Work\n- [precisely what was in progress at this checkpoint]\n\n" +
+	"## Next Step\n- [the single next action, directly in line with the most recent request, or \"(none)\"]\n\n" +
+	"## Critical Context\n- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]\n\n" +
+	"Rules:\n- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, " +
+	"numeric values, function signatures, and syntax fragments.\n" +
+	"- Capture user feedback and explicit instructions faithfully, especially corrections.\n" +
+	"- Do NOT mention this summarization request or that the context was compacted.\n" +
+	"- Output only the checkpoint text: do not call any tool or take any other action.\n" +
+	"- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy " +
+	"it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single " +
+	"consolidated summary under the same structure."
+
+// The framing a checkpoint carries into the conversation, DSH's
+// CHECKPOINT_PREAMBLE and summary tags (compaction-basic/src/summarizer.ts).
+const (
+	checkpointPreamble = "This is an automatically generated checkpoint condensing an earlier span of the " +
+		"conversation to free up context. Treat the captured context as established background and build on it " +
+		"without restating it. Continue the task directly from the messages that follow, without acknowledging " +
+		"this checkpoint."
+	summaryOpenTag  = "<compacted-summary>"
+	summaryCloseTag = "</compacted-summary>"
+)
+
 // summarizeSpan asks the session's own model to replace a span with prose.
 //
 // It makes exactly one attempt. A retry here would spend the turn's budget on a
 // second full prompt, and the caller already has a model-free fallback that keeps
 // compaction working: the point of the summary is quality, not correctness.
 func (r *Runner) summarizeSpan(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error) {
-	route, client, err := r.resolve(lastSelection(opened))
+	selection, route, client, err := r.answeredRoute(opened)
 	if err != nil {
 		return "", err
 	}
-	selection := lastSelection(opened)
-	if selection.Provider == "" || selection.Model == "" {
-		route, client, err = r.resolve(r.catalog.Default)
-		if err != nil {
-			return "", err
-		}
-	}
-	transcript := spanTranscript(opened.Events(), span, compactionSummaryInputChars)
-	if strings.TrimSpace(transcript) == "" {
-		return "", errors.New("the span to summarize is empty")
-	}
+	_ = selection
+	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(opened)}}
+	messages = append(messages, spanMessages(opened.Events(), span, compactionSummaryInputChars)...)
+	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
 	callCtx, cancel := context.WithTimeout(ctx, compactionSummaryTimeout)
 	defer cancel()
-	completion, err := client.Complete(callCtx, llm.Request{
-		Model: modelOfRoute(route.Selection.Model),
-		Messages: []llm.Message{
-			{Role: "system", Content: compactionSummarySystemPrompt},
-			{Role: "user", Content: transcript},
-		},
-		MaxTokens: compactionSummaryMaxTokens,
-		SessionID: opened.ID(),
-	})
+	completion, err := client.Stream(callCtx, llm.Request{
+		Model:           route.Model,
+		ReasoningEffort: route.ReasoningEffort,
+		Messages:        messages,
+		MaxTokens:       compactionSummaryMaxTokens,
+		SessionID:       opened.ID(),
+	}, func(llm.Chunk) error { return nil })
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(completion.Text), nil
+	text := strings.TrimSpace(completion.Text)
+	if text == "" {
+		return "", errors.New("the model returned an empty summary")
+	}
+	return checkpointPreamble + "\n\n" + summaryOpenTag + "\n" + text + "\n" + summaryCloseTag, nil
 }
 
-// spanTranscript renders the replaced span as plain text, oldest first.
+// answeredRoute resolves the route that last answered this session, the way DSH
+// picks a summarization target (conversationTarget: answered route, then the
+// latest header, then the agent options). Using the catalog default here made a
+// grok session summarize on whatever model happened to be first.
+func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.Selection, route modelconfig.Route, client *llm.Client, err error) {
+	for i := len(opened.Events()) - 1; i >= 0; i-- {
+		event := opened.Events()[i]
+		if event.Type != session.EventAssistantMessage {
+			continue
+		}
+		var stored struct {
+			Message struct {
+				Source struct {
+					Provider string `json:"provider"`
+					Model    string `json:"model"`
+				} `json:"source"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil {
+			continue
+		}
+		if stored.Message.Source.Provider == "" || stored.Message.Source.Model == "" {
+			continue
+		}
+		candidate := modelconfig.Selection{
+			Provider: stored.Message.Source.Provider,
+			Model:    stored.Message.Source.Model,
+		}
+		if resolved, resolvedClient, resolveErr := r.resolve(candidate); resolveErr == nil {
+			return candidate, resolved, resolvedClient, nil
+		}
+	}
+	fallback := lastSelection(opened)
+	if fallback.Provider == "" || fallback.Model == "" {
+		fallback = r.catalog.Default
+	}
+	resolved, resolvedClient, resolveErr := r.resolve(fallback)
+	if resolveErr != nil {
+		return modelconfig.Selection{}, modelconfig.Route{}, nil, resolveErr
+	}
+	return fallback, resolved, resolvedClient, nil
+}
+
+// spanMessages replays the span as conversation messages, so the summarizer reads
+// the same turns the model did instead of one flattened transcript.
 //
 // The cap is applied from the END: the newest part of the span is what the summary
-// has to carry forward, and a head-truncated transcript would summarize the oldest
-// exchange in the log instead of the one before the kept tail.
-func spanTranscript(events []session.Event, span session.SeqRange, maxChars int) string {
-	var builder strings.Builder
-	for _, event := range events {
+// has to carry forward. Tool results travel as user text: keeping them as tool
+// messages would require the matching calls, and the summary call carries no tools.
+func spanMessages(events []session.Event, span session.SeqRange, maxChars int) []llm.Message {
+	messages := make([]llm.Message, 0)
+	used := 0
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
 		if event.Seq < span.Start || event.Seq > span.End {
 			continue
 		}
-		if event.Type != session.EventUserMessage && event.Type != session.EventAssistantMessage {
+		message, ok := spanMessage(event)
+		if !ok || strings.TrimSpace(message.Content) == "" {
 			continue
 		}
-		builder.WriteString(summaryLine(event))
+		if used+len(message.Content) > maxChars && len(messages) > 0 {
+			break
+		}
+		used += len(message.Content)
+		messages = append(messages, message)
 	}
-	text := builder.String()
-	if len(text) <= maxChars {
-		return text
+	// Reversed back to conversation order.
+	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
+		messages[left], messages[right] = messages[right], messages[left]
 	}
-	return text[len(text)-maxChars:]
+	return messages
 }
 
-// summaryLine renders one message as a role-prefixed block.
-//
-// The two kinds are serialized differently: a user message stores its content on
-// the event, an assistant message wraps it in `message`. Reading them the same way
-// would summarize half the conversation and silently drop the other half.
-func summaryLine(event session.Event) string {
-	var text string
-	if event.Type == session.EventUserMessage {
+// spanMessage renders one event as the message the conversation held.
+func spanMessage(event session.Event) (llm.Message, bool) {
+	switch event.Type {
+	case session.EventUserMessage:
 		var stored transcriptMessage
-		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return ""
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
 		}
-		text = assistantText(stored.Content)
-	} else {
+		return llm.Message{Role: "user", Content: assistantText(stored.Content)}, true
+	case session.EventAssistantMessage:
 		var stored struct {
 			Message transcriptMessage `json:"message"`
 		}
-		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return ""
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
 		}
-		text = assistantText(stored.Message.Content)
+		return llm.Message{Role: "assistant", Content: assistantText(stored.Message.Content)}, true
+	case session.EventToolResult:
+		var stored struct {
+			Message transcriptMessage `json:"message"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
+		}
+		text := assistantText(stored.Message.Content)
+		if strings.TrimSpace(text) == "" {
+			return llm.Message{}, false
+		}
+		return llm.Message{Role: "user", Content: "Tool result:\n" + text}, true
 	}
-	if strings.TrimSpace(text) == "" {
-		return ""
-	}
-	role := "assistant"
-	if event.Type == session.EventUserMessage {
-		role = "user"
-	}
-	return role + ": " + text + "\n\n"
-}
-
-// compactionSummarySystemPrompt asks for the one thing the next turn needs.
-const compactionSummarySystemPrompt = `You compress a coding conversation so work can continue without the full history.
-
-Write a dense summary that preserves, in this order of importance:
-1. what the user asked for and any constraint they stated,
-2. decisions made and why, including approaches that were rejected,
-3. files, paths, commands, and identifiers touched,
-4. what was in progress when the history ends, and what the next step is.
-
-Omit pleasantries, restated tool output, and reasoning that led nowhere. Use terse
-prose or bullets. Do not invent facts that are not in the transcript. Output only
-the summary.`
-
-// modelOfRoute trims a provider-qualified model name to what the wire expects.
-func modelOfRoute(model string) string {
-	if index := strings.LastIndex(model, "/"); index >= 0 && index+1 < len(model) {
-		return model[index+1:]
-	}
-	return model
-}
-
-// oversizedSummary replaces the model-free fallback with a note naming the rule.
-//
-// A retained node larger than the whole retain budget cannot be made to fit by
-// keeping fewer neighbours: the node is the problem. Saying so is the only honest
-// outcome, and it keeps the failure diagnosable instead of looking like a
-// compaction that silently did nothing.
-func oversizedSummary(span session.SeqRange, nodeTokens, budgetTokens int64) string {
-	return fmt.Sprintf(
-		"(%d earlier messages were compacted. One retained message is %d tokens, more than the %d-token retain budget; it was kept because dropping it would leave no recent context.)",
-		span.End-span.Start+1, nodeTokens, budgetTokens)
+	return llm.Message{}, false
 }
 
 // SummarizeSpan is the summarizer an embedder installs through CompactionConfig.

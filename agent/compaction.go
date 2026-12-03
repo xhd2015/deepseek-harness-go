@@ -330,7 +330,13 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		}
 		tokenCount += estimateTokens(string(event.Data))
 	}
+	// The route that wrote the summary is the one that last answered, the same
+	// choice the summarizer made; recording the deployment default here made the
+	// event name a model that never saw the span.
 	provider, model := r.Provider(), r.Model()
+	if answered, _, _, routeErr := r.answeredRoute(opened); routeErr == nil {
+		provider, model = answered.Provider, answered.Model
+	}
 	id := "compaction-" + session.NewID()
 	// An automatic compaction records the reading that admitted it; a manual one
 	// (turn is nil) has no threshold behind it and nothing to explain.

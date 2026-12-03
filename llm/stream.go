@@ -393,7 +393,10 @@ func readSSE(ctx context.Context, body io.Reader, handle func([]byte) error) err
 		data = append(data, value)
 	}
 	if err := scanner.Err(); err != nil {
-		return &Failure{Code: "NETWORK", Message: err.Error()}
+		// A dropped connection is a transport failure, the code DSH's retry policy
+		// names and retries by default. A private code here is how a network blip
+		// silently escaped the retry whitelist and killed the turn.
+		return &Failure{Code: "TRANSPORT", Message: err.Error()}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -843,6 +846,12 @@ func decodeAnthropicStream(ctx context.Context, body io.Reader, emit func(Chunk)
 	if !state.started {
 		return false, &Failure{Code: "BAD_RESPONSE", Message: "stream ended before message_start"}
 	}
+	// The wire closed cleanly but the provider never said the message was done.
+	// Treating that as a complete answer is how a truncated reply is reported as a
+	// finished one; DSH names the condition STREAM_CLOSED.
+	if !state.finished {
+		return false, &Failure{Code: "STREAM_CLOSED", Message: "stream ended before message_stop"}
+	}
 	if err := state.finish(); err != nil {
 		return false, err
 	}
@@ -1196,7 +1205,7 @@ func decodeResponsesStream(ctx context.Context, body io.Reader, emit func(Chunk)
 		return false, err
 	}
 	if !state.terminal {
-		return false, &Failure{Code: "BAD_RESPONSE", Message: "responses stream ended before terminal event"}
+		return false, &Failure{Code: "STREAM_CLOSED", Message: "responses stream ended before terminal event"}
 	}
 	if err := state.finishStream(); err != nil {
 		return false, err
@@ -1509,7 +1518,7 @@ func (s *responsesStreamState) finishStream() error {
 func decodeResponsesJSONAnswer(ctx context.Context, body io.Reader, emit func(Chunk) error) error {
 	payload, err := io.ReadAll(io.LimitReader(body, 32*1024*1024))
 	if err != nil {
-		return &Failure{Code: "NETWORK", Message: err.Error()}
+		return &Failure{Code: "TRANSPORT", Message: err.Error()}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

@@ -51,9 +51,9 @@ func (m *flakyModel) callCount() int {
 }
 
 // retryFixture runs one turn against a model that fails first.
-func retryFixture(t *testing.T, model *flakyModel, policy llm.RetryPolicy) (*Runner, *session.Session) {
+func retryFixture(t *testing.T, handler http.Handler, policy llm.RetryPolicy) (*Runner, *session.Session) {
 	t.Helper()
-	server := httptest.NewServer(model)
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {

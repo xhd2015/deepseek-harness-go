@@ -26,10 +26,10 @@ import (
 
 // streamWithRetry makes the step's model call under the provider's retry policy.
 //
-// A retry is only available while nothing has been delivered: once the model has
-// started answering, repeating the call would duplicate text the reader already
-// saw. That is the same guard the single-attempt client had, kept because it is
-// about the stream, not about the policy.
+// A retry discards whatever the failed attempt streamed: the attempt is settled as
+// assistant/attempt and abandoned, so repeating the call cannot duplicate text in
+// the transcript. DSH retries a failed step the same way, whether or not the model
+// had started answering, and the retry row tells the reader what happened.
 func (r *Runner) streamWithRetry(
 	ctx context.Context,
 	sess *session.Session,
@@ -41,31 +41,24 @@ func (r *Runner) streamWithRetry(
 	settle func(*session.AssistantAttempt),
 ) (llm.Completion, *session.AssistantAttempt, error) {
 	policy := r.cfg.RetryPolicy.WithDefaults()
-	emitted := 0
 	// Every attempt gets its own accumulator: a retry that reused the previous one
 	// would record two streams as one message, and the failed attempt's rows would be
 	// attributed to the answer that replaced it. DSH settles each attempt separately
 	// (assistant-stream.ts) and writes assistant/attempt for the failed ones.
 	var attempt *session.AssistantAttempt
 	push := func(chunk llm.Chunk) error {
-		emitted++
 		if attempt == nil {
 			return nil
 		}
 		return attempt.Push(chunk)
 	}
 	for retry := 0; ; retry++ {
-		emitted = 0
 		attempt = begin()
 		completion, err := client.Stream(ctx, request, push)
 		if err == nil {
 			return completion, attempt, nil
 		}
 		if ctx.Err() != nil {
-			return completion, attempt, err
-		}
-		// A turn that already streamed content cannot be replayed from the top.
-		if emitted > 0 {
 			return completion, attempt, err
 		}
 		// A provider that refuses the request until some images are gone is not a

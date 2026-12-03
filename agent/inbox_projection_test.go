@@ -173,3 +173,61 @@ func TestQueuedPromptSurvivesRestart(t *testing.T) {
 		t.Fatalf("restored id = %q, want %q", nextTurn[0].ID, queued.ID)
 	}
 }
+
+// TestBacklogRunsBeforeANewPrompt pins the FIFO the queue promises: work a previous
+// process left pending goes out before the prompt that arrives now, and each turn
+// commits the message it claimed — id and text from the same row, never mixed.
+func TestBacklogRunsBeforeANewPrompt(t *testing.T) {
+	fake := &fakeModel{answer: "ok"}
+	runner, opened := newTestAgent(t, fake)
+
+	// A backlog an earlier process left behind: two messages, already queued.
+	backlog := make([]session.InboxMessage, 0, 2)
+	for _, text := range []string{"a", "b"} {
+		backlog = append(backlog, session.InboxMessage{
+			ID:      "old-" + text,
+			Role:    "user",
+			Content: []any{map[string]any{"type": "text", "text": text}},
+			Source:  map[string]any{"kind": "user"},
+		})
+	}
+	if _, err := opened.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+		Target: session.InboxNextTurn, Start: 0, Inserted: backlog,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !runner.Start(context.Background(), PromptRequest{
+		Session: opened, Content: []ContentPart{{Type: "text", Text: "c"}}, RPCID: "rpc-c",
+	}) {
+		t.Fatal("Start reported the session was busy")
+	}
+	waitIdle(t, runner, opened)
+
+	var texts []string
+	var ids []string
+	for _, event := range opened.Events() {
+		if event.Type != session.EventUserMessage {
+			continue
+		}
+		var stored struct {
+			ID      string `json:"id"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		decode(t, event.Data, &stored)
+		if len(stored.Content) == 0 || stored.Content[0].Type != "text" {
+			continue
+		}
+		texts = append(texts, stored.Content[0].Text)
+		ids = append(ids, stored.ID)
+	}
+	if len(texts) != 3 || texts[0] != "a" || texts[1] != "b" || texts[2] != "c" {
+		t.Fatalf("turn order = %v, want the backlog first", texts)
+	}
+	if ids[0] != "old-a" || ids[1] != "old-b" {
+		t.Fatalf("backlog ids = %v, want the queued ids", ids[:2])
+	}
+}

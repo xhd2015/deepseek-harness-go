@@ -536,14 +536,15 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	if err := r.restoreInterruptedClaims(sess); err != nil {
 		r.logf("session %s: restore interrupted claims: %v", sess.ID(), err)
 	}
-	// The prompt this turn opens is claimed now, after the repair and the restored
-	// claims: claiming it earlier would park it on the very turn/end the repair
-	// writes, and the restore would then deliver it twice.
+	// The message this turn opens with is the one the queue hands back, not the one
+	// the caller passed: the queue is FIFO, so a prompt that arrived while work was
+	// still waiting goes out after it, and the id and the content must come from
+	// the same message.
 	if !req.fromInbox {
 		if claimed, ok, err := r.claimNextTurnPrompt(sess); err != nil {
 			r.logf("session %s: claim prompt: %v", sess.ID(), err)
 		} else if ok {
-			req.MessageID = claimed.ID
+			req = promptFromInboxMessage(sess, claimed)
 		}
 	}
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {

@@ -40,7 +40,13 @@ func (r *Runner) streamWithRetry(
 	begin func() *session.AssistantAttempt,
 	settle func(*session.AssistantAttempt),
 ) (llm.Completion, *session.AssistantAttempt, error) {
-	policy := r.cfg.RetryPolicy.WithDefaults()
+	// A route may declare its own retry policy (DSH reads one from the model);
+	// without one the deployment default applies.
+	policy := r.cfg.RetryPolicy
+	if route.RetryPolicy.Declared() {
+		policy = route.RetryPolicy
+	}
+	policy = policy.WithDefaults()
 	// DSH gives context overflow its own bounded recovery: prune, compact while
 	// ignoring the threshold, and resend the request
 	// (compaction-basic/src/index.ts, agent/request-error). Its budget is separate

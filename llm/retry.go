@@ -33,6 +33,13 @@ var DefaultRetryableCodes = []string{
 	"TRANSPORT",
 }
 
+// Declared reports whether any field names an override, so a zero value means
+// "inherit the deployment policy" rather than "retry nothing".
+func (p RetryPolicy) Declared() bool {
+	return p.Mode != "" || p.MaxRetries > 0 || p.InitialDelayMs > 0 ||
+		p.MaxDelayMs > 0 || p.JitterRatio > 0 || len(p.RetryableCodes) > 0
+}
+
 // RetryPolicy is one provider's retry policy.
 type RetryPolicy struct {
 	// Mode is "normal" (a bounded number of retries) or "always" (retry while the

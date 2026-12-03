@@ -71,6 +71,22 @@ type RetryPolicy struct {
 	RetryableCodes []string `json:"retryableCodes,omitempty"`
 }
 
+// retryPolicy renders the catalog override as the llm policy, or the zero value
+// when the catalog names none for this route.
+func (m Model) retryPolicy() llm.RetryPolicy {
+	if m.RetryPolicy == nil {
+		return llm.RetryPolicy{}
+	}
+	return llm.RetryPolicy{
+		Mode:           m.RetryPolicy.Mode,
+		MaxRetries:     m.RetryPolicy.MaxRetries,
+		InitialDelayMs: m.RetryPolicy.InitialDelayMs,
+		MaxDelayMs:     m.RetryPolicy.MaxDelayMs,
+		JitterRatio:    m.RetryPolicy.JitterRatio,
+		RetryableCodes: m.RetryPolicy.RetryableCodes,
+	}
+}
+
 // Provider groups models that share one wire protocol and endpoint.
 type Provider struct {
 	ID       string  `json:"id"`
@@ -114,6 +130,9 @@ type Route struct {
 	// Efforts is the model's declared reasoning ladder, lowest first. An auxiliary
 	// call that does not need depth (a session title) picks the first entry.
 	Efforts []Effort
+	// RetryPolicy is this route's declared retry override, DSH's per-model
+	// `retryPolicy`; zero fields fall back to the deployment default.
+	RetryPolicy llm.RetryPolicy
 }
 
 // LoadPatch reads a cordis patch file. A missing file or a patch without any
@@ -468,6 +487,7 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		InputModalities: model.InputModalities,
 		Efforts:         model.Efforts,
 		ImageBudget:     model.ImageBudget,
+		RetryPolicy:     model.retryPolicy(),
 	}, nil
 }
 

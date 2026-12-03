@@ -45,10 +45,38 @@ type InboxMessage struct {
 type InboxSplice struct {
 	Target       string         `json:"target"`
 	Start        int            `json:"start"`
-	RemovedCount int            `json:"removedCount,omitempty"`
+	RemovedCount int            `json:"removedCount"`
 	Inserted     []InboxMessage `json:"inserted"`
 	// Outcome is empty for a claim and "canceled" for a discard.
 	Outcome string `json:"outcome,omitempty"`
+}
+
+// MarshalJSON writes the shape DSH's writer produces, and the one its reader
+// requires.
+//
+// Two field details matter across implementations: `inserted` must always be an
+// array because the reader spreads it (`queue.splice(start, count, ...inserted)`),
+// and a nil slice would marshal as `null` and make that spread throw; and
+// `removedCount` is always stated, so an appending splice says 0 instead of
+// leaving the reader to infer it.
+func (s InboxSplice) MarshalJSON() ([]byte, error) {
+	inserted := s.Inserted
+	if inserted == nil {
+		inserted = []InboxMessage{}
+	}
+	return json.Marshal(struct {
+		Target       string         `json:"target"`
+		Start        int            `json:"start"`
+		RemovedCount int            `json:"removedCount"`
+		Inserted     []InboxMessage `json:"inserted"`
+		Outcome      string         `json:"outcome,omitempty"`
+	}{
+		Target:       s.Target,
+		Start:        s.Start,
+		RemovedCount: s.RemovedCount,
+		Inserted:     inserted,
+		Outcome:      s.Outcome,
+	})
 }
 
 // InboxState is the folded inbox: the two queues plus the claim that the turn

@@ -226,12 +226,16 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		if turn == 1 && step == 1 {
 			r.maybeGenerateTitle(sess, route, client)
 		}
+		// DSH sizes each request's output cap against what the window has left
+		// (pi-ai clampMaxTokensToContext); asking for the model's whole allowance
+		// while the prompt already fills the window is a refusal waiting to happen.
+		outputCap := clampOutputToContext(int64(route.MaxTokens), r.requestFrameTokens(sess), int64(route.ContextWindow))
 		completion, attempt, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
 			Model: route.Model,
 			// The model's own output cap, not a number invented here: a turn cut
 			// short by a ceiling the caller never chose reads exactly like a model
 			// that ran out of things to say, and sends the person to the wrong place.
-			ModelMaxTokens:  route.MaxTokens,
+			ModelMaxTokens:  int(outputCap),
 			ReasoningEffort: route.ReasoningEffort,
 			Messages:        r.history(sess),
 			Tools:           r.tools.toolsFor(presetIDOf(sess)),

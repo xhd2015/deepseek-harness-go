@@ -775,3 +775,29 @@ func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Sessi
 		r.logf("session %s: compacted under pressure", opened.ID())
 	}
 }
+
+// contextSafetyTokens is the slack DSH keeps between the prompt and the window
+// when it sizes a request's output cap (pi-ai simple-options.ts:
+// CONTEXT_SAFETY_TOKENS).
+const contextSafetyTokens = 4096
+
+// clampOutputToContext caps one request's output budget at what the window has
+// left after the prompt, DSH's clampMaxTokensToContext. A request that asks for
+// the model's whole output allowance while the prompt already fills the window is
+// refused before it starts; this asks only for what fits.
+func clampOutputToContext(maxTokens, promptTokens, contextWindow int64) int64 {
+	if contextWindow <= 0 {
+		if maxTokens < 1 {
+			return 1
+		}
+		return maxTokens
+	}
+	available := contextWindow - promptTokens - contextSafetyTokens
+	if available < 1 {
+		available = 1
+	}
+	if maxTokens <= 0 || available < maxTokens {
+		return available
+	}
+	return maxTokens
+}

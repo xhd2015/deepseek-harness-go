@@ -14,6 +14,9 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -277,4 +280,106 @@ func queuedSource(req PromptRequest) map[string]any {
 		source["clientTimeZone"] = req.ClientTimeZone
 	}
 	return source
+}
+
+// Queue mutation errors. They carry the meaning the wire maps onto DSH's codes.
+var (
+	// ErrQueueItemNotFound: the message is no longer pending (already claimed).
+	ErrQueueItemNotFound = errors.New("queued item is no longer pending")
+	// ErrSteerUnavailable: steering only reaches a queued turn while one runs.
+	ErrSteerUnavailable = errors.New("current turn no longer accepts steering")
+	// ErrQueueEditEmpty: an edit must leave a message worth sending.
+	ErrQueueEditEmpty = errors.New("queue edit content must include non-whitespace text")
+	// ErrQueueTextOnly: a queued message carries text; attachments are not editable.
+	ErrQueueTextOnly = errors.New("queue edits accept text content only")
+	// ErrQueueActionUnknown: the caller asked for a mutation that does not exist.
+	ErrQueueActionUnknown = errors.New("unknown queue action")
+)
+
+// UpdateQueue applies one mutation to a pending message: replace its text, drop
+// it, or steer it into the running turn.
+//
+// The item is located by id across both queues, and every change is a splice, so
+// the queue a reader folds is the queue this returns.
+func (r *Runner) UpdateQueue(sess *session.Session, itemID, action string, content []any) error {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return fmt.Errorf("%w: itemId is required", ErrQueueItemNotFound)
+	}
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return err
+	}
+	target, index, message, ok := locateQueuedMessage(state, itemID)
+	if !ok {
+		return ErrQueueItemNotFound
+	}
+	switch action {
+	case "edit":
+		text := ""
+		for _, block := range content {
+			stored, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			if kind, _ := stored["type"].(string); kind != "text" {
+				return fmt.Errorf("%w: queue edits accept text content only", ErrQueueTextOnly)
+			}
+			if value, ok := stored["text"].(string); ok {
+				text += value
+			}
+		}
+		if strings.TrimSpace(text) == "" {
+			return ErrQueueEditEmpty
+		}
+		replaced := message
+		replaced.Content = content
+		_, err := sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+			Target: target, Start: index, RemovedCount: 1, Inserted: []session.InboxMessage{replaced},
+		})
+		return err
+	case "remove":
+		_, err := sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+			Target: target, Start: index, RemovedCount: 1, Outcome: session.InboxOutcomeCanceled,
+		})
+		return err
+	case "steer":
+		if target != session.InboxNextTurn || !r.Running(sess.ID()) {
+			return ErrSteerUnavailable
+		}
+		if _, err := sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+			Target: target, Start: index, RemovedCount: 1, Outcome: session.InboxOutcomeCanceled,
+		}); err != nil {
+			return err
+		}
+		// The message joins the running turn at its next step boundary.
+		state, err = r.inboxState(sess)
+		if err != nil {
+			return err
+		}
+		_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+			Target: session.InboxNextStep, Start: len(state.NextStep), Inserted: []session.InboxMessage{message},
+		})
+		return err
+	default:
+		return fmt.Errorf("%w: unknown queue action %q", ErrQueueActionUnknown, action)
+	}
+}
+
+// locateQueuedMessage finds one pending message and where it sits.
+func locateQueuedMessage(state session.InboxState, itemID string) (target string, index int, message session.InboxMessage, ok bool) {
+	for _, candidate := range []struct {
+		target  string
+		message []session.InboxMessage
+	}{
+		{session.InboxNextTurn, state.NextTurn},
+		{session.InboxNextStep, state.NextStep},
+	} {
+		for i, queued := range candidate.message {
+			if queued.ID == itemID {
+				return candidate.target, i, queued, true
+			}
+		}
+	}
+	return "", 0, session.InboxMessage{}, false
 }

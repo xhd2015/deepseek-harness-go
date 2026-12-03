@@ -203,6 +203,8 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.rename(args)
 	case "session/prompt":
 		return s.prompt(args)
+	case "session/updateQueue":
+		return s.updateQueue(args)
 	case "session/cancel":
 		return s.cancel(args)
 	case "session/breakdown":

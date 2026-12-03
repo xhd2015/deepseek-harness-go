@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -241,6 +242,54 @@ func (s *Service) prompt(args json.RawMessage) (any, error) {
 			Message: "session is already running a turn",
 			Details: map[string]any{"sessionId": request.SessionID},
 		}
+	}
+	return map[string]any{"accepted": true}, nil
+}
+
+// updateQueue answers session/updateQueue: edit, remove, or steer one pending
+// message. The action is an object with a `kind`, the shape DSH's controller
+// accepts, so a caller written against DSH works against this backend unchanged.
+func (s *Service) updateQueue(args json.RawMessage) (any, error) {
+	var request struct {
+		SessionID string `json:"sessionId"`
+		ItemID    string `json:"itemId"`
+		Action    struct {
+			Kind    string `json:"kind"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"action"`
+	}
+	if err := decodeRequest(args, &request); err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
+	if s.cfg.Runner == nil {
+		return nil, fail(CodeUnimplemented, "prompting is not configured")
+	}
+	opened, err := s.openSession(request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	content := make([]any, 0, len(request.Action.Content))
+	for _, block := range request.Action.Content {
+		content = append(content, map[string]any{"type": block.Type, "text": block.Text})
+	}
+	if err := s.cfg.Runner.UpdateQueue(opened, request.ItemID, request.Action.Kind, content); err != nil {
+		switch {
+		case errors.Is(err, agent.ErrQueueItemNotFound):
+			return nil, &mux.Failure{Code: "session/queue-item-not-found", Message: err.Error(),
+				Details: map[string]any{"itemId": request.ItemID}}
+		case errors.Is(err, agent.ErrSteerUnavailable):
+			return nil, &mux.Failure{Code: "session/steer-unavailable", Message: err.Error(),
+				Details: map[string]any{"itemId": request.ItemID}}
+		case errors.Is(err, agent.ErrQueueTextOnly):
+			return nil, &mux.Failure{Code: "session/attachment-invalid", Message: err.Error(),
+				Details: map[string]any{"reason": "QUEUE_EDIT_NON_TEXT"}}
+		case errors.Is(err, agent.ErrQueueEditEmpty), errors.Is(err, agent.ErrQueueActionUnknown):
+			return nil, fail(CodeBadRequest, err.Error())
+		}
+		return nil, err
 	}
 	return map[string]any{"accepted": true}, nil
 }

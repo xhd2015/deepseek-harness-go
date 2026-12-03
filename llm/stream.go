@@ -125,6 +125,11 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 			failure.Code = providerCode
 			failure.OffloadImages = offloadImages
 		}
+		// The overflow condition outranks the provider's own spelling: it is the
+		// one 4xx the turn loop can answer by compacting.
+		if contextWindowExceeded(failure.Message) {
+			failure.Code = CodeContextWindowExceeded
+		}
 		return retryableStatus(response.StatusCode), failure
 	}
 	contentType := response.Header.Get("Content-Type")
@@ -578,7 +583,7 @@ func (s *chatStreamState) event(payload []byte) error {
 		return &Failure{Code: "BAD_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return &Failure{Code: "PROVIDER", Message: parsed.Error.Message}
+		return streamProviderFailure(parsed.Error.Message)
 	}
 	if parsed.Model != "" {
 		s.model = parsed.Model
@@ -1005,7 +1010,7 @@ func (s *anthropicStreamState) event(payload []byte) error {
 		if event.Error != nil && event.Error.Message != "" {
 			message = event.Error.Message
 		}
-		return &Failure{Code: "PROVIDER", Message: message}
+		return streamProviderFailure(message)
 	}
 	return nil
 }
@@ -1478,13 +1483,13 @@ func (s *responsesStreamState) event(payload []byte) error {
 		if message == "" {
 			message = "response failed"
 		}
-		return &Failure{Code: "PROVIDER", Message: message}
+		return streamProviderFailure(message)
 	case "error":
 		message := event.Message
 		if message == "" {
 			message = "provider error"
 		}
-		return &Failure{Code: "PROVIDER", Message: message}
+		return streamProviderFailure(message)
 	}
 	return nil
 }
@@ -2108,6 +2113,40 @@ func failureCodeForStatus(status int) string {
 	default:
 		return "INVALID_REQUEST"
 	}
+}
+
+// contextWindowExceeded reports whether a provider's failure says the prompt is
+// larger than the model's window.
+//
+// DSH gives this condition its own code (CONTEXT_WINDOW_EXCEEDED_CODE) because
+// the turn loop answers it differently from every other 4xx: it compacts and
+// retries instead of ending the turn. Providers word it differently, so the
+// match is on the condition, not on one provider's string.
+// streamProviderFailure classifies an error delivered inside a stream. An
+// overflow named there is the same condition as one delivered as a 4xx, so it
+// carries the same code.
+func streamProviderFailure(message string) *Failure {
+	if contextWindowExceeded(message) {
+		return &Failure{Code: CodeContextWindowExceeded, Message: message}
+	}
+	return &Failure{Code: "PROVIDER", Message: message}
+}
+
+func contextWindowExceeded(message string) bool {
+	lower := strings.ToLower(message)
+	for _, marker := range []string{
+		"input_too_large",
+		"context_length_exceeded",
+		"context window",
+		"maximum context length",
+		"prompt is too long",
+		"too many tokens",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // retryableStatus reports whether a status is worth another attempt. The policy

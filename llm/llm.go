@@ -113,6 +113,11 @@ type Message struct {
 	Replay     json.RawMessage
 }
 
+// CodeContextWindowExceeded is the failure code for a prompt larger than the
+// model's window: DSH's CONTEXT_WINDOW_EXCEEDED, the one request failure the turn
+// loop recovers from by compacting.
+const CodeContextWindowExceeded = "CONTEXT_WINDOW_EXCEEDED"
+
 // Request is one completion request.
 type Request struct {
 	Model           string

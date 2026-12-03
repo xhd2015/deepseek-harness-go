@@ -41,6 +41,12 @@ func (r *Runner) streamWithRetry(
 	settle func(*session.AssistantAttempt),
 ) (llm.Completion, *session.AssistantAttempt, error) {
 	policy := r.cfg.RetryPolicy.WithDefaults()
+	// DSH gives context overflow its own bounded recovery: prune, compact while
+	// ignoring the threshold, and resend the request
+	// (compaction-basic/src/index.ts, agent/request-error). Its budget is separate
+	// from the provider retry policy because it is a change to the prompt, not a
+	// second attempt at the same one.
+	overflowRetries := 0
 	// Every attempt gets its own accumulator: a retry that reused the previous one
 	// would record two streams as one message, and the failed attempt's rows would be
 	// attributed to the answer that replaced it. DSH settles each attempt separately
@@ -76,6 +82,31 @@ func (r *Runner) streamWithRetry(
 			}
 		}
 		code := failureCodeOf(err)
+		if code == llm.CodeContextWindowExceeded && overflowRetries < maxOverflowRetries {
+			overflowRetries++
+			budget := r.compactionBudget(sess)
+			if budget != nil {
+				stepTurn := int64(turn)
+				// Prune first, then compact regardless of the threshold: the provider
+				// has already refused this prompt, so "under the threshold" is not the
+				// question any more.
+				if pruned, pruneErr := r.PruneSession(sess); pruneErr != nil {
+					r.logf("session %s: overflow prune: %v", sess.ID(), pruneErr)
+				} else if pruned.Pruned > 0 {
+					r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
+				}
+				if compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn); compactErr != nil {
+					r.logf("session %s: overflow compaction: %v", sess.ID(), compactErr)
+				} else if compacted {
+					r.logf("session %s: compacted after the provider refused the prompt", sess.ID())
+				}
+			}
+			// The next attempt carries the surface as it stands now, so the request
+			// is rebuilt rather than resent with the prompt the provider just rejected.
+			request.Messages = r.history(sess)
+			settle(attempt)
+			continue
+		}
 		if !policy.Retryable(code) || !policy.Allowed(retry+1) {
 			return completion, attempt, err
 		}

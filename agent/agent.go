@@ -105,6 +105,9 @@ type Config struct {
 	Logf                 func(format string, args ...any)
 }
 
+// maxOverflowRetries bounds the context-overflow recovery DSH also defaults to 1.
+const maxOverflowRetries = 1
+
 // PromptRequest is one accepted prompt.
 type PromptRequest struct {
 	Session        *session.Session

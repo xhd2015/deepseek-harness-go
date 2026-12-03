@@ -672,3 +672,29 @@ func (r *Runner) RequestFrameBreakdown(sess *session.Session) (surface, system, 
 	surface, system, tools = r.requestFrameBreakdown(sess)
 	return surface, system, tools
 }
+
+// compactUnderPressure prunes first, re-measures, and compacts when the session
+// is still over the threshold.
+//
+// The order is DSH's: the model-free prune usually closes a small excess on its
+// own, and summarizing to reclaim text that could simply be trimmed would spend a
+// model call to lose more than it saved.
+func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Session, turn *int64) {
+	budget, pressure := r.shouldCompact(opened)
+	if !pressure {
+		return
+	}
+	if pruned, err := r.PruneSession(opened); err != nil {
+		r.logf("session %s: prune: %v", opened.ID(), err)
+	} else if pruned.Pruned > 0 {
+		r.logf("session %s: pruned %d tool results (-%d chars)", opened.ID(), pruned.Pruned, pruned.CharsRemoved)
+	}
+	if _, stillPressed := r.shouldCompact(opened); !stillPressed {
+		return
+	}
+	if compacted, err := r.compactSurface(ctx, opened, budget, turn); err != nil {
+		r.logf("session %s: compaction: %v", opened.ID(), err)
+	} else if compacted {
+		r.logf("session %s: compacted under pressure", opened.ID())
+	}
+}

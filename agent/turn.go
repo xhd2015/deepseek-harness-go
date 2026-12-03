@@ -75,21 +75,8 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 	// DSH orders it: cutting a few oversized tool results usually closes the
 	// excess on its own, and summarizing history to reclaim text that could
 	// simply be trimmed would spend a model call to lose more than it saved.
-	if budget, pressure := r.shouldCompact(sess); pressure {
-		if pruned, err := r.PruneSession(sess); err != nil {
-			r.logf("session %s: prune: %v", sess.ID(), err)
-		} else if pruned.Pruned > 0 {
-			r.logf("session %s: pruned %d tool results (-%d chars)", sess.ID(), pruned.Pruned, pruned.CharsRemoved)
-		}
-		if _, stillPressed := r.shouldCompact(sess); stillPressed {
-			turnNumber := int64(turn)
-			if compacted, err := r.compactSurface(ctx, sess, budget, &turnNumber); err != nil {
-				r.logf("session %s: compaction: %v", sess.ID(), err)
-			} else if compacted {
-				r.logf("session %s: compacted under pressure", sess.ID())
-			}
-		}
-	}
+	turnNumber := int64(turn)
+	r.compactUnderPressure(ctx, sess, &turnNumber)
 	// Steers that outlived their turn are claimed by this turn's first step. The
 	// claim is written before the turn opens so a reader sees the batch as claimed
 	// before the message that carries it. Its messages are committed below, after
@@ -161,6 +148,13 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.endTurn(sess, turn, haltedReason(ctx))
 			return
 		}
+		// Pressure is a per-step fact, not a per-turn one: a long turn adds a tool
+		// result every step, and DSH checks before each proposed step
+		// (compaction-basic/src/index.ts, agent/pre-step). Checking only when the
+		// turn opens let a session cross the window in the middle of a turn and be
+		// refused there.
+		turnNumber := int64(turn)
+		r.compactUnderPressure(ctx, sess, &turnNumber)
 		if step > 1 {
 			// A model selected mid-turn takes effect here, at the boundary: swapping
 			// inside a request would cut the reasoning and tool-call semantics the

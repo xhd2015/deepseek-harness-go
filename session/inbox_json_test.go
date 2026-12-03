@@ -17,22 +17,24 @@ func decodeSplice(t *testing.T, raw []byte) (map[string]any, []any) {
 	if !ok {
 		t.Fatalf("inserted is %T, want an array (DSH spreads it)", stored["inserted"])
 	}
-	if _, ok := stored["removedCount"].(float64); !ok {
-		t.Fatalf("removedCount is %T, want a number", stored["removedCount"])
+	if raw, ok := stored["removedCount"]; ok {
+		if _, ok := raw.(float64); !ok {
+			t.Fatalf("removedCount is %T, want a number", raw)
+		}
 	}
 	return stored, inserted
 }
 
-// TestInboxSpliceAppendJSON pins the shape of an appending splice: the count is
-// stated as 0 and the message list is an array.
+// TestInboxSpliceAppendJSON pins the shape of an appending splice: nothing was
+// removed, so the count is absent, and the message list is an array.
 func TestInboxSpliceAppendJSON(t *testing.T) {
 	raw, err := json.Marshal(InboxSplice{Target: InboxNextTurn, Start: 2, Inserted: []InboxMessage{inboxMessage("a")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	stored, inserted := decodeSplice(t, raw)
-	if stored["removedCount"] != float64(0) {
-		t.Fatalf("removedCount = %v, want 0", stored["removedCount"])
+	if _, ok := stored["removedCount"]; ok {
+		t.Fatalf("an appending splice stated removedCount: %s", raw)
 	}
 	if len(inserted) != 1 {
 		t.Fatalf("inserted = %v", inserted)
@@ -54,7 +56,7 @@ func TestInboxSpliceClaimJSON(t *testing.T) {
 		t.Fatalf("inserted = %v, want empty", inserted)
 	}
 	if stored["removedCount"] != float64(1) {
-		t.Fatalf("removedCount = %v, want 1", stored["removedCount"])
+		t.Fatalf("removedCount = %v, want 1 (a claim removes)", stored["removedCount"])
 	}
 	if _, ok := stored["outcome"]; ok {
 		t.Fatalf("a claim must not name an outcome: %s", raw)

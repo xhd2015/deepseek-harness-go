@@ -51,14 +51,14 @@ type InboxSplice struct {
 	Outcome string `json:"outcome,omitempty"`
 }
 
-// MarshalJSON writes the shape DSH's writer produces, and the one its reader
-// requires.
+// MarshalJSON writes the shape DSH's writer produces, byte for byte.
 //
-// Two field details matter across implementations: `inserted` must always be an
-// array because the reader spreads it (`queue.splice(start, count, ...inserted)`),
-// and a nil slice would marshal as `null` and make that spread throw; and
-// `removedCount` is always stated, so an appending splice says 0 instead of
-// leaving the reader to infer it.
+// Three details matter across implementations: `inserted` must always be an
+// array, because the reader spreads it (`queue.splice(start, count, ...inserted)`)
+// and a nil slice would marshal as `null` and make that spread throw;
+// `removedCount` appears only when something was removed, the way DSH's
+// `...(actualDeleteCount === 0 ? {} : { removedCount })` writes it; and `outcome`
+// appears only for a cancellation.
 func (s InboxSplice) MarshalJSON() ([]byte, error) {
 	inserted := s.Inserted
 	if inserted == nil {
@@ -67,16 +67,24 @@ func (s InboxSplice) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Target       string         `json:"target"`
 		Start        int            `json:"start"`
-		RemovedCount int            `json:"removedCount"`
+		RemovedCount *int           `json:"removedCount,omitempty"`
 		Inserted     []InboxMessage `json:"inserted"`
 		Outcome      string         `json:"outcome,omitempty"`
 	}{
 		Target:       s.Target,
 		Start:        s.Start,
-		RemovedCount: s.RemovedCount,
+		RemovedCount: removedCountField(s.RemovedCount),
 		Inserted:     inserted,
 		Outcome:      s.Outcome,
 	})
+}
+
+// removedCountField states the count only when there is one to state.
+func removedCountField(count int) *int {
+	if count == 0 {
+		return nil
+	}
+	return &count
 }
 
 // InboxState is the folded inbox: the two queues plus the claim that the turn

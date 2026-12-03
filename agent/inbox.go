@@ -35,6 +35,12 @@ func (r *Runner) enqueue(sessionID string, req PromptRequest) bool {
 	if mode == "" {
 		mode = QueueNextTurn
 	}
+	if req.MessageID == "" {
+		// The id is assigned when the prompt is accepted, not when it is delivered:
+		// the queue row and the transcript message are only the same thing if they
+		// carry the same id.
+		req.MessageID = session.NewID()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, running := r.cancels[sessionID]; !running {
@@ -101,12 +107,72 @@ func (r *Runner) queued(sessionID string) (turns, steps int) {
 	return len(box.nextTurn), len(box.nextStep)
 }
 
+// QueuedPrompt is one prompt waiting behind a running turn, in the shape a client
+// needs to draw the queue: the id it will be committed under, its place, and the
+// content and source it will carry.
+type QueuedPrompt struct {
+	ID      string         `json:"id"`
+	Index   int            `json:"index"`
+	Content []ContentPart  `json:"content"`
+	Source  map[string]any `json:"source"`
+}
+
+// QueuedPrompts returns the prompts waiting for one session, oldest first.
+//
+// The inbox is live state, not history: it answers while a turn is still running
+// and is empty when nothing is queued. DSH exposes the same two queues through
+// its session projections (agent.inbox.nextTurn / nextStep), which is what lets a
+// client show "queued" instead of silently committing the message to the
+// transcript later.
+func (r *Runner) QueuedPrompts(sessionID string) (nextTurn, nextStep []QueuedPrompt) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	box := r.inboxes[sessionID]
+	if box == nil {
+		return []QueuedPrompt{}, []QueuedPrompt{}
+	}
+	return queuedPromptsOf(box.nextTurn), queuedPromptsOf(box.nextStep)
+}
+
+func queuedPromptsOf(prompts []PromptRequest) []QueuedPrompt {
+	out := make([]QueuedPrompt, 0, len(prompts))
+	for index, req := range prompts {
+		out = append(out, QueuedPrompt{
+			ID:      req.MessageID,
+			Index:   index + 1,
+			Content: req.Content,
+			Source:  queuedSource(req),
+		})
+	}
+	return out
+}
+
 // appendQueuedUser commits a queued prompt as the user message the next request sees.
 func (r *Runner) appendQueuedUser(sess *session.Session, req PromptRequest) error {
 	content := contentPartsJSON(req.Content)
-	source := req.Source
-	if source == nil {
-		source = map[string]any{"kind": "user"}
+	source := queuedSource(req)
+	id := req.MessageID
+	if id == "" {
+		id = session.NewID()
+	}
+	_, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
+		"role":    "user",
+		"id":      id,
+		"content": content,
+		"source":  source,
+	})
+	return err
+}
+
+// queuedSource is the source a queued prompt will be committed under, built the
+// same way in the inbox projection and in the user message it becomes.
+func queuedSource(req PromptRequest) map[string]any {
+	source := make(map[string]any, len(req.Source)+3)
+	for key, value := range req.Source {
+		source[key] = value
+	}
+	if _, ok := source["kind"]; !ok {
+		source["kind"] = "user"
 	}
 	if req.RPCID != "" {
 		source["rpcId"] = req.RPCID
@@ -114,13 +180,7 @@ func (r *Runner) appendQueuedUser(sess *session.Session, req PromptRequest) erro
 	if req.ClientTimeZone != "" {
 		source["clientTimeZone"] = req.ClientTimeZone
 	}
-	_, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
-		"role":    "user",
-		"id":      session.NewID(),
-		"content": content,
-		"source":  source,
-	})
-	return err
+	return source
 }
 
 // promoteSteered moves any step prompt that outlived its turn to the next turn.

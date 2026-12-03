@@ -347,10 +347,22 @@ func (s *Service) projections(args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	baseline := session.Baseline(opened.Header(), opened.Events())
+	values := baseline.Values
+	if values == nil {
+		values = map[string]any{}
+	}
+	// The inbox is live state, so it cannot be derived from the log like the other
+	// values. It rides in `values` under DSH's projection names because that is the
+	// shape a client already reads (`inbox` → `next-turn` / `next-step`): without
+	// it a prompt is invisible until it lands in the transcript.
+	if s.cfg.Runner != nil {
+		nextTurn, nextStep := s.cfg.Runner.QueuedPrompts(request.SessionID)
+		values["inbox"] = map[string]any{"next-turn": nextTurn, "next-step": nextStep}
+	}
 	return map[string]any{
 		"kind":    "sequenced",
 		"asOfSeq": baseline.AsOfSeq,
-		"values":  baseline.Values,
+		"values":  values,
 	}, nil
 }
 

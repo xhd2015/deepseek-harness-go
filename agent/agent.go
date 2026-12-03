@@ -122,6 +122,11 @@ type PromptRequest struct {
 	// turn's next step boundary. DSH keeps the same two queues
 	// (packages/core/agent-loop/src/inbox.ts).
 	Mode string
+	// MessageID is the id this prompt is committed under. A queued prompt gets
+	// one when it is accepted, before it is visible in the transcript, so a
+	// reader can follow the queue row to the message it becomes instead of
+	// matching on text.
+	MessageID string
 }
 
 // Runner serializes turns per session.
@@ -501,19 +506,19 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	if content == nil {
 		content = []any{map[string]any{"type": "text", "text": ""}}
 	}
-	source := req.Source
-	if source == nil {
-		source = map[string]any{
-			"kind":           "user",
-			"rpcId":          req.RPCID,
-			"clientTimeZone": req.ClientTimeZone,
-		}
+	source := queuedSource(req)
+	// A prompt that waited in the inbox was announced under its id before it could
+	// be read here; committing it under a different one would break the only link
+	// between the queue row and this message.
+	messageID := req.MessageID
+	if messageID == "" {
+		messageID = session.NewID()
 	}
 	message, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
 		"content": content,
 		"source":  source,
 		"role":    "user",
-		"id":      session.NewID(),
+		"id":      messageID,
 	})
 	if err != nil {
 		return err

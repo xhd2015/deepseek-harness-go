@@ -76,6 +76,9 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		sessionID = request.AgentID
 	}
+	// Every command arm below addresses the session through this field, so the
+	// alias has to land there, not only in the open call.
+	request.SessionID = sessionID
 	opened, err := s.openSession(sessionID)
 	if err != nil {
 		return nil, err

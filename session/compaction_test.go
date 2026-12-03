@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -159,4 +160,31 @@ func TestCompactionSummaryRecordsThePressure(t *testing.T) {
 		return
 	}
 	t.Fatal("no compaction/summary row")
+}
+
+// TestCompactRefusesAnAlreadyShadowedRange: the range is chosen from a surface,
+// and the write must refuse if that surface changed under it. Replacing a node a
+// previous compaction shadowed would lose the summary standing in for it.
+func TestCompactRefusesAnAlreadyShadowedRange(t *testing.T) {
+	opened := newProjectionSession(t)
+	for i := 0; i < 6; i++ {
+		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
+			"role": "user", "id": NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "msg"}},
+			"source":  map[string]any{"kind": "user"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := opened.Compact(CompactionInput{
+		CompactionID: "c1", Summary: "first", Range: SeqRange{Start: 0, End: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := opened.Compact(CompactionInput{
+		CompactionID: "c2", Summary: "second", Range: SeqRange{Start: 1, End: 3},
+	})
+	if err == nil || !strings.Contains(err.Error(), "already shadowed") {
+		t.Fatalf("error = %v, want a shadowed-range refusal", err)
+	}
 }

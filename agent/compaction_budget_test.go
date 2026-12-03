@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -95,7 +96,15 @@ func TestRetainedTailIsMeasuredInTokens(t *testing.T) {
 	events := make([]session.Event, 0, 100)
 	candidates := make([]int64, 0, 100)
 	for i := 0; i < 100; i++ {
-		events = append(events, session.Event{Seq: int64(i), Data: make([]byte, 4000)})
+		payload, err := session.EncodeData(map[string]any{
+			"role": "user", "id": "m",
+			"content": []any{map[string]any{"type": "text", "text": strings.Repeat("x", 4000)}},
+			"source":  map[string]any{"kind": "user"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, session.Event{Seq: int64(i), Type: session.EventUserMessage, Data: payload})
 		candidates = append(candidates, int64(i))
 	}
 	// 100 nodes at ~1000 tokens each; a 5000-token budget keeps only a handful,

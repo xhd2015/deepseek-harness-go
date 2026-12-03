@@ -130,10 +130,15 @@ func TestPressureAddsWhatArrivedAfterTheAnchor(t *testing.T) {
 	if anchor == 0 {
 		t.Fatal("the reading named no anchor")
 	}
-	// The delta is whatever the surface gained since that frame, which includes
-	// the answer the usage already paid for.
-	if est := runner.requestFrameTokens(opened); before != billed+(est-anchorEstimate) {
-		t.Fatalf("pressure = %d, want billed + delta = %d", before, billed+(est-anchorEstimate))
+	// The anchor's estimate includes the answer that request produced: the billed
+	// usage paid for it, so it must not be counted twice in the delta.
+	anchorEvent, ok := eventAtSeq(opened.Events(), anchor)
+	if !ok {
+		t.Fatalf("anchor seq %d not found", anchor)
+	}
+	fullAnchorEstimate := anchorEstimate + eventTokens(anchorEvent)
+	if est := runner.requestFrameTokens(opened); before != billed+(est-fullAnchorEstimate) {
+		t.Fatalf("pressure = %d, want billed + delta = %d", before, billed+(est-fullAnchorEstimate))
 	}
 
 	// 80,000 characters arrive (20,000 tokens plus this block's framing).

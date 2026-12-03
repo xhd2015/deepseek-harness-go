@@ -221,6 +221,16 @@ func frameEstimateBefore(events []session.Event, seq int64) (int64, bool) {
 	return 0, false
 }
 
+// eventAtSeq returns one event by seq.
+func eventAtSeq(events []session.Event, seq int64) (session.Event, bool) {
+	for _, event := range events {
+		if event.Seq == seq {
+			return event, true
+		}
+	}
+	return session.Event{}, false
+}
+
 // billedUsage returns the provider's own token price of the last answered
 // request: the prompt it billed plus the answer it produced.
 //
@@ -275,6 +285,14 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 		return estimated, "estimated", 0
 	}
 	anchorEstimate, ok := frameEstimateBefore(events, anchorSeq)
+	if ok {
+		// The frame was written before the request; the billed usage it anchors
+		// includes the answer that request produced, so the surface at the anchor
+		// includes that assistant row too.
+		if anchor, exists := eventAtSeq(events, anchorSeq); exists {
+			anchorEstimate += eventTokens(anchor)
+		}
+	}
 	// The provider's number is only an anchor when it is at least what the
 	// heuristic priced for that same request; otherwise the two disagree about
 	// what the request even was, and the surface price is the safer answer.
@@ -328,7 +346,9 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		if event.Seq < candidates.Start || event.Seq > candidates.End {
 			continue
 		}
-		tokenCount += estimateTokens(string(event.Data))
+		// The replacement is priced as the surface it removes, the way DSH's
+		// shadow price is: derived messages, not the event envelopes.
+		tokenCount += eventTokens(event)
 	}
 	// The route that wrote the summary is the one that last answered, the same
 	// choice the summarizer made; recording the deployment default here made the
@@ -548,7 +568,7 @@ func retainedFrom(candidates []int64, events []session.Event, retainTokens int64
 	used := int64(0)
 	keep := 0
 	for i := len(candidates) - 1; i >= 0; i-- {
-		cost := estimateTokens(string(bySeq[candidates[i]].Data))
+		cost := eventTokens(bySeq[candidates[i]])
 		if keep >= compactionMinMessages && used+cost > retainTokens {
 			break
 		}
@@ -615,6 +635,57 @@ const (
 	blockOverhead = 4
 	roleOverhead  = 4
 )
+
+// derivedMessage is the message a surface event stands for, priced the way the
+// request will send it. Pricing raw event JSON instead counts the replay envelope
+// an assistant row carries beside the message, which never travels: on a real
+// session that inflated a shadow price 2.4x over the prompt it replaced.
+func derivedMessage(event session.Event) (llm.Message, bool) {
+	switch event.Type {
+	case session.EventUserMessage:
+		var stored transcriptMessage
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
+		}
+		return llm.Message{Role: "user", Content: assistantText(stored.Content)}, true
+	case session.EventAssistantMessage:
+		var stored struct {
+			Message transcriptMessage `json:"message"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
+		}
+		return llm.Message{
+			Role:    "assistant",
+			Content: assistantText(stored.Message.Content),
+			Blocks:  transcriptBlocks(stored.Message.Content),
+		}, true
+	case session.EventToolResult:
+		var stored struct {
+			Message transcriptMessage `json:"message"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil {
+			return llm.Message{}, false
+		}
+		callID := stored.Message.ToolCallID
+		if callID == "" {
+			callID = stored.Message.Source.CallID
+		}
+		return llm.Message{
+			Role: "tool", Content: assistantText(stored.Message.Content), ToolCallID: callID,
+		}, true
+	}
+	return llm.Message{}, false
+}
+
+// eventTokens prices one surface event as its derived message.
+func eventTokens(event session.Event) int64 {
+	message, ok := derivedMessage(event)
+	if !ok {
+		return 0
+	}
+	return estimateMessageTokens(message)
+}
 
 // estimateMessageTokens prices one message the way it will be sent.
 func estimateMessageTokens(message llm.Message) int64 {

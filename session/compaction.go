@@ -119,6 +119,15 @@ func (s *Session) Compact(input CompactionInput) error {
 		seqs = sorted
 	}
 
+	// The range was chosen from a surface that has to still be the one written
+	// here: a span another compaction already shadowed would be replaced twice, and
+	// a reader would lose the node the first one kept.
+	compacted := FoldCompaction(s.Events()).CompactedSeqs
+	for _, seq := range seqs {
+		if compacted[seq] {
+			return fmt.Errorf("compaction range already shadowed at seq %d", seq)
+		}
+	}
 	start := map[string]any{
 		"compactionId": input.CompactionID,
 		"turn":         input.Turn,

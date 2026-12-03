@@ -1786,6 +1786,14 @@ func anthropicMessages(messages []Message) (string, []any) {
 		case "assistant":
 			blocks := anthropicAssistantBlocks(message)
 			if len(blocks) == 0 {
+				if message.Content == "" {
+					// A step that streamed nothing sendable (an aborted or truncated
+					// reasoning-only step) must not become an empty text block: the
+					// provider rejects it, and the row is permanent history, so every
+					// later turn in the session would fail at the same index. pi-ai
+					// omits the whole message for the same reason.
+					continue
+				}
 				blocks = []any{map[string]any{"type": "text", "text": message.Content}}
 			}
 			out = append(out, map[string]any{"role": "assistant", "content": blocks})
@@ -1818,13 +1826,19 @@ func anthropicAssistantBlocks(message Message) []any {
 			if block.Text == "" {
 				continue
 			}
-			entry := map[string]any{"type": "thinking", "thinking": block.Text}
-			if block.Signature != "" {
-				entry["signature"] = block.Signature
-			} else {
+			// A thinking block is only replayable with the signature the provider
+			// issued alongside it. A stream cut before that signature (process exit,
+			// a cancel, a dropped connection) leaves text without one; dropping the
+			// block loses the content and can leave the message empty, which the
+			// provider rejects. Send it as text instead, which is what pi-ai does
+			// for an unsigned thinking block.
+			if block.Signature == "" {
+				out = append(out, map[string]any{"type": "text", "text": block.Text})
 				continue
 			}
-			out = append(out, entry)
+			out = append(out, map[string]any{
+				"type": "thinking", "thinking": block.Text, "signature": block.Signature,
+			})
 		case "tool-call":
 			var input any = map[string]any{}
 			if block.Arguments != "" && json.Valid([]byte(block.Arguments)) {

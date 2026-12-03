@@ -143,7 +143,65 @@ func (r *Runner) shouldCompact(opened *session.Session) (*session.CompactionBudg
 	if budget == nil {
 		return nil, false
 	}
-	return budget, r.requestFrameTokens(opened) >= budget.ThresholdTokens
+	pressure, _ := r.pressureTokens(opened)
+	return budget, pressure >= budget.ThresholdTokens
+}
+
+// billedUsage returns the provider's own token price of the last answered
+// request: the prompt it billed plus the answer it produced.
+//
+// DSH anchors its pressure on exactly this (token-meter/src/index.ts: "usage"
+// baseline) because a heuristic cannot know how a provider tokenizes. Its
+// fields are the adapter's: input, cache read, cache write and output are the
+// four disjoint buckets DSH sums.
+func billedUsage(events []session.Event) (tokens int64, seq int64, ok bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Type != session.EventAssistantMessage {
+			continue
+		}
+		var stored struct {
+			Usage *struct {
+				InputTokens      int `json:"inputTokens"`
+				OutputTokens     int `json:"outputTokens"`
+				CacheReadTokens  int `json:"cacheReadTokens"`
+				CacheWriteTokens int `json:"cacheWriteTokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil || stored.Usage == nil {
+			continue
+		}
+		sum := int64(stored.Usage.InputTokens + stored.Usage.OutputTokens +
+			stored.Usage.CacheReadTokens + stored.Usage.CacheWriteTokens)
+		if sum <= 0 {
+			continue
+		}
+		return sum, event.Seq, true
+	}
+	return 0, 0, false
+}
+
+// pressureTokens is the occupancy the next request starts from.
+//
+// DSH takes the last billed request as a baseline and adds a heuristic delta for
+// whatever the surface gained since (`token-meter` measure). This build takes the
+// larger of that baseline and the heuristic price of the whole surface: both are
+// lower bounds of the real prompt, so the maximum is too, and it never
+// double-counts content the baseline already paid for. The delta term is the
+// remaining gap to DSH and needs a surface fold through a seq — tracked next.
+//
+// The second return says which number won, so a compaction can record why it
+// fired instead of leaving the reader to guess between two estimators.
+func (r *Runner) pressureTokens(opened *session.Session) (int64, string) {
+	estimated := r.requestFrameTokens(opened)
+	billed, _, ok := billedUsage(opened.Events())
+	if !ok {
+		return estimated, "estimated"
+	}
+	if billed > estimated {
+		return billed, "usage"
+	}
+	return estimated, "estimated"
 }
 
 // compactSurface selects the span to replace and writes the compaction.

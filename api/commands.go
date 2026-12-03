@@ -44,7 +44,11 @@ func (s *Service) commandsList(args json.RawMessage) (any, error) {
 // when it failed — the user typed it, and the log should say what happened.
 func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 	var request struct {
+		// DSH's controller names the receiving agent `agentId` on this call; the
+		// page and this backend's own callers use `sessionId`. Both are the same
+		// identity, so either field resolves the session.
 		SessionID string `json:"sessionId"`
+		AgentID   string `json:"agentId"`
 		Line      string `json:"line"`
 	}
 	// The page sends this one flat, like the question answer: three named
@@ -68,7 +72,11 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 	if command == nil {
 		return nil, nil
 	}
-	opened, err := s.openSession(request.SessionID)
+	sessionID := request.SessionID
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = request.AgentID
+	}
+	opened, err := s.openSession(sessionID)
 	if err != nil {
 		return nil, err
 	}

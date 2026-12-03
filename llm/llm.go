@@ -120,7 +120,13 @@ type Request struct {
 	Tools           []ToolDef
 	ReasoningEffort string
 	MaxTokens       int
-	Temperature     *float64
+	// ModelMaxTokens is the resolved model's declared output capability, DSH's
+	// `model.maxTokens`. MaxTokens is what this call asked for and always wins; a
+	// protocol that must state a cap (Anthropic Messages requires max_tokens)
+	// falls back to this value when the call names none, so the provider default
+	// never becomes the ceiling by accident.
+	ModelMaxTokens int
+	Temperature    *float64
 	// SessionID lets a proxy bill and route per conversation. It is attribution,
 	// not state: a provider that ignores it still answers correctly.
 	SessionID string

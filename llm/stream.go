@@ -1839,11 +1839,23 @@ func anthropicAssistantBlocks(message Message) []any {
 	return out
 }
 
+// anthropicDefaultMaxTokens is the last resort for a catalog that declares no
+// output capability at all. Anthropic Messages requires max_tokens, so omitting
+// it the way the OpenAI protocols allow is not an option.
+const anthropicDefaultMaxTokens = 4096
+
+// anthropicMinAnswerTokens is the room a thinking budget must leave for the
+// answer under the shared response ceiling, pi-ai's MIN_ANSWER_TOKENS.
+const anthropicMinAnswerTokens = 1024
+
 func encodeAnthropicRequest(req Request) []byte {
 	system, messages := anthropicMessages(req.Messages)
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
-		maxTokens = 4096
+		maxTokens = req.ModelMaxTokens
+	}
+	if maxTokens <= 0 {
+		maxTokens = anthropicDefaultMaxTokens
 	}
 	body := map[string]any{
 		"model": req.Model, "max_tokens": maxTokens, "messages": messages, "stream": true,
@@ -1865,9 +1877,17 @@ func encodeAnthropicRequest(req Request) []byte {
 	thinking := req.ReasoningEffort != "" && req.ReasoningEffort != "off" && req.ReasoningEffort != "none"
 	if thinking {
 		budget := anthropicThinkingBudget(req.ReasoningEffort)
-		if maxTokens <= budget {
-			maxTokens = budget + 1024
-			body["max_tokens"] = maxTokens
+		// Thinking and the answer share max_tokens. Fit the budget inside it
+		// instead of raising the ceiling: a cap the model declared is the most
+		// the provider will grant, and asking beyond it is how a turn gets cut at
+		// a limit the caller never chose.
+		if room := maxTokens - anthropicMinAnswerTokens; budget > room {
+			budget = room
+		}
+		// Anthropic rejects a budget below 1024, and pi-ai sends 1024 for any
+		// computed value that is falsy.
+		if budget < anthropicMinAnswerTokens {
+			budget = anthropicMinAnswerTokens
 		}
 		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 	} else if req.Temperature != nil {
@@ -1877,16 +1897,21 @@ func encodeAnthropicRequest(req Request) []byte {
 	return encoded
 }
 
+// anthropicThinkingBudget mirrors pi-ai's DEFAULT_THINKING_BUDGETS, with
+// xhigh/max folded into high the way clampReasoning folds them and an
+// unrecognized level treated as high the way mapThinkingLevelToEffort does.
 func anthropicThinkingBudget(effort string) int {
 	switch effort {
-	case "xhigh":
-		return 8192
-	case "high":
-		return 4096
-	case "medium":
-		return 2048
-	default:
+	case "minimal":
 		return 1024
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high", "xhigh", "max":
+		return 16384
+	default:
+		return 16384
 	}
 }
 

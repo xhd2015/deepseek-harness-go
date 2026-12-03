@@ -210,7 +210,11 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.maybeGenerateTitle(sess, route, client)
 		}
 		completion, attempt, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
-			Model:           route.Model,
+			Model: route.Model,
+			// The model's own output cap, not a number invented here: a turn cut
+			// short by a ceiling the caller never chose reads exactly like a model
+			// that ran out of things to say, and sends the person to the wrong place.
+			ModelMaxTokens:  route.MaxTokens,
 			ReasoningEffort: route.ReasoningEffort,
 			Messages:        r.history(sess),
 			Tools:           r.tools.toolsFor(presetIDOf(sess)),
@@ -585,13 +589,20 @@ func (r *Runner) followupThinkingCap(ctx context.Context, sess *session.Session)
 // first write of a session is `initial`; a session that already carries one and
 // then changes route or tools gets `change`.
 func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route) error {
+	config := map[string]any{
+		"provider":        route.Provider,
+		"model":           route.Model,
+		"reasoningEffort": route.ReasoningEffort,
+	}
+	// The header states the output budget the turn ran under, so a max-tokens
+	// turn can be explained from the log instead of guessed at. A catalog with no
+	// declared cap records nothing, the way DSH omits an unset default.
+	if route.MaxTokens > 0 {
+		config["maxTokens"] = route.MaxTokens
+	}
 	header := map[string]any{
-		"config": map[string]any{
-			"provider":        route.Provider,
-			"model":           route.Model,
-			"reasoningEffort": route.ReasoningEffort,
-		},
-		"tools": r.tools.toolsFor(presetIDOf(sess)),
+		"config": config,
+		"tools":  r.tools.toolsFor(presetIDOf(sess)),
 	}
 	previous, hasPrevious := lastRequestHeader(sess.Events())
 	if hasPrevious && sameRequestHeader(previous, header) {

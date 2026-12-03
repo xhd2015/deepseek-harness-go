@@ -26,6 +26,9 @@ const (
 	// compactionRetainRatio is what stays after a compaction: enough recent
 	// conversation that the model still knows what it was doing.
 	compactionRetainRatio = 0.16
+	// compactionHeadroomTokens is the slack DSH keeps below the ratio so the
+	// retained tail and the next step still have room after a compaction.
+	compactionHeadroomTokens = 65_536
 	// compactionMinMessages is the shortest span worth compacting. Replacing two
 	// messages with a summary costs more than it saves.
 	compactionMinMessages = 6
@@ -40,6 +43,8 @@ type CompactionConfig struct {
 	ThresholdRatio float64
 	// RetainRatio overrides the default retained share.
 	RetainRatio float64
+	// HeadroomTokens overrides the default slack below the ratio.
+	HeadroomTokens int64
 	// Summarize writes the replacement text. Nil falls back to a model-free
 	// notice, because a compaction that cannot summarize should still free the
 	// window rather than refuse to run.
@@ -72,12 +77,59 @@ func (r *Runner) compactionBudget(opened *session.Session) *session.CompactionBu
 	if retain <= 0 {
 		retain = compactionRetainRatio
 	}
-	return &session.CompactionBudget{
-		ContextWindowTokens: window,
-		ThresholdTokens:     int64(float64(window) * threshold),
-		RetainTokens:        int64(float64(window) * retain),
-		WindowSource:        source,
+	headroom := cfg.HeadroomTokens
+	if headroom <= 0 {
+		headroom = compactionHeadroomTokens
 	}
+	// DSH's three-part budget (compaction-basic/src/config.ts:174-201): the
+	// answer reserves part of the window, headroom keeps slack under the ratio,
+	// and the trigger is the smaller of the ratio and what is left.
+	reserved := r.maxTokensFor(opened)
+	if reserved < 0 || reserved >= window {
+		reserved = 0
+	}
+	messageBudget := window - reserved
+	ratioSlack := messageBudget - int64(float64(messageBudget)*threshold)
+	if headroom > ratioSlack {
+		headroom = ratioSlack
+	}
+	if headroom < 0 {
+		headroom = 0
+	}
+	pressureBudget := messageBudget - headroom
+	thresholdTokens := int64(float64(window) * threshold)
+	if pressureBudget < thresholdTokens {
+		thresholdTokens = pressureBudget
+	}
+	if thresholdTokens < 0 {
+		thresholdTokens = 0
+	}
+	return &session.CompactionBudget{
+		ContextWindowTokens:      window,
+		ReservedCompletionTokens: reserved,
+		HeadroomTokens:           headroom,
+		ThresholdRatio:           threshold,
+		ThresholdTokens:          thresholdTokens,
+		RetainTokens:             int64(float64(messageBudget) * retain),
+		WindowSource:             source,
+	}
+}
+
+// maxTokensFor resolves the output budget the session's routed model declares,
+// the reservation DSH subtracts before measuring pressure.
+func (r *Runner) maxTokensFor(opened *session.Session) int64 {
+	if opened == nil || r.catalog == nil {
+		return 0
+	}
+	selection := lastSelection(opened)
+	if selection.Provider == "" || selection.Model == "" {
+		selection = r.catalog.Default
+	}
+	route, err := r.catalog.Resolve(selection)
+	if err != nil {
+		return 0
+	}
+	return int64(route.MaxTokens)
 }
 
 // contextWindowFor resolves the capacity of the model this session is routed to.

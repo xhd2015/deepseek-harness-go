@@ -29,6 +29,14 @@ const (
 type CompactionBudget struct {
 	// ContextWindowTokens is the routed model's capacity.
 	ContextWindowTokens int64 `json:"contextWindowTokens"`
+	// ReservedCompletionTokens is the output budget one request of this route
+	// reserves, DSH's `reservedCompletionTokens`: pressure is measured against the
+	// window minus that reservation, because the answer has to fit too.
+	ReservedCompletionTokens int64 `json:"reservedCompletionTokens"`
+	// HeadroomTokens is the slack kept below the ratio, DSH's `headroomTokens`.
+	HeadroomTokens int64 `json:"headroomTokens"`
+	// ThresholdRatio is the share of the message budget at which pressure starts.
+	ThresholdRatio float64 `json:"thresholdRatio"`
 	// ThresholdTokens is the pressure at or above which compaction fires.
 	ThresholdTokens int64 `json:"thresholdTokens"`
 	// RetainTokens is what the replacement keeps from the recent end.

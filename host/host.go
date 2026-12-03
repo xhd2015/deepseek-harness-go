@@ -252,7 +252,7 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	// than inside the literal is what lets a compaction write a real summary instead
 	// of the 40-character placeholder that made `/compact` look successful while the
 	// next prompt still did not fit.
-	runner.SetSummarizer(runner.SummarizeSpan)
+	runner.SetSummarizeCall(runner.SummarizeSpanCall)
 	// The page decides approvals; the runner only records and waits. Without this
 	// hook an escalation would be recorded and then fail closed on timeout, which
 	// looks to the user like a hang rather than a question.

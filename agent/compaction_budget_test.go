@@ -159,7 +159,7 @@ func TestIneffectiveCompactionFailsLoudly(t *testing.T) {
 		}
 	}
 	budget := &session.CompactionBudget{ContextWindowTokens: 1000, RetainTokens: 160, ThresholdTokens: 800, WindowSource: "test"}
-	_, err := runner.compactSurface(context.Background(), opened, budget, nil)
+	_, err := runner.compactSurface(context.Background(), opened, budget, nil, "")
 	if err == nil {
 		if remaining := runner.surfaceTokens(opened); remaining > budget.ContextWindowTokens {
 			t.Fatalf("compaction reported success with %d tokens still queued against a %d-token window", remaining, budget.ContextWindowTokens)

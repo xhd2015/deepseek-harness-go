@@ -32,6 +32,10 @@ const (
 	// compactionMinMessages is the shortest span worth compacting. Replacing two
 	// messages with a summary costs more than it saves.
 	compactionMinMessages = 6
+	// compactionRetries is how many extra compaction passes one trigger may spend,
+	// DSH's `compactionRetries` default. One pass can leave the session above the
+	// threshold when the summarizable span was smaller than the excess.
+	compactionRetries = 1
 )
 
 // CompactionConfig configures the runner's automatic compaction.
@@ -49,6 +53,9 @@ type CompactionConfig struct {
 	// notice, because a compaction that cannot summarize should still free the
 	// window rather than refuse to run.
 	Summarize func(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error)
+	// SummarizeCall is Summarize plus the call facts the durable summary records
+	// (maxTokens, usage, rawOutput, llmStreamCall). Installed by SetSummarizer.
+	SummarizeCall func(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error)
 }
 
 // compactionBudget resolves the pressure numbers one run compares against, for
@@ -311,7 +318,7 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 // The selection keeps the newest messages and the system head. It is deliberately
 // conservative: compacting too little costs one more later compaction, while
 // compacting too much removes the context the model was still using.
-func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64) (bool, error) {
+func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
 	events := opened.Events()
 	candidates := compactableRange(events, budget)
 	if candidates == nil {
@@ -320,9 +327,28 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		// success while the next prompt is refused. The check runs either way.
 		return false, r.compactionResultCheck(opened, budget)
 	}
+	// A range that is nothing but a previous checkpoint cannot close an excess: the
+	// summary would summarize a summary, paying a model call to keep the same
+	// tokens. DSH refuses this case instead of looping (compaction-basic/src/
+	// index.ts: "selected range is only a prior checkpoint").
+	if budget != nil {
+		pressure, _, _ := r.pressureTokens(opened)
+		if err := checkpointOnlyRefusal(events, *candidates, budget, pressure); err != nil {
+			return false, err
+		}
+	}
 	summary := ""
-	if r.cfg.Compaction != nil && r.cfg.Compaction.Summarize != nil {
-		text, err := r.cfg.Compaction.Summarize(ctx, opened, *candidates)
+	call := SummaryCall{}
+	if cfg := r.cfg.Compaction; cfg != nil && cfg.SummarizeCall != nil {
+		produced, err := cfg.SummarizeCall(ctx, opened, *candidates)
+		if err != nil {
+			r.logf("session %s: summarize span: %v (falling back to the notice)", opened.ID(), err)
+		} else {
+			summary = strings.TrimSpace(produced.Text)
+			call = produced
+		}
+	} else if cfg != nil && cfg.Summarize != nil {
+		text, err := cfg.Summarize(ctx, opened, *candidates)
 		if err != nil {
 			// A summarizer failure must not fail the turn: the window still has to
 			// be freed, and the model-free notice is a usable replacement. The log
@@ -375,6 +401,11 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		ShadowedTokenCount: tokenCount,
 		Provider:           provider,
 		Model:              model,
+		SourceCommandID:    sourceCommandID,
+		MaxTokens:          call.MaxTokens,
+		Usage:              call.Usage,
+		RawOutput:          call.RawOutput,
+		LLMStreamCall:      call.Streamed,
 	}); err != nil {
 		return false, err
 	}
@@ -460,6 +491,12 @@ func (r *Runner) requestFrameBreakdown(opened *session.Session) (surface, system
 // It refuses while a turn is running: compacting the span a live turn is reading
 // would replace the very events the model has already been shown this step.
 func (r *Runner) CompactNow(sessionID string) (bool, error) {
+	return r.CompactCommand(sessionID, "")
+}
+
+// CompactCommand is CompactNow for a manual command, recording the command that
+// asked for it (DSH's `sourceCommandId` on compaction/start and /summary).
+func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error) {
 	if r.cfg.Store == nil {
 		// Without a store there is no way to reach a session this call was not
 		// handed; saying so beats crashing on a nil handle.
@@ -485,7 +522,7 @@ func (r *Runner) CompactNow(sessionID string) (bool, error) {
 	if budget == nil {
 		return false, fmt.Errorf("compaction needs a known context window; this session's model declares none")
 	}
-	return r.compactSurface(context.Background(), opened, budget, nil)
+	return r.compactSurface(context.Background(), opened, budget, nil, sourceCommandID)
 }
 
 // compactableRange picks the span a compaction replaces.
@@ -769,11 +806,71 @@ func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Sessi
 	if _, stillPressed := r.shouldCompact(opened); !stillPressed {
 		return
 	}
-	if compacted, err := r.compactSurface(ctx, opened, budget, turn); err != nil {
-		r.logf("session %s: compaction: %v", opened.ID(), err)
-	} else if compacted {
-		r.logf("session %s: compacted under pressure", opened.ID())
+	// One extra pass is allowed: a single summarizable span can be smaller than the
+	// excess, and refusing to continue would leave the session over its window.
+	for attempt := 0; attempt <= compactionRetries; attempt++ {
+		compacted, err := r.compactSurface(ctx, opened, budget, turn, "")
+		if err != nil {
+			r.logf("session %s: compaction: %v", opened.ID(), err)
+			return
+		}
+		if !compacted {
+			return
+		}
+		r.logf("session %s: compacted under pressure (pass %d)", opened.ID(), attempt+1)
+		if _, stillPressed := r.shouldCompact(opened); !stillPressed {
+			return
+		}
 	}
+	r.logf("session %s: still above threshold after %d compaction passes", opened.ID(), compactionRetries+1)
+}
+
+// checkpointOnlyRefusal refuses a range that cannot close the excess because it
+// holds only the checkpoint a previous compaction landed.
+func checkpointOnlyRefusal(events []session.Event, span session.SeqRange, budget *session.CompactionBudget, pressure int64) error {
+	price, onlyCheckpoint := checkpointOnlyPrice(events, span)
+	if !onlyCheckpoint {
+		return nil
+	}
+	excess := pressure - budget.ThresholdTokens
+	if excess <= 0 || price > excess {
+		return nil
+	}
+	return fmt.Errorf(
+		"compaction still above threshold: the selected range is only a prior checkpoint (%d tokens cannot close %d above threshold %d)",
+		price, excess, budget.ThresholdTokens)
+}
+
+// checkpointOnlyPrice reports the price of a span that is nothing but a previous
+// compaction checkpoint, DSH's checkpointOnlyRangePrice.
+func checkpointOnlyPrice(events []session.Event, span session.SeqRange) (int64, bool) {
+	price := int64(0)
+	found := false
+	for _, event := range events {
+		if event.Seq < span.Start || event.Seq > span.End {
+			continue
+		}
+		switch event.Type {
+		case session.EventUserMessage:
+			var stored struct {
+				Source struct {
+					Kind string `json:"kind"`
+				} `json:"source"`
+			}
+			if json.Unmarshal(event.Data, &stored) != nil {
+				return 0, false
+			}
+			if stored.Source.Kind != "compact-checkpoint" {
+				return 0, false
+			}
+			price += eventTokens(event)
+			found = true
+		case session.EventAssistantMessage, session.EventToolResult, session.EventToolCall:
+			// An answer or a tool result means the span holds real work.
+			return 0, false
+		}
+	}
+	return price, found
 }
 
 // contextSafetyTokens is the slack DSH keeps between the prompt and the window

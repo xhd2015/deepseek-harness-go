@@ -73,9 +73,26 @@ const (
 // second full prompt, and the caller already has a model-free fallback that keeps
 // compaction working: the point of the summary is quality, not correctness.
 func (r *Runner) summarizeSpan(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error) {
+	call, err := r.summarizeSpanCall(ctx, opened, span)
+	return call.Text, err
+}
+
+// SummaryCall is one summarization call's output and the facts DSH records beside
+// it (compaction/summary: maxTokens, usage, rawOutput, llmStreamCall).
+type SummaryCall struct {
+	Text      string
+	MaxTokens int64
+	Usage     *session.CompactionUsage
+	RawOutput []map[string]any
+	Streamed  bool
+}
+
+// summarizeSpanCall is summarizeSpan plus the call envelope the durable summary
+// records.
+func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error) {
 	selection, route, client, err := r.answeredRoute(opened)
 	if err != nil {
-		return "", err
+		return SummaryCall{}, err
 	}
 	_ = selection
 	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(opened)}}
@@ -91,13 +108,28 @@ func (r *Runner) summarizeSpan(ctx context.Context, opened *session.Session, spa
 		SessionID:       opened.ID(),
 	}, func(llm.Chunk) error { return nil })
 	if err != nil {
-		return "", err
+		return SummaryCall{}, err
 	}
 	text := strings.TrimSpace(completion.Text)
 	if text == "" {
-		return "", errors.New("the model returned an empty summary")
+		return SummaryCall{}, errors.New("the model returned an empty summary")
 	}
-	return checkpointPreamble + "\n\n" + summaryOpenTag + "\n" + text + "\n" + summaryCloseTag, nil
+	call := SummaryCall{
+		Text:      checkpointPreamble + "\n\n" + summaryOpenTag + "\n" + text + "\n" + summaryCloseTag,
+		MaxTokens: compactionSummaryMaxTokens,
+		RawOutput: []map[string]any{{"type": "text", "text": text}},
+		Streamed:  true,
+	}
+	if completion.Usage != (llm.Usage{}) {
+		call.Usage = &session.CompactionUsage{
+			InputTokens:      completion.Usage.InputTokens,
+			OutputTokens:     completion.Usage.OutputTokens,
+			CacheReadTokens:  completion.Usage.CacheReadTokens,
+			CacheWriteTokens: completion.Usage.CacheWriteTokens,
+			TotalTokens:      completion.Usage.TotalTokens,
+		}
+	}
+	return call, nil
 }
 
 // answeredRoute resolves the route that last answered this session, the way DSH
@@ -215,12 +247,31 @@ func (r *Runner) SummarizeSpan(ctx context.Context, opened *session.Session, spa
 	return r.summarizeSpan(ctx, opened, span)
 }
 
-// SetSummarizer installs the summary hook on an already-built runner.
+// SummarizeSpanCall is the envelope-carrying form of SummarizeSpan.
+func (r *Runner) SummarizeSpanCall(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error) {
+	return r.summarizeSpanCall(ctx, opened, span)
+}
+
+// SetSummarizeCall installs the envelope-carrying summarizer on an already-built
+// runner. The host uses this one so a compaction records what its call cost.
+func (r *Runner) SetSummarizeCall(fn func(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error)) {
+	r.mu.Lock()
+	if r.cfg.Compaction == nil {
+		r.cfg.Compaction = &CompactionConfig{}
+	}
+	r.cfg.Compaction.SummarizeCall = fn
+	r.mu.Unlock()
+}
+
+// SetSummarizer installs the summary hooks on an already-built runner.
 func (r *Runner) SetSummarizer(fn func(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error)) {
 	r.mu.Lock()
 	if r.cfg.Compaction == nil {
 		r.cfg.Compaction = &CompactionConfig{}
 	}
 	r.cfg.Compaction.Summarize = fn
+	// Installing a plain hook replaces the envelope path: a caller that supplies
+	// its own summarizer must not have the runner's model call run behind it.
+	r.cfg.Compaction.SummarizeCall = nil
 	r.mu.Unlock()
 }

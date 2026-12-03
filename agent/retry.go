@@ -101,7 +101,7 @@ func (r *Runner) streamWithRetry(
 				} else if pruned.Pruned > 0 {
 					r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
 				}
-				if compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn); compactErr != nil {
+				if compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, ""); compactErr != nil {
 					r.logf("session %s: overflow compaction: %v", sess.ID(), compactErr)
 				} else if compacted {
 					r.logf("session %s: compacted after the provider refused the prompt", sess.ID())

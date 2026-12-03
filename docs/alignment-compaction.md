@@ -16,7 +16,7 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 | 2 | Threshold budget | `config.ts resolveCompactSpec`: `min(window×ratio, (window−reservedCompletion)−headroom)`, headroom default 65,536 clipped to the ratio slack | `agent/compaction.go` `compactionBudget` + `maxTokensFor` | ✓ v0.1.55 |
 | 3 | Trigger points | `agent/pre-step` pressure, model-switch pressure, request-overflow recovery | `compactUnderPressure` before each step (`agent/turn.go`); a model switch is picked up because the budget resolves the session's current selection | ✓ v0.1.56 |
 | 4 | Overflow recovery | `CONTEXT_WINDOW_EXCEEDED` → prune → compact (threshold ignored) → retry, `maxOverflowRetries` default 1 | `llm.CodeContextWindowExceeded` (4xx body and in-stream) + `agent/retry.go` overflow branch | ✓ v0.1.56 |
-| 5 | Compaction retries | `compactionRetries` default 1; refuses a range that cannot close the excess | single attempt per call | ✗ next |
+| 5 | Compaction retries | `compactionRetries` default 1; refuses a range that only re-summarizes a checkpoint | `compactionUnderPressure` retry loop + `checkpointOnlyRefusal` | ✓ v0.1.64 |
 | 6 | Prune then re-measure | prune, remeasure, re-check threshold | `compactUnderPressure` (same order) | ✓ pre-existing |
 
 ## Range, prices and guards
@@ -35,7 +35,7 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 | 11 | Summary call | replay the conversation prefix (system head, tools, span messages) + instruction as the final user message, for cache reuse | `agent/compaction_summarize.go` `summarizeSpan` | ✓ v0.1.57 |
 | 12 | Checkpoint framing | `<compacted-summary>…</compacted-summary>` inside `CHECKPOINT_PREAMBLE` | same text, one block instead of three | ✓ v0.1.57 |
 | 13 | Summarizer route | answered route → latest header → agent options; per-target overrides | `answeredRoute` (same order, no per-target override) | ✓ v0.1.57 |
-| 14 | Event fields | `compactionId, sourceCommandId?, turn, budget?`; summary `+ summary, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage?, rawOutput?, llmStreamCall?` | has the skeleton, `pressure`, budget; lacks `sourceCommandId`, `maxTokens`, `usage`, `rawOutput` | ✗ partial |
+| 14 | Event fields | `compactionId, sourceCommandId?, turn, budget?`; summary `+ summary, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage?, rawOutput?, llmStreamCall?` | all of them, plus `pressure`; `SetSummarizeCall` is what records the call facts | ✓ v0.1.64 |
 | 15 | Budget recording | `{contextWindow, reservedCompletionTokens, headroomTokens, thresholdRatio, thresholdTokens, retainTokens}` | `{contextWindowTokens, reservedCompletionTokens, headroomTokens, thresholdRatio, thresholdTokens, retainTokens, windowSource}` (one field named differently on the wire) | ✓ v0.1.55 |
 
 ## Request shaping (outside the compaction matrix, measured together)

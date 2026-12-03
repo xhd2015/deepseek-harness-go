@@ -64,6 +64,19 @@ type CompactionInput struct {
 	Budget *CompactionBudget
 	// Summary is the replacement text.
 	Summary string
+	// SourceCommandID names the manual command that asked for this compaction,
+	// DSH's `sourceCommandId`. Absent for an automatic trigger.
+	SourceCommandID string
+	// MaxTokens is the output cap the summarization call sent, when one applied.
+	MaxTokens int64
+	// Usage is the provider-reported usage of the summarization call, when the
+	// backend reported one.
+	Usage *CompactionUsage
+	// RawOutput is the complete provider output before the safe text projection.
+	RawOutput []map[string]any
+	// LLMStreamCall says the output came from one call through this backend's
+	// model seam, DSH's `llmStreamCall`.
+	LLMStreamCall bool
 	// Range is the span being replaced.
 	Range SeqRange
 	// ShadowedSeqs lists every replaced surface node, in surface order.
@@ -77,6 +90,15 @@ type CompactionInput struct {
 	// which estimator produced it, and the request it was anchored on. Absent for
 	// a manual compaction, which no threshold admitted.
 	Pressure *CompactionPressure
+}
+
+// CompactionUsage is the summarization call's provider-reported token usage.
+type CompactionUsage struct {
+	InputTokens      int `json:"inputTokens,omitempty"`
+	OutputTokens     int `json:"outputTokens,omitempty"`
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+	TotalTokens      int `json:"totalTokens,omitempty"`
 }
 
 // CompactionPressure is one pressure reading, recorded so the question "why did
@@ -149,6 +171,21 @@ func (s *Session) Compact(input CompactionInput) error {
 	}
 	if input.Pressure != nil {
 		summary["pressure"] = input.Pressure
+	}
+	if input.SourceCommandID != "" {
+		summary["sourceCommandId"] = input.SourceCommandID
+	}
+	if input.MaxTokens > 0 {
+		summary["maxTokens"] = input.MaxTokens
+	}
+	if input.Usage != nil {
+		summary["usage"] = input.Usage
+	}
+	if len(input.RawOutput) > 0 {
+		summary["rawOutput"] = input.RawOutput
+	}
+	if input.LLMStreamCall {
+		summary["llmStreamCall"] = true
 	}
 	if _, err := s.Append(EventCompactionSummary, summary); err != nil {
 		return err

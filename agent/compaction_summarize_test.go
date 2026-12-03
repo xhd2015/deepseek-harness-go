@@ -30,7 +30,7 @@ func TestSummaryFallsBackWhenTheModelFails(t *testing.T) {
 		}
 	}
 	budget := &session.CompactionBudget{ContextWindowTokens: 100000, RetainTokens: 500, ThresholdTokens: 80000, WindowSource: "test"}
-	compacted, err := runner.compactSurface(context.Background(), opened, budget, nil)
+	compacted, err := runner.compactSurface(context.Background(), opened, budget, nil, "")
 	if err != nil && !strings.Contains(err.Error(), "ineffective") {
 		t.Fatalf("a summarizer failure must not fail the compaction: %v", err)
 	}

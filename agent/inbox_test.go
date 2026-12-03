@@ -35,10 +35,43 @@ func TestQueueModePicksTheQueue(t *testing.T) {
 	}) {
 		t.Fatal("a steered prompt was refused")
 	}
-	turns, steps := runner.queued(opened.ID())
-	if turns != 1 || steps != 1 {
-		t.Fatalf("queue = %d turn / %d step, want 1/1", turns, steps)
+	// Assert on where each mode landed, not on the counts: the turn is delivering
+	// its own opening prompt at the same time, and that claim must not decide this.
+	nextTurn, nextStep := runner.QueuedPrompts(opened)
+	if len(nextTurn) == 0 || lastQueuedText(t, nextTurn) != "later" {
+		t.Fatalf("next-turn = %v, want the queued prompt", nextTurn)
 	}
+	if len(nextStep) == 0 || lastQueuedText(t, nextStep) != "now" {
+		t.Fatalf("next-step = %v, want the steered prompt", nextStep)
+	}
+}
+
+// lastQueuedText reads the text of the newest queued prompt.
+func lastQueuedText(t *testing.T, prompts []QueuedPrompt) string {
+	t.Helper()
+	message := prompts[len(prompts)-1]
+	if len(message.Content) == 0 {
+		return ""
+	}
+	block, ok := message.Content[0].(map[string]any)
+	if !ok {
+		return ""
+	}
+	text, _ := block["text"].(string)
+	return text
+}
+
+// waitForQueue waits until the inbox settles on the given counts.
+//
+// A prompt is appended when it is accepted and claimed when its turn opens, so the
+// instant after a send is not the instant to assert on: the queue still holds the
+// prompt that is about to be delivered.
+func waitForQueue(t *testing.T, runner *Runner, opened *session.Session, turns, steps int) {
+	t.Helper()
+	waitFor(t, func() bool {
+		gotTurns, gotSteps := runner.queued(opened)
+		return gotTurns == turns && gotSteps == steps
+	})
 }
 
 // TestPauseKeepsTheQueue: suspending a turn must not discard input the reader already
@@ -57,13 +90,11 @@ func TestPauseKeepsTheQueue(t *testing.T) {
 	runner.Start(context.Background(), PromptRequest{
 		Session: opened, Content: []ContentPart{{Type: "text", Text: "queued"}}, RPCID: "rpc-2",
 	})
-	if turns, _ := runner.queued(opened.ID()); turns != 1 {
-		t.Fatalf("queued turns = %d, want 1", turns)
-	}
+	waitForQueue(t, runner, opened, 1, 0)
 	runner.Pause(opened.ID())
 	waitIdle(t, runner, opened)
 	close(release)
-	if turns, _ := runner.queued(opened.ID()); turns != 1 {
+	if turns, _ := runner.queued(opened); turns != 1 {
 		t.Fatalf("pausing dropped the queue: %d turns left", turns)
 	}
 }
@@ -91,7 +122,7 @@ func TestSteeredPromptOutlivingItsTurnIsNotDropped(t *testing.T) {
 	model.setBlock(nil)
 	waitIdle(t, runner, opened)
 	waitUntil(t, func() bool {
-		turns, steps := runner.queued(opened.ID())
+		turns, steps := runner.queued(opened)
 		return turns == 0 && steps == 0
 	})
 

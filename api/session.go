@@ -355,8 +355,10 @@ func (s *Service) projections(args json.RawMessage) (any, error) {
 	// values. It rides in `values` under DSH's projection names because that is the
 	// shape a client already reads (`inbox` → `next-turn` / `next-step`): without
 	// it a prompt is invisible until it lands in the transcript.
-	if s.cfg.Runner != nil {
-		nextTurn, nextStep := s.cfg.Runner.QueuedPrompts(request.SessionID)
+	// The inbox is a fold of this session's own log, so it answers without the
+	// runner and after a restart: a queue that only lived in the driver would
+	// disappear exactly when the reader needs to know what is still waiting.
+	if nextTurn, nextStep := inboxProjection(opened); nextTurn != nil || nextStep != nil {
 		values["inbox"] = map[string]any{"next-turn": nextTurn, "next-step": nextStep}
 	}
 	return map[string]any{
@@ -364,6 +366,22 @@ func (s *Service) projections(args json.RawMessage) (any, error) {
 		"asOfSeq": baseline.AsOfSeq,
 		"values":  values,
 	}, nil
+}
+
+// inboxProjection renders the pending queues of one session from its log.
+func inboxProjection(opened *session.Session) (nextTurn, nextStep []agent.QueuedPrompt) {
+	state, err := session.FoldInbox(opened.Events())
+	if err != nil {
+		return nil, nil
+	}
+	render := func(messages []session.InboxMessage) []agent.QueuedPrompt {
+		out := make([]agent.QueuedPrompt, 0, len(messages))
+		for index, message := range messages {
+			out = append(out, agent.QueuedPrompt{ID: message.ID, Index: index + 1, Content: message.Content, Source: message.Source})
+		}
+		return out
+	}
+	return render(state.NextTurn), render(state.NextStep)
 }
 
 // follow answers session/follow with a snapshot plus the live tail.

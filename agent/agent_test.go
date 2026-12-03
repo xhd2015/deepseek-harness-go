@@ -122,6 +122,12 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		session.EventSandboxMode,
 		session.EventApprovalPolicy,
 		session.EventModelSelection,
+		// The prompt is a durable queue row before it is a transcript message:
+		// appending it and claiming it back is how DSH's inbox records one send
+		// (packages/core/agent-loop/src/inbox.ts), and two rows is the whole round
+		// trip of a prompt that arrives while nothing is running.
+		session.EventAgentInboxSpliced,
+		session.EventAgentInboxSpliced,
 		session.EventTurnStart,
 		session.EventUserMessage,
 		session.EventSessionTitle,
@@ -301,9 +307,7 @@ func TestCancelAbortsTheTurn(t *testing.T) {
 	if !runner.Start(context.Background(), PromptRequest{Session: opened, Content: []ContentPart{{Type: "text", Text: "again"}}}) {
 		t.Fatal("a prompt arriving during a turn was refused instead of queued")
 	}
-	if turns, steps := runner.queued(opened.ID()); turns != 1 || steps != 0 {
-		t.Fatalf("queue = %d turn / %d step, want 1/0", turns, steps)
-	}
+	waitForQueue(t, runner, opened, 1, 0)
 	if !runner.Cancel(opened.ID()) {
 		t.Fatal("Cancel reported no running turn")
 	}

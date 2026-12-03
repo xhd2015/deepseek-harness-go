@@ -81,6 +81,6 @@ func TestCrashedSessionTailIsClosedBeforeTheNextTurn(t *testing.T) {
 	}
 	// The crashed turn is closed, and the new turn is the one that runs.
 	if turnsEnded != 2 {
-		t.Fatalf("turn/end rows = %d, want 2 (crashed turn closed, new turn finished)", turnsEnded)
+		t.Fatalf("turn/end rows = %d, want 2 (crashed turn closed, new turn finished): %v", turnsEnded, typesOf(opened.Events()))
 	}
 }

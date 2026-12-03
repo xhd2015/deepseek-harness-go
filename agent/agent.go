@@ -127,6 +127,9 @@ type PromptRequest struct {
 	// reader can follow the queue row to the message it becomes instead of
 	// matching on text.
 	MessageID string
+	// fromInbox marks a prompt that was already recorded and claimed, so the turn
+	// it opens does not queue it a second time.
+	fromInbox bool
 }
 
 // Runner serializes turns per session.
@@ -146,8 +149,6 @@ type Runner struct {
 	// log. The follow-up must start only after the current turn has fully unwound,
 	// because Start refuses a session that is still running.
 	pendingFollowup map[string]bool
-	// inboxes holds prompts that arrived while a turn was running.
-	inboxes map[string]*inbox
 	// paused marks a session whose last turn was suspended rather than stopped.
 	paused map[string]bool
 	// maintenance marks a session whose agent is busy with work that opens no turn.
@@ -316,7 +317,11 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 		// Busy is not an error: the prompt waits in the queue its mode names, the
 		// way DSH's inbox does. Returning false here used to make the page show a
 		// failure for a prompt that should simply have waited.
-		return r.enqueue(id, req)
+		if err := r.enqueue(req.Session, req); err != nil {
+			r.logf("session %s: enqueue prompt: %v", id, err)
+			return false
+		}
+		return true
 	}
 	if r.maintenance[id] {
 		// Maintenance needs the agent to itself: a turn opening here would read a
@@ -329,6 +334,32 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	req.Session.SetBusy(true)
 	r.notifyStatusLocked(id, true)
 	r.mu.Unlock()
+
+	// The session's opening rows precede the first prompt's queue row, the way DSH
+	// records them when the session is created rather than at its first turn.
+	if err := r.ensurePreamble(req.Session); err != nil {
+		r.logf("session %s: preamble: %v", id, err)
+	}
+	// The prompt is recorded before the turn opens and taken back out as the
+	// turn's first claim: a queue row, then the claim that moves it into the
+	// transcript. Recording it here rather than in the goroutine below is what
+	// keeps arrival order when a second prompt lands in the same instant.
+	if !req.Continuation {
+		// Nothing is running, so there is no step to join: a steer is delivered as
+		// the prompt that opens the turn.
+		if req.Mode == QueueNextStep {
+			req.Mode = QueueNextTurn
+		}
+		if err := r.enqueue(req.Session, req); err != nil {
+			r.logf("session %s: enqueue prompt: %v", id, err)
+			r.mu.Lock()
+			delete(r.cancels, id)
+			req.Session.SetBusy(false)
+			r.notifyStatusLocked(id, false)
+			r.mu.Unlock()
+			return false
+		}
+	}
 
 	go func() {
 		defer func() {
@@ -497,6 +528,22 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	if closers := session.OpenTurnClosers(sess.Events(), session.CloseCauseInterrupted); len(closers) > 0 {
 		if _, err := sess.AppendEvents(closers); err != nil {
 			return err
+		}
+	}
+	// A turn that was interrupted while holding a batch for a step it never opened
+	// parked that batch on turn/end. Opening the next turn is when it goes back in
+	// front of the queue, so the reader's message is not lost with the claim.
+	if err := r.restoreInterruptedClaims(sess); err != nil {
+		r.logf("session %s: restore interrupted claims: %v", sess.ID(), err)
+	}
+	// The prompt this turn opens is claimed now, after the repair and the restored
+	// claims: claiming it earlier would park it on the very turn/end the repair
+	// writes, and the restore would then deliver it twice.
+	if !req.fromInbox {
+		if claimed, ok, err := r.claimNextTurnPrompt(sess); err != nil {
+			r.logf("session %s: claim prompt: %v", sess.ID(), err)
+		} else if ok {
+			req.MessageID = claimed.ID
 		}
 	}
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {

@@ -1,17 +1,20 @@
 package agent
 
-// Queued input while a turn is running.
+// Queued input: the two lists a turn consumes from.
 //
-// DSH keeps two queues (packages/core/agent-loop/src/inbox.ts): `next-turn` waits for
-// the turn to finish, `next-step` is inserted at the next step boundary of the turn
-// that is already running. dsh-go had neither: a prompt that arrived while a turn ran
-// was refused with CodeBusy, and "steer" cancelled the turn and started a new one,
-// which discards the tool call in flight.
+// DSH keeps these on the session log, not in the driver
+// (packages/core/agent-loop/src/inbox.ts): every mutation is an
+// `agent/inbox/spliced` row and the queues are a fold of those rows. That is what
+// makes a queue survive a restart, what lets a second reader see it, and what
+// tells a client that a message was *claimed* by the running turn rather than
+// merely appended — the distinction a steered message is drawn with.
 //
-// The difference is what a reader sees. A queued prompt becomes a user message at a
-// boundary the model can act on; a cancelled turn loses the work already dispatched.
+// The rules live in session/inbox.go so a reader and the runner fold the log the
+// same way; this file is the runner's side of them.
 
 import (
+	"encoding/json"
+
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -23,149 +26,242 @@ const (
 	QueueNextStep = "steer"
 )
 
-// inbox holds the prompts waiting for one session.
-type inbox struct {
-	nextTurn []PromptRequest
-	nextStep []PromptRequest
-}
-
-// enqueue records a prompt according to its mode and reports whether it was queued.
-func (r *Runner) enqueue(sessionID string, req PromptRequest) bool {
-	mode := req.Mode
-	if mode == "" {
-		mode = QueueNextTurn
-	}
-	if req.MessageID == "" {
-		// The id is assigned when the prompt is accepted, not when it is delivered:
-		// the queue row and the transcript message are only the same thing if they
-		// carry the same id.
-		req.MessageID = session.NewID()
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, running := r.cancels[sessionID]; !running {
-		// Nothing is running, so the caller should start a turn instead.
-		return false
-	}
-	box := r.inboxForLocked(sessionID)
-	switch mode {
-	case QueueNextStep:
-		box.nextStep = append(box.nextStep, req)
-	default:
-		box.nextTurn = append(box.nextTurn, req)
-	}
-	return true
-}
-
-// inboxForLocked returns the session's queue, creating it on first use.
-func (r *Runner) inboxForLocked(sessionID string) *inbox {
-	if r.inboxes == nil {
-		r.inboxes = map[string]*inbox{}
-	}
-	box := r.inboxes[sessionID]
-	if box == nil {
-		box = &inbox{}
-		r.inboxes[sessionID] = box
-	}
-	return box
-}
-
-// takeNextStep removes and returns the next queued step prompt.
-func (r *Runner) takeNextStep(sessionID string) (PromptRequest, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	box := r.inboxes[sessionID]
-	if box == nil || len(box.nextStep) == 0 {
-		return PromptRequest{}, false
-	}
-	req := box.nextStep[0]
-	box.nextStep = box.nextStep[1:]
-	return req, true
-}
-
-// takeNextTurn removes and returns the next queued turn prompt.
-func (r *Runner) takeNextTurn(sessionID string) (PromptRequest, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	box := r.inboxes[sessionID]
-	if box == nil || len(box.nextTurn) == 0 {
-		return PromptRequest{}, false
-	}
-	req := box.nextTurn[0]
-	box.nextTurn = box.nextTurn[1:]
-	return req, true
-}
-
-// queued reports how many prompts are waiting, for diagnostics.
-func (r *Runner) queued(sessionID string) (turns, steps int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	box := r.inboxes[sessionID]
-	if box == nil {
-		return 0, 0
-	}
-	return len(box.nextTurn), len(box.nextStep)
-}
-
 // QueuedPrompt is one prompt waiting behind a running turn, in the shape a client
 // needs to draw the queue: the id it will be committed under, its place, and the
 // content and source it will carry.
 type QueuedPrompt struct {
 	ID      string         `json:"id"`
 	Index   int            `json:"index"`
-	Content []ContentPart  `json:"content"`
+	Content []any          `json:"content"`
 	Source  map[string]any `json:"source"`
+}
+
+// inboxState folds the session's own log. Every read goes through here: the
+// queues are the log, so there is no second copy to keep in step.
+func (r *Runner) inboxState(sess *session.Session) (session.InboxState, error) {
+	return session.FoldInbox(sess.Events())
+}
+
+// inboxMessageOf renders one prompt as the pending message it will be committed as.
+func inboxMessageOf(req PromptRequest) session.InboxMessage {
+	return session.InboxMessage{
+		ID:      req.MessageID,
+		Role:    "user",
+		Content: contentPartsJSON(req.Content),
+		Source:  queuedSource(req),
+	}
+}
+
+// enqueue durably appends one prompt to the list its mode names.
+func (r *Runner) enqueue(sess *session.Session, req PromptRequest) error {
+	if req.MessageID == "" {
+		// The id is assigned when the prompt is accepted, not when it is delivered:
+		// the queue row and the transcript message are only the same thing if they
+		// carry the same id.
+		req.MessageID = session.NewID()
+	}
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return err
+	}
+	target := session.InboxNextTurn
+	length := len(state.NextTurn)
+	if req.Mode == QueueNextStep {
+		target, length = session.InboxNextStep, len(state.NextStep)
+	}
+	_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+		Target:   target,
+		Start:    length,
+		Inserted: []session.InboxMessage{inboxMessageOf(req)},
+	})
+	return err
+}
+
+// claimNextTurnPrompt takes the head of the next-turn queue, durably, and reports
+// the message the turn opens with.
+func (r *Runner) claimNextTurnPrompt(sess *session.Session) (session.InboxMessage, bool, error) {
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return session.InboxMessage{}, false, err
+	}
+	if len(state.NextTurn) == 0 {
+		return session.InboxMessage{}, false, nil
+	}
+	message := state.NextTurn[0]
+	if _, err := sess.Append(session.EventAgentInboxSpliced, session.NextTurnClaimSplice(state)); err != nil {
+		return session.InboxMessage{}, false, err
+	}
+	return message, true, nil
+}
+
+// claimStepMessages takes everything waiting for the next step boundary.
+func (r *Runner) claimStepMessages(sess *session.Session) ([]session.InboxMessage, error) {
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return nil, err
+	}
+	if len(state.NextStep) == 0 {
+		return nil, nil
+	}
+	if _, err := sess.Append(session.EventAgentInboxSpliced, session.NextStepClaimSplice(state)); err != nil {
+		return nil, err
+	}
+	return append([]session.InboxMessage(nil), state.NextStep...), nil
+}
+
+// returnClaims puts a batch claimed for a step that never opened back at the head
+// of the next-turn queue. It runs before turn/end, which is what settles the claim
+// itself, so the messages are not lost with it.
+func (r *Runner) returnClaims(sess *session.Session) error {
+	state, err := r.inboxState(sess)
+	if err != nil || len(state.Pending) == 0 {
+		return err
+	}
+	queued := map[string]bool{}
+	for _, message := range append(append([]session.InboxMessage(nil), state.NextTurn...), state.NextStep...) {
+		queued[message.ID] = true
+	}
+	inserted := make([]session.InboxMessage, 0, len(state.Pending))
+	for _, message := range state.Pending {
+		if !queued[message.ID] {
+			inserted = append(inserted, message)
+		}
+	}
+	if len(inserted) == 0 {
+		return nil
+	}
+	_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+		Target: session.InboxNextTurn, Start: 0, Inserted: inserted,
+	})
+	return err
+}
+
+// restoreInterruptedClaims returns the batch an interrupted turn had claimed for a
+// step it never opened. The turn/end row is what parked it; opening the next turn
+// is when it goes back in front of the queue.
+func (r *Runner) restoreInterruptedClaims(sess *session.Session) error {
+	state, err := r.inboxState(sess)
+	if err != nil || len(state.Interrupted) == 0 {
+		return err
+	}
+	queued := map[string]bool{}
+	for _, message := range append(append([]session.InboxMessage(nil), state.NextTurn...), state.NextStep...) {
+		queued[message.ID] = true
+	}
+	inserted := make([]session.InboxMessage, 0, len(state.Interrupted))
+	for _, message := range state.Interrupted {
+		if !queued[message.ID] {
+			inserted = append(inserted, message)
+		}
+	}
+	if len(inserted) == 0 {
+		return nil
+	}
+	_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+		Target: session.InboxNextTurn, Start: 0, Inserted: inserted,
+	})
+	return err
+}
+
+// appendClaimedUser commits one claimed message as the user message the next
+// request sees, under the id it was queued with.
+func (r *Runner) appendClaimedUser(sess *session.Session, message session.InboxMessage) error {
+	_, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
+		"role":    "user",
+		"id":      message.ID,
+		"content": message.Content,
+		"source":  message.Source,
+	})
+	return err
+}
+
+// promptFromInboxMessage rebuilds the request a queued message stands for, so the
+// turn it opens runs exactly as if it had just arrived.
+func promptFromInboxMessage(sess *session.Session, message session.InboxMessage) PromptRequest {
+	req := PromptRequest{Session: sess, MessageID: message.ID, Source: message.Source, fromInbox: true}
+	// The stored form is the durable one (an image is an attachment reference), so
+	// the reader below is the inverse of contentPartsJSON rather than a plain
+	// unmarshal into ContentPart.
+	var stored []struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		MediaType  string `json:"mediaType"`
+		Name       string `json:"name"`
+		Data       string `json:"data"`
+		Attachment *struct {
+			AttachmentID string `json:"attachmentId"`
+			MediaType    string `json:"mediaType"`
+			Name         string `json:"name"`
+		} `json:"attachment"`
+	}
+	if raw, err := json.Marshal(message.Content); err == nil {
+		_ = json.Unmarshal(raw, &stored)
+	}
+	parts := make([]ContentPart, 0, len(stored))
+	for _, part := range stored {
+		converted := ContentPart{Type: part.Type, Text: part.Text, MediaType: part.MediaType, Name: part.Name, Data: part.Data}
+		if part.Attachment != nil {
+			converted.AttachmentID = part.Attachment.AttachmentID
+			if converted.MediaType == "" {
+				converted.MediaType = part.Attachment.MediaType
+			}
+			if converted.Name == "" {
+				converted.Name = part.Attachment.Name
+			}
+		}
+		parts = append(parts, converted)
+	}
+	req.Content = parts
+	if message.Source != nil {
+		if rpcID, ok := message.Source["rpcId"].(string); ok {
+			req.RPCID = rpcID
+		}
+		if zone, ok := message.Source["clientTimeZone"].(string); ok {
+			req.ClientTimeZone = zone
+		}
+		if mode, ok := message.Source["mode"].(string); ok {
+			req.Mode = mode
+		}
+	}
+	return req
+}
+
+// queued reports how many prompts are waiting, for diagnostics.
+func (r *Runner) queued(sess *session.Session) (turns, steps int) {
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return 0, 0
+	}
+	return len(state.NextTurn), len(state.NextStep)
 }
 
 // QueuedPrompts returns the prompts waiting for one session, oldest first.
 //
-// The inbox is live state, not history: it answers while a turn is still running
-// and is empty when nothing is queued. DSH exposes the same two queues through
-// its session projections (agent.inbox.nextTurn / nextStep), which is what lets a
-// client show "queued" instead of silently committing the message to the
-// transcript later.
-func (r *Runner) QueuedPrompts(sessionID string) (nextTurn, nextStep []QueuedPrompt) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	box := r.inboxes[sessionID]
-	if box == nil {
+// The inbox is a fold of the log, so this answers while a turn is running, after a
+// restart, and for a host that only has the session file.
+func (r *Runner) QueuedPrompts(sess *session.Session) (nextTurn, nextStep []QueuedPrompt) {
+	state, err := r.inboxState(sess)
+	if err != nil {
 		return []QueuedPrompt{}, []QueuedPrompt{}
 	}
-	return queuedPromptsOf(box.nextTurn), queuedPromptsOf(box.nextStep)
+	return queuedPromptsOf(state.NextTurn), queuedPromptsOf(state.NextStep)
 }
 
-func queuedPromptsOf(prompts []PromptRequest) []QueuedPrompt {
-	out := make([]QueuedPrompt, 0, len(prompts))
-	for index, req := range prompts {
+func queuedPromptsOf(messages []session.InboxMessage) []QueuedPrompt {
+	out := make([]QueuedPrompt, 0, len(messages))
+	for index, message := range messages {
 		out = append(out, QueuedPrompt{
-			ID:      req.MessageID,
+			ID:      message.ID,
 			Index:   index + 1,
-			Content: req.Content,
-			Source:  queuedSource(req),
+			Content: message.Content,
+			Source:  message.Source,
 		})
 	}
 	return out
 }
 
-// appendQueuedUser commits a queued prompt as the user message the next request sees.
-func (r *Runner) appendQueuedUser(sess *session.Session, req PromptRequest) error {
-	content := contentPartsJSON(req.Content)
-	source := queuedSource(req)
-	id := req.MessageID
-	if id == "" {
-		id = session.NewID()
-	}
-	_, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
-		"role":    "user",
-		"id":      id,
-		"content": content,
-		"source":  source,
-	})
-	return err
-}
-
-// queuedSource is the source a queued prompt will be committed under, built the
-// same way in the inbox projection and in the user message it becomes.
+// queuedSource is the source a queued prompt is committed under, built the same
+// way in the inbox splice and in the user message it becomes.
 func queuedSource(req PromptRequest) map[string]any {
 	source := make(map[string]any, len(req.Source)+3)
 	for key, value := range req.Source {
@@ -181,16 +277,4 @@ func queuedSource(req PromptRequest) map[string]any {
 		source["clientTimeZone"] = req.ClientTimeZone
 	}
 	return source
-}
-
-// promoteSteered moves any step prompt that outlived its turn to the next turn.
-func (r *Runner) promoteSteered(sessionID string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	box := r.inboxes[sessionID]
-	if box == nil || len(box.nextStep) == 0 {
-		return
-	}
-	box.nextTurn = append(box.nextStep, box.nextTurn...)
-	box.nextStep = nil
 }

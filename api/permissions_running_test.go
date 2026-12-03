@@ -33,17 +33,26 @@ func TestPermissionSetRejectedWhileRunning(t *testing.T) {
 		t.Fatal("the turn never started")
 	}
 
+	// The opening rows (including the initial preset) are written when the session
+	// starts, so the refusal is judged by what it adds, not by whether the row
+	// exists at all.
+	writes := 0
+	for _, event := range opened.Events() {
+		if event.Type == "permission/preset" {
+			writes++
+		}
+	}
 	f.invoke(t, "permissionPresets/set", map[string]any{
 		"request": map[string]any{"sessionId": opened.ID(), "preset": "danger-full-access"},
 	}).mustFail(t, CodeBusy)
 
-	// The refusal must not have written anything: the three records are still the
-	// ones the session started with.
+	after := 0
 	for _, event := range opened.Events() {
 		if event.Type == "permission/preset" {
-			var payload map[string]any
-			_ = payload
-			t.Fatalf("a refused set still wrote %s", event.Type)
+			after++
 		}
+	}
+	if after != writes {
+		t.Fatalf("a refused set wrote %d permission/preset row(s)", after-writes)
 	}
 }

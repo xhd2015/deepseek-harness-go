@@ -32,22 +32,30 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) {
 			defer r.recoverTurn(sess, turn)
 			r.driveTurn(ctx, req, sess, turn)
 		}()
-		// A prompt queued for the next turn runs without waiting for the page to ask
-		// again: DSH's inbox drains at the turn boundary, not on a new request.
-		// A steered prompt that arrived too late for a step boundary is promoted to the
-		// next turn rather than dropped: the reader sent it, so it must run.
-		r.promoteSteered(sess.ID())
 		if ctx.Err() != nil {
 			// A paused or cancelled turn keeps its queue: the reader's unsent work
 			// must survive a suspension, which is what DSH's keepInbox means. Taking
 			// a prompt here would drop it, because this turn is over.
 			return
 		}
-		next, ok := r.takeNextTurn(sess.ID())
-		if !ok {
+		// A prompt queued for the next turn runs without waiting for the page to ask
+		// again: the inbox drains at the turn boundary, not on a new request.
+		next, ok, err := r.claimNextTurnPrompt(sess)
+		if err != nil {
+			r.logf("session %s: claim queued prompt: %v", sess.ID(), err)
 			return
 		}
-		req = next
+		if ok {
+			req = promptFromInboxMessage(sess, next)
+			continue
+		}
+		// A steer that arrived after the last step boundary still has a turn to
+		// join: open one for it rather than leaving it queued until someone types.
+		state, stateErr := r.inboxState(sess)
+		if stateErr != nil || len(state.NextStep) == 0 {
+			return
+		}
+		req = PromptRequest{Session: sess, Continuation: true}
 	}
 }
 
@@ -82,10 +90,25 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 			}
 		}
 	}
+	// Steers that outlived their turn are claimed by this turn's first step. The
+	// claim is written before the turn opens so a reader sees the batch as claimed
+	// before the message that carries it. Its messages are committed below, after
+	// turn/start, the way every user message is.
+	claimed, claimErr := r.claimStepMessages(sess)
+	if claimErr != nil {
+		r.logf("session %s: claim step messages: %v", sess.ID(), claimErr)
+	}
 	if err := started(sess, req, turn, TextContent(req.Content)); err != nil {
 		r.logf("session %s: start turn: %v", sess.ID(), err)
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
 		return
+	}
+	for _, message := range claimed {
+		if err := r.appendClaimedUser(sess, message); err != nil {
+			r.logf("session %s: append steered message: %v", sess.ID(), err)
+			r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+			return
+		}
 	}
 	route, client, err := r.resolve(r.currentSelection(sess))
 	if err != nil {
@@ -272,13 +295,23 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// A prompt steered during this step joins the turn at this boundary: it
 		// becomes a user message the next request carries, without cancelling the
 		// turn that produced the tool results above.
-		if queued, ok := r.takeNextStep(sess.ID()); ok && ctx.Err() == nil {
-			if err := r.appendQueuedUser(sess, queued); err != nil {
-				r.logf("session %s: append steered prompt: %v", sess.ID(), err)
-				r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+		if ctx.Err() == nil {
+			claimed, claimErr := r.claimStepMessages(sess)
+			if claimErr != nil {
+				r.logf("session %s: claim steered prompts: %v", sess.ID(), claimErr)
+				r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(claimErr)})
 				return
 			}
-			continue
+			if len(claimed) > 0 {
+				for _, message := range claimed {
+					if err := r.appendClaimedUser(sess, message); err != nil {
+						r.logf("session %s: append steered prompt: %v", sess.ID(), err)
+						r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+						return
+					}
+				}
+				continue
+			}
 		}
 		if ctx.Err() != nil {
 			r.endTurn(sess, turn, haltedReason(ctx))
@@ -539,6 +572,11 @@ func (r *Runner) endStep(sess *session.Session, turn, step int) {
 }
 
 func (r *Runner) endTurn(sess *session.Session, turn int, reason map[string]any) {
+	// A batch claimed for a step that never opened goes back to the queue before
+	// the turn settles its claim; otherwise turn/end would discard it.
+	if err := r.returnClaims(sess); err != nil {
+		r.logf("session %s: return claims: %v", sess.ID(), err)
+	}
 	if _, err := sess.Append(session.EventTurnEnd, map[string]any{"turn": turn, "reason": reason}); err != nil {
 		r.logf("session %s: append turn end: %v", sess.ID(), err)
 	}

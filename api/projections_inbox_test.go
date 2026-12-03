@@ -40,10 +40,10 @@ func TestProjectionsCarryTheInbox(t *testing.T) {
 	}
 }
 
-// TestProjectionsStillAnswerWithoutARunner keeps the read available to a host that
-// mounts the store without an agent: the projection is a log read, and only the
-// inbox needs the runner.
-func TestProjectionsStillAnswerWithoutARunner(t *testing.T) {
+// TestProjectionsServeTheInboxWithoutARunner: the queue is a fold of the log, so a
+// host that only mounts the store still answers it — which is what lets a
+// restarted process report the work that was waiting when it stopped.
+func TestProjectionsServeTheInboxWithoutARunner(t *testing.T) {
 	f := newFixture(t)
 	opened := f.createSession(t)
 	f.service.cfg.Runner = nil
@@ -58,7 +58,7 @@ func TestProjectionsStillAnswerWithoutARunner(t *testing.T) {
 	if _, ok := stored["values"]; !ok {
 		t.Fatalf("a runner-less service lost its log projections: %s", encoded)
 	}
-	if bytes.Contains(encoded, []byte(`"inbox"`)) {
-		t.Fatalf("a runner-less service reported an inbox: %s", encoded)
+	if !bytes.Contains(encoded, []byte(`"inbox"`)) {
+		t.Fatalf("a runner-less service dropped the inbox: %s", encoded)
 	}
 }

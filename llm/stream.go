@@ -580,7 +580,7 @@ func (s *chatStreamState) event(payload []byte) error {
 	}
 	var parsed wireChatChunk
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
 		return streamProviderFailure(parsed.Error.Message)
@@ -713,7 +713,7 @@ func decodeChatJSONAnswer(ctx context.Context, body io.Reader, emit func(Chunk) 
 		Usage json.RawMessage `json:"usage"`
 	}
 	if err := json.NewDecoder(body).Decode(&parsed); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -849,7 +849,7 @@ func decodeAnthropicStream(ctx context.Context, body io.Reader, emit func(Chunk)
 		return false, err
 	}
 	if !state.started {
-		return false, &Failure{Code: "BAD_RESPONSE", Message: "stream ended before message_start"}
+		return false, &Failure{Code: "MALFORMED_RESPONSE", Message: "stream ended before message_start"}
 	}
 	// The wire closed cleanly but the provider never said the message was done.
 	// Treating that as a complete answer is how a truncated reply is reported as a
@@ -891,7 +891,7 @@ func (s *anthropicStreamState) close() error {
 func (s *anthropicStreamState) event(payload []byte) error {
 	var event wireAnthropicEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
 	}
 	switch event.Type {
 	case "message_start":
@@ -902,10 +902,10 @@ func (s *anthropicStreamState) event(payload []byte) error {
 		}
 	case "content_block_start":
 		if !s.started {
-			return &Failure{Code: "BAD_RESPONSE", Message: "content_block_start before message_start"}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: "content_block_start before message_start"}
 		}
 		if event.ContentBlock == nil {
-			return &Failure{Code: "BAD_RESPONSE", Message: "content_block_start without block"}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: "content_block_start without block"}
 		}
 		typ := "text"
 		switch event.ContentBlock.Type {
@@ -950,7 +950,7 @@ func (s *anthropicStreamState) event(payload []byte) error {
 	case "content_block_delta":
 		index, ok := s.wire[event.Index]
 		if !ok || event.Delta == nil {
-			return &Failure{Code: "BAD_RESPONSE", Message: "delta for unknown content block"}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: "delta for unknown content block"}
 		}
 		if s.current != index {
 			if err := s.close(); err != nil {
@@ -983,7 +983,7 @@ func (s *anthropicStreamState) event(payload []byte) error {
 	case "content_block_stop":
 		index, ok := s.wire[event.Index]
 		if !ok {
-			return &Failure{Code: "BAD_RESPONSE", Message: "stop for unknown content block"}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: "stop for unknown content block"}
 		}
 		if s.current != index {
 			if err := s.close(); err != nil {
@@ -1029,7 +1029,7 @@ func (s *anthropicStreamState) finish() error {
 	if s.stopReason != "max_tokens" {
 		for _, block := range s.blocks {
 			if block.Type == "tool-call" && block.Arguments != "" && !json.Valid([]byte(block.Arguments)) {
-				return &Failure{Code: "BAD_RESPONSE", Message: "malformed tool arguments"}
+				return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed tool arguments"}
 			}
 		}
 	}
@@ -1094,7 +1094,7 @@ func decodeAnthropicJSONAnswer(ctx context.Context, body io.Reader, emit func(Ch
 		Usage      *anthropicUsage `json:"usage"`
 	}
 	if err := json.NewDecoder(body).Decode(&parsed); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1280,7 +1280,7 @@ func (s *responsesStreamState) slot(outputIndex int, item *responsesItem) (*resp
 func (s *responsesStreamState) event(payload []byte) error {
 	var event wireResponsesEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed stream chunk: " + err.Error()}
 	}
 	switch event.Type {
 	case "response.created":
@@ -1288,7 +1288,7 @@ func (s *responsesStreamState) event(payload []byte) error {
 	case "response.output_item.added":
 		var item responsesItem
 		if err := json.Unmarshal(event.Item, &item); err != nil {
-			return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 		}
 		_, err := s.slot(event.OutputIndex, &item)
 		return err
@@ -1344,7 +1344,7 @@ func (s *responsesStreamState) event(payload []byte) error {
 	case "response.output_item.done":
 		var item responsesItem
 		if err := json.Unmarshal(event.Item, &item); err != nil {
-			return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+			return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 		}
 		slot := s.slots[event.OutputIndex]
 		if slot == nil {
@@ -1424,7 +1424,7 @@ func (s *responsesStreamState) event(payload []byte) error {
 		}
 		if len(event.Response) > 0 {
 			if err := json.Unmarshal(event.Response, &parsed); err != nil {
-				return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+				return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 			}
 		}
 		if parsed.Model != "" {
@@ -1536,7 +1536,7 @@ func decodeResponsesJSONAnswer(ctx context.Context, body io.Reader, emit func(Ch
 		Usage  json.RawMessage `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &parsed); err != nil {
-		return &Failure{Code: "BAD_RESPONSE", Message: err.Error()}
+		return &Failure{Code: "MALFORMED_RESPONSE", Message: err.Error()}
 	}
 	if len(parsed.Output) == 0 {
 		return &Failure{Code: "EMPTY_RESPONSE", Message: "model returned no content"}
@@ -2129,7 +2129,7 @@ func streamProviderFailure(message string) *Failure {
 	if contextWindowExceeded(message) {
 		return &Failure{Code: CodeContextWindowExceeded, Message: message}
 	}
-	return &Failure{Code: "PROVIDER", Message: message}
+	return &Failure{Code: "PI_AI_ERROR", Message: message}
 }
 
 func contextWindowExceeded(message string) bool {

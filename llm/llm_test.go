@@ -178,10 +178,10 @@ func TestCompleteRejectsEmptyAndMalformedAnswers(t *testing.T) {
 		code        string
 	}{
 		"empty stream":    {"text/event-stream", "data: {\"choices\":[{\"delta\":{}}]}\ndata: [DONE]\n", "EMPTY_RESPONSE"},
-		"malformed chunk": {"text/event-stream", "data: not-json\n", "BAD_RESPONSE"},
-		"streaming error": {"text/event-stream", "data: {\"error\":{\"message\":\"overloaded\"}}\n", "PROVIDER"},
+		"malformed chunk": {"text/event-stream", "data: not-json\n", "MALFORMED_RESPONSE"},
+		"streaming error": {"text/event-stream", "data: {\"error\":{\"message\":\"overloaded\"}}\n", "PI_AI_ERROR"},
 		"empty json":      {"application/json", `{"choices":[]}`, "EMPTY_RESPONSE"},
-		"malformed json":  {"application/json", `{`, "BAD_RESPONSE"},
+		"malformed json":  {"application/json", `{`, "MALFORMED_RESPONSE"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -344,7 +344,7 @@ func TestAnthropicCompleteReportsProviderErrorEvent(t *testing.T) {
 	client := New(Config{BaseURL: server.URL, Protocol: ProtocolAnthropicMessages, Model: "m"})
 	_, err := client.Complete(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	var failure *Failure
-	if !errors.As(err, &failure) || failure.Code != "PROVIDER" || failure.Message != "busy" {
+	if !errors.As(err, &failure) || failure.Code != "PI_AI_ERROR" || failure.Message != "busy" {
 		t.Fatalf("error = %v, want PROVIDER busy", err)
 	}
 }

@@ -149,7 +149,7 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 		if jsonBody {
 			return false, decodeChatJSONAnswer(ctx, response.Body, emit)
 		}
-		return decodeChatStream(ctx, response.Body, emit)
+		return decodeChatStream(ctx, response.Body, emit, c.cfg.SupportsFinishReason)
 	}
 }
 
@@ -459,11 +459,17 @@ type wireChatChunk struct {
 	} `json:"error"`
 }
 
-func decodeChatStream(ctx context.Context, body io.Reader, emit func(Chunk) error) (bool, error) {
+func decodeChatStream(ctx context.Context, body io.Reader, emit func(Chunk) error, supportsFinishReason bool) (bool, error) {
 	state := newChatStreamState(emit)
 	err := readSSE(ctx, body, state.event)
 	if err != nil {
 		return false, err
+	}
+	// A provider that always names the finish reason has been cut short when the
+	// stream ends without one. Treating that as "stop" turns a dropped connection
+	// into a completed answer.
+	if supportsFinishReason && state.finishReason == "" {
+		return false, &Failure{Code: "TRANSPORT", Message: "chat stream ended without finish_reason"}
 	}
 	if err := state.finish("stop"); err != nil {
 		return false, err

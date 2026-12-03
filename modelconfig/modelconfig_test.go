@@ -163,3 +163,42 @@ func TestDeclaredImageBudgetIsValidated(t *testing.T) {
 		t.Fatal("a quantum above the ceiling resolved without complaint")
 	}
 }
+
+// TestCompatAndRetryPolicyAreReadFromTheCatalog keeps the two optional model
+// fields DSH reads: a provider quirk and a per-route retry override.
+func TestCompatAndRetryPolicyAreReadFromTheCatalog(t *testing.T) {
+	content := `- id: llm-pi-ai
+  config:
+    providers:
+      llm-deepseek:
+        displayName: deepseek
+        api: openai-chat
+        baseURL: http://127.0.0.1:1/
+        models:
+        - id: deepseek-v4.1-flash
+          name: flash
+          contextWindow: 1000000
+          maxTokens: 128000
+          compat:
+            supportsFinishReason: true
+          retryPolicy:
+            mode: normal
+            maxRetries: 3
+            retryableCodes: [SERVER, TIMEOUT]
+`
+	catalog, err := LoadPatch(writePatch(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(catalog.Providers) == 0 || len(catalog.Providers[0].Models) == 0 {
+		t.Fatalf("catalog = %+v, failures = %+v", catalog.Providers, catalog.Failures)
+	}
+	route := catalog.Providers[0].Models[0]
+	if !route.Compat.SupportsFinishReason {
+		t.Fatal("compat.supportsFinishReason was dropped")
+	}
+	if route.RetryPolicy == nil || route.RetryPolicy.MaxRetries != 3 ||
+		len(route.RetryPolicy.RetryableCodes) != 2 {
+		t.Fatalf("retryPolicy = %+v", route.RetryPolicy)
+	}
+}

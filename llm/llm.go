@@ -35,8 +35,14 @@ type Config struct {
 	// Provider names the route this client speaks for. It decides provider-specific
 	// attribution headers (OpenCode requires its own session header); empty means
 	// only the generic headers are sent.
-	Provider   string
-	HTTPClient *http.Client
+	Provider string
+	// SupportsFinishReason is the provider compat flag DSH reads from
+	// `model.compat.supportsFinishReason`: when a provider is known to always send
+	// a chat completion's finish_reason, a stream that ends without one was cut
+	// short and is a TRANSPORT failure rather than an implied "stop". Off by
+	// default, which keeps providers that legitimately omit it working.
+	SupportsFinishReason bool
+	HTTPClient           *http.Client
 	// Headers are added to every request.
 	Headers map[string]string
 }

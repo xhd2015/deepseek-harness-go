@@ -47,6 +47,28 @@ type Model struct {
 	DefaultEffort string          `json:"defaultEffort,omitempty"`
 	// InputModalities is the declared set of accepted modalities, e.g. ["text","image"].
 	InputModalities []string `json:"inputModalities,omitempty"`
+	// Compat carries the provider-compatibility declarations DSH keeps on a
+	// model. Absent (the zero value) means the conservative default.
+	Compat ModelCompat `json:"compat,omitempty"`
+	// RetryPolicy overrides the deployment retry policy for this route.
+	RetryPolicy *RetryPolicy `json:"retryPolicy,omitempty"`
+}
+
+// ModelCompat is the model's declared provider quirks, DSH's `compat` block.
+type ModelCompat struct {
+	// SupportsFinishReason says the provider always names a chat completion's
+	// finish_reason, so a stream ending without one was cut short.
+	SupportsFinishReason bool `json:"supportsFinishReason,omitempty"`
+}
+
+// RetryPolicy is a per-route retry override, DSH's `retryPolicy`.
+type RetryPolicy struct {
+	Mode           string   `json:"mode,omitempty"`
+	MaxRetries     int      `json:"maxRetries,omitempty"`
+	InitialDelayMs int      `json:"initialDelayMs,omitempty"`
+	MaxDelayMs     int      `json:"maxDelayMs,omitempty"`
+	JitterRatio    float64  `json:"jitterRatio,omitempty"`
+	RetryableCodes []string `json:"retryableCodes,omitempty"`
 }
 
 // Provider groups models that share one wire protocol and endpoint.
@@ -176,7 +198,24 @@ type modelPatch struct {
 	// image: the gateway is the authority on its own routes, and a catalog that
 	// had to be updated before any screenshot could be sent would be worse than
 	// a provider error on the few routes that truly cannot read one.
-	InputModalities []string `yaml:"inputModalities"`
+	InputModalities []string          `yaml:"inputModalities"`
+	Compat          *modelCompatPatch `yaml:"compat"`
+	RetryPolicy     *modelRetryPatch  `yaml:"retryPolicy"`
+}
+
+// modelCompatPatch is the hand-written half of a model's compat block.
+type modelCompatPatch struct {
+	SupportsFinishReason bool `yaml:"supportsFinishReason"`
+}
+
+// modelRetryPatch is the hand-written half of a model's retry policy.
+type modelRetryPatch struct {
+	Mode           string   `yaml:"mode"`
+	MaxRetries     int      `yaml:"maxRetries"`
+	InitialDelayMs int      `yaml:"initialDelayMs"`
+	MaxDelayMs     int      `yaml:"maxDelayMs"`
+	JitterRatio    float64  `yaml:"jitterRatio"`
+	RetryableCodes []string `yaml:"retryableCodes"`
 }
 
 func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
@@ -224,6 +263,19 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 				ContextWindow:   modelPatch.ContextWindow,
 				MaxTokens:       modelPatch.MaxTokens,
 				InputModalities: modelPatch.InputModalities,
+			}
+			if modelPatch.Compat != nil {
+				model.Compat.SupportsFinishReason = modelPatch.Compat.SupportsFinishReason
+			}
+			if modelPatch.RetryPolicy != nil {
+				model.RetryPolicy = &RetryPolicy{
+					Mode:           modelPatch.RetryPolicy.Mode,
+					MaxRetries:     modelPatch.RetryPolicy.MaxRetries,
+					InitialDelayMs: modelPatch.RetryPolicy.InitialDelayMs,
+					MaxDelayMs:     modelPatch.RetryPolicy.MaxDelayMs,
+					JitterRatio:    modelPatch.RetryPolicy.JitterRatio,
+					RetryableCodes: modelPatch.RetryPolicy.RetryableCodes,
+				}
 			}
 			if normalizeEffort(patch.Reasoning) != "off" {
 				for effortID := range modelPatch.ReasoningEfforts {

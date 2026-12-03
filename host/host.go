@@ -470,16 +470,19 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 
 	clients := make(map[string]*llm.Client, catalog.RouteCount())
 	for _, provider := range catalog.Providers {
-		client := llm.New(llm.Config{
-			BaseURL:  provider.BaseURL,
-			APIKey:   provider.APIKey,
-			Protocol: provider.Protocol,
-			// The provider name decides provider-specific attribution headers: an
-			// OpenCode route rejects a request that omits its session header.
-			Provider: provider.ID,
-		})
 		for _, model := range provider.Models {
-			clients[modelRouteKey(provider.ID, model.ID)] = client
+			// One client per route, not per provider: the compat flags belong to the
+			// model, so a provider with one quirk-free model and one that always
+			// names its finish reason cannot share a client.
+			clients[modelRouteKey(provider.ID, model.ID)] = llm.New(llm.Config{
+				BaseURL:  provider.BaseURL,
+				APIKey:   provider.APIKey,
+				Protocol: provider.Protocol,
+				// The provider name decides provider-specific attribution headers: an
+				// OpenCode route rejects a request that omits its session header.
+				Provider:             provider.ID,
+				SupportsFinishReason: model.Compat.SupportsFinishReason,
+			})
 		}
 	}
 	return catalog, clients, nil

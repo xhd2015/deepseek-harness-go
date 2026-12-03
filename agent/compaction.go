@@ -143,8 +143,30 @@ func (r *Runner) shouldCompact(opened *session.Session) (*session.CompactionBudg
 	if budget == nil {
 		return nil, false
 	}
-	pressure, _ := r.pressureTokens(opened)
+	pressure, _, _ := r.pressureTokens(opened)
 	return budget, pressure >= budget.ThresholdTokens
+}
+
+// frameEstimateBefore returns the heuristic price of the request measured by the
+// last request/frame row before one seq, which is the estimated pressure at that
+// moment.
+func frameEstimateBefore(events []session.Event, seq int64) (int64, bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event.Seq >= seq || event.Type != session.EventRequestFrame {
+			continue
+		}
+		var stored struct {
+			Surface int64 `json:"surface"`
+			System  int64 `json:"system"`
+			Tools   int64 `json:"tools"`
+		}
+		if json.Unmarshal(event.Data, &stored) != nil {
+			continue
+		}
+		return stored.Surface + stored.System + stored.Tools, true
+	}
+	return 0, false
 }
 
 // billedUsage returns the provider's own token price of the last answered
@@ -183,25 +205,35 @@ func billedUsage(events []session.Event) (tokens int64, seq int64, ok bool) {
 
 // pressureTokens is the occupancy the next request starts from.
 //
-// DSH takes the last billed request as a baseline and adds a heuristic delta for
-// whatever the surface gained since (`token-meter` measure). This build takes the
-// larger of that baseline and the heuristic price of the whole surface: both are
-// lower bounds of the real prompt, so the maximum is too, and it never
-// double-counts content the baseline already paid for. The delta term is the
-// remaining gap to DSH and needs a surface fold through a seq — tracked next.
+// DSH takes the last billed request as a baseline and adds the surface the
+// conversation gained since (`token-meter` measure: `baseline + (surface_now -
+// surface_at_anchor)`). The frame written just before the answered request is
+// that anchor's estimate, so the delta is now minus then. Taking the larger of
+// billed and the whole estimate instead would stop at the anchor value and miss
+// everything that arrived after it until the estimate caught up.
 //
-// The second return says which number won, so a compaction can record why it
-// fired instead of leaving the reader to guess between two estimators.
-func (r *Runner) pressureTokens(opened *session.Session) (int64, string) {
+// The second return says which number was used and the third names the anchor,
+// so a compaction can record why it fired instead of leaving the reader to guess
+// between two estimators.
+func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) {
+	events := opened.Events()
 	estimated := r.requestFrameTokens(opened)
-	billed, _, ok := billedUsage(opened.Events())
+	billed, anchorSeq, ok := billedUsage(events)
 	if !ok {
-		return estimated, "estimated"
+		return estimated, "estimated", 0
 	}
-	if billed > estimated {
-		return billed, "usage"
+	anchorEstimate, ok := frameEstimateBefore(events, anchorSeq)
+	// The provider's number is only an anchor when it is at least what the
+	// heuristic priced for that same request; otherwise the two disagree about
+	// what the request even was, and the surface price is the safer answer.
+	if !ok || billed < anchorEstimate {
+		return estimated, "estimated", 0
 	}
-	return estimated, "estimated"
+	delta := estimated - anchorEstimate
+	if delta < 0 {
+		delta = 0
+	}
+	return billed + delta, "usage", anchorSeq
 }
 
 // compactSurface selects the span to replace and writes the compaction.
@@ -248,10 +280,18 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	}
 	provider, model := r.Provider(), r.Model()
 	id := "compaction-" + session.NewID()
+	// An automatic compaction records the reading that admitted it; a manual one
+	// (turn is nil) has no threshold behind it and nothing to explain.
+	var pressure *session.CompactionPressure
+	if turn != nil {
+		tokens, source, anchorSeq := r.pressureTokens(opened)
+		pressure = &session.CompactionPressure{Tokens: tokens, Source: source, AnchorSeq: anchorSeq}
+	}
 	if err := opened.Compact(session.CompactionInput{
 		CompactionID:       id,
 		Turn:               turn,
 		Budget:             budget,
+		Pressure:           pressure,
 		Summary:            summary,
 		Range:              *candidates,
 		ShadowedTokenCount: tokenCount,

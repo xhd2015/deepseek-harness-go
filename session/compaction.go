@@ -65,6 +65,23 @@ type CompactionInput struct {
 	// Provider and Model identify the route that wrote the summary.
 	Provider string
 	Model    string
+	// Pressure is the reading that admitted an automatic compaction: the number,
+	// which estimator produced it, and the request it was anchored on. Absent for
+	// a manual compaction, which no threshold admitted.
+	Pressure *CompactionPressure
+}
+
+// CompactionPressure is one pressure reading, recorded so the question "why did
+// this compaction fire" is answered by the log instead of by re-running two
+// estimators over a surface that has since changed.
+type CompactionPressure struct {
+	Tokens int64 `json:"tokens"`
+	// Source is "usage" when the provider's billed request anchored the reading,
+	// and "estimated" when only the heuristic priced it.
+	Source string `json:"source"`
+	// AnchorSeq is the assistant/message whose usage anchored the reading, or 0
+	// when no request had answered yet.
+	AnchorSeq int64 `json:"anchorSeq,omitempty"`
 }
 
 // Compact replaces one range with a summary and records the four events.
@@ -112,6 +129,9 @@ func (s *Session) Compact(input CompactionInput) error {
 		"shadowedTokenCount": input.ShadowedTokenCount,
 		"provider":           input.Provider,
 		"model":              input.Model,
+	}
+	if input.Pressure != nil {
+		summary["pressure"] = input.Pressure
 	}
 	if _, err := s.Append(EventCompactionSummary, summary); err != nil {
 		return err

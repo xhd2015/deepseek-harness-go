@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -105,4 +106,57 @@ func TestPruneIsModelFree(t *testing.T) {
 	if !state.CompactedSeqs[span.Start] || !state.CompactedSeqs[span.End] {
 		t.Fatalf("prune did not mark its span: %+v", state)
 	}
+}
+
+// TestCompactionSummaryRecordsThePressure pins the diagnostic field: an automatic
+// compaction states the number that admitted it, which estimator produced it, and
+// the request it was anchored on.
+func TestCompactionSummaryRecordsThePressure(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	opened, err := store.Create(dir, "std-no-subagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if _, err := opened.Append(EventUserMessage, map[string]any{
+		"role": "user", "id": "m1",
+		"content": []any{map[string]any{"type": "text", "text": "hi"}},
+		"source":  map[string]any{"kind": "user"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := opened.Compact(CompactionInput{
+		CompactionID: "c1",
+		Summary:      "sum",
+		Range:        SeqRange{Start: 1, End: 1},
+		Pressure:     &CompactionPressure{Tokens: 491_828, Source: "usage", AnchorSeq: 7},
+		Provider:     "p", Model: "m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range opened.Events() {
+		if event.Type != EventCompactionSummary {
+			continue
+		}
+		var stored struct {
+			Pressure struct {
+				Tokens    int64  `json:"tokens"`
+				Source    string `json:"source"`
+				AnchorSeq int64  `json:"anchorSeq"`
+			} `json:"pressure"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Pressure.Tokens != 491_828 || stored.Pressure.Source != "usage" || stored.Pressure.AnchorSeq != 7 {
+			t.Fatalf("pressure = %+v", stored.Pressure)
+		}
+		return
+	}
+	t.Fatal("no compaction/summary row")
 }

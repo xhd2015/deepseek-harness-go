@@ -449,6 +449,44 @@ func (j *backgroundJob) stopByModel(reason string) bool {
 	return true
 }
 
+// adopt turns a still-running foreground command into a background job without
+// re-running it: the job takes the output produced so far, the wait goroutine
+// that already owns the process, and the kill func for job_kill. DSH calls this
+// promotion when a foreground bash call reaches its timeout
+// (packages/shell/tool-bash/src/index.ts, promoteOnTimeout).
+func (m *jobManager) adopt(inv ToolInvocation, kind, label, seedStdout, seedStderr string, done <-chan error, kill func()) (*backgroundJob, error) {
+	job, err := m.register(inv, kind, label)
+	if err != nil {
+		return nil, err
+	}
+	job.appendOutput("stdout", []byte(seedStdout))
+	job.appendOutput("stderr", []byte(seedStderr))
+	job.attach(kill)
+	go func() {
+		waitErr := <-done
+		exitCode := 0
+		signalName := ""
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if !isExitError(waitErr, &exitErr) {
+				job.settle("failed", waitErr.Error(), true)
+				return
+			}
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				signalName = signalText(status.Signal())
+			} else {
+				exitCode = exitErr.ExitCode()
+			}
+		}
+		if signalName != "" {
+			job.settle("killed", "signal: "+signalName, true)
+			return
+		}
+		job.settle("completed", fmt.Sprintf("exit code: %d", exitCode), true)
+	}()
+	return job, nil
+}
+
 func (j *backgroundJob) startProcess(cmd *exec.Cmd) error {
 	cmd.Stdout = jobWriter{job: j, channel: "stdout"}
 	cmd.Stderr = jobWriter{job: j, channel: "stderr"}

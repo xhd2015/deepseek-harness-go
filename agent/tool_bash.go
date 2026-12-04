@@ -84,8 +84,12 @@ func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[st
 
 	stdout := &tailBuffer{limit: bashMaxOutputBytes}
 	stderr := &tailBuffer{limit: bashMaxOutputBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	// A command that outlives its timeout is promoted to a background job instead
+	// of being killed (DSH's promoteOnTimeout), so the writer has to be able to
+	// start feeding the job once it exists.
+	link := &promotionLink{}
+	cmd.Stdout = promotionWriter{link: link, tail: stdout, channel: "stdout"}
+	cmd.Stderr = promotionWriter{link: link, tail: stderr, channel: "stderr"}
 	if err := cmd.Start(); err != nil {
 		return fmt.Sprintf("failed to spawn bash: %v", err), true
 	}
@@ -102,6 +106,28 @@ func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[st
 	case waitErr = <-done:
 	case <-timer.C:
 		timedOut = true
+		// Promote before killing: the command is still running, so a job can take
+		// it over and the model can read the rest with job_output.
+		if e.jobs != nil {
+			job, adoptErr := e.jobs.adopt(inv, "bash", command, stdout.String(), stderr.String(), done, func() {
+				_ = terminateProcessGroup(cmd)
+			})
+			if adoptErr == nil {
+				link.linkWithSeed(job, "", "")
+				body := composeBashOutput(stdout, stderr)
+				if body == "(no output)" {
+					// DSH's promoted result carries the output and the marker; an empty
+					// stream adds nothing.
+					body = ""
+				}
+				if body != "" && !strings.HasSuffix(body, "\n") {
+					body += "\n"
+				}
+				return body + fmt.Sprintf("[still running after %dms; moved to background job %s]", timeout.Milliseconds(), job.id), false
+			}
+			// A refused job (ownership cap) falls back to the deadline kill.
+			_ = adoptErr
+		}
 		_ = terminateProcessGroup(cmd)
 		waitErr = <-done
 	case <-ctx.Done():
@@ -141,6 +167,44 @@ func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[st
 		return body, false
 	}
 	return appendStatus(body, strings.Join(markers, "\n")), false
+}
+
+// promotionLink lets one foreground command start feeding a background job when
+// it is promoted at its timeout. Writes before the promotion reach the tool
+// result's buffers; writes after it reach both, and the bytes produced before are
+// seeded once under the same lock so no output is lost or duplicated.
+type promotionLink struct {
+	mu  sync.Mutex
+	job *backgroundJob
+}
+
+func (l *promotionLink) linkWithSeed(job *backgroundJob, stdoutSeed, stderrSeed string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if stdoutSeed != "" {
+		job.appendOutput("stdout", []byte(stdoutSeed))
+	}
+	if stderrSeed != "" {
+		job.appendOutput("stderr", []byte(stderrSeed))
+	}
+	l.job = job
+}
+
+type promotionWriter struct {
+	link    *promotionLink
+	tail    *tailBuffer
+	channel string
+}
+
+func (w promotionWriter) Write(p []byte) (int, error) {
+	w.link.mu.Lock()
+	job := w.link.job
+	w.link.mu.Unlock()
+	if job != nil {
+		job.appendOutput(w.channel, p)
+	}
+	_, _ = w.tail.Write(p)
+	return len(p), nil
 }
 
 // childEnvironment is the ambient environment minus credential-shaped names

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -19,6 +20,10 @@ import (
 )
 
 const searchSpillHint = "Use read with offset/limit, or grep this path to search within it."
+
+// globRawOutputLimit caps the complete raw `rg` stdout one glob call will parse,
+// DSH's RAW_OUTPUT_MAX_BYTES (packages/fs/tool-fs-search/src/search-core.ts).
+const globRawOutputLimit = 20_000_000
 
 type globEntry struct {
 	absolute string
@@ -66,6 +71,13 @@ func (e *ToolExecutor) glob(ctx context.Context, inv ToolInvocation, args map[st
 	info, err := os.Stat(root)
 	if err != nil {
 		return fmt.Sprintf("cannot search %q: %v", rawPathOrBase(rawPath, hasPath), err), true
+	}
+	// DSH's glob spawns ripgrep (`rg --files`) instead of walking in-process: the
+	// traversal itself prunes unrelated subtrees and every match costs one readdir
+	// rather than a stat. The walk below stays as the fallback for a machine
+	// without ripgrep, which DSH never has to face because it ships the binary.
+	if rg, lookErr := exec.LookPath("rg"); lookErr == nil {
+		return e.globRipgrep(ctx, inv, rg, base, pattern, rawPath, hasPath, displayRoot, sampleRoot)
 	}
 
 	var entries []globEntry
@@ -178,6 +190,133 @@ func rawPathOrBase(raw string, present bool) string {
 // globDisplayRoot renders the explicit search-root argument the way ripgrep
 // prefixes it in --files output. An omitted root has no prefix, "." and "./x"
 // keep their ./ prefix, and absolute roots stay absolute.
+// GlobVCSExcludes are the VCS metadata directories ripgrep must not descend into,
+// spelled as DSH spells them (packages/fs/tool-fs-search/src/glob.ts).
+var globVCSExcludes = []string{".git", ".svn", ".hg", ".bzr", ".jj", ".sl"}
+
+// globArgv builds the fixed `rg --files` argv for one glob call, mirroring DSH's
+// buildGlobCommand: every model value is a plain argv element, the search root
+// rides behind `--`, and a pattern with simple directory prefixes prunes the
+// unrelated subtrees during traversal instead of filtering after the walk.
+func globArgv(pattern, rawPath string, hasPath bool) []string {
+	argv := []string{"--files"}
+	parts := strings.Split(pattern, "/")
+	if len(parts) > 0 {
+		parts = parts[:len(parts)-1]
+	}
+	prunable := len(parts) > 0 && !hasPath
+	seen := map[string]bool{}
+	unique := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "{}[]*?\\") {
+			prunable = false
+			break
+		}
+		for _, name := range globVCSExcludes {
+			if part == name {
+				prunable = false
+			}
+		}
+		if !seen[part] {
+			seen[part] = true
+			unique = append(unique, part)
+		}
+	}
+	if prunable {
+		directoryGlob := "--glob={" + strings.Join(unique, ",") + "}/"
+		if len(directoryGlob)+len("--glob=!**")+2 <= 8*1024 {
+			argv = append(argv, "--glob=!**", directoryGlob)
+		}
+	}
+	argv = append(argv, "--glob="+pattern, "--sort=modified", "--no-ignore", "--hidden")
+	for _, name := range globVCSExcludes {
+		argv = append(argv, "--glob=!**/"+name, "--glob=!**/"+name+"/**")
+	}
+	if hasPath {
+		argv = append(argv, "--", rawPath)
+	}
+	return argv
+}
+
+// globRipgrep runs the argv above and renders the same page the walk branch does.
+func (e *ToolExecutor) globRipgrep(ctx context.Context, inv ToolInvocation, rg, base, pattern, rawPath string, hasPath bool, displayRoot, sampleRoot string) (string, bool) {
+	argv := globArgv(pattern, rawPath, hasPath)
+	cmd := exec.CommandContext(ctx, rg, argv...)
+	cmd.Dir = base
+	stdout := &limitedBuffer{limit: globRawOutputLimit}
+	stderr := &limitedBuffer{limit: 64 * 1024}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return "glob search was aborted before completion (tool timeout or caller cancellation)", true
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return fmt.Sprintf("glob search failed: %v%s", err, stderrSuffix(stderr.String())), true
+		}
+	}
+	if stdout.overflow {
+		return fmt.Sprintf("glob produced more than the %d-byte raw output cap; narrow pattern, path, or include and retry", globRawOutputLimit), true
+	}
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+	all := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		display := line
+		if hasPath && filepath.IsAbs(displayRoot) {
+			display = displayPath(line, base)
+		} else if !hasPath {
+			// ripgrep prints the root's own spelling: without a path argument the
+			// root is ".", and DSH's listing does not carry that prefix.
+			display = strings.TrimPrefix(display, "./")
+		}
+		all = append(all, display)
+	}
+	if len(all) == 0 {
+		return "No files found", false
+	}
+	return e.renderGlobPage(inv, all, sampleRoot), false
+}
+
+// renderGlobPage is the bounded page both glob paths produce.
+func (e *ToolExecutor) renderGlobPage(inv ToolInvocation, all []string, sampleRoot string) string {
+	shown := all
+	basis := "."
+	if len(all) > globResultLimit {
+		sample := sampleAcrossTopLevel(all, globResultLimit, sampleRoot)
+		shown = sample.items
+		if sample.total != len(all) {
+			basis = fmt.Sprintf(", sampled across %d of the %d top-level entries this pattern matched instead of taken in modification-time order.", sample.shown, sample.total)
+			if sample.shown < sample.total {
+				basis += " Narrow path to inspect a specific subtree."
+			}
+		}
+	}
+	if len(all) <= globResultLimit {
+		return strings.Join(shown, "\n")
+	}
+	locator, saved := e.spill(inv, "glob-results.txt", strings.Join(all, "\n"))
+	recovery := "The complete result could not be saved; narrow pattern or path to see more."
+	if saved {
+		recovery = fmt.Sprintf("Full sorted result stored at: %s. %s", locator, searchSpillHint)
+	}
+	return fmt.Sprintf("%s\n\n(Showing %d of %d paths%s %s)", strings.Join(shown, "\n"), len(shown), len(all), basis, recovery)
+}
+
+// stderrSuffix renders ripgrep's diagnostic tail for an error message.
+func stderrSuffix(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	return ": " + text
+}
+
 func globDisplayRoot(raw string) string {
 	if filepath.IsAbs(raw) {
 		return filepath.ToSlash(filepath.Clean(raw))

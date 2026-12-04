@@ -296,13 +296,22 @@ func TestBashExecutionOutputAndTimeout(t *testing.T) {
 	if isError || strings.TrimSpace(output) != root {
 		t.Fatalf("bash workdir = %q, %v", output, isError)
 	}
+	// A command that outlives its timeout is promoted to a background job, DSH's
+	// promoteOnTimeout: the work keeps running and the model reads it with
+	// job_output instead of losing it.
 	start := time.Now()
-	output, isError = callTool(t, executor, inv, "bash", map[string]any{"description": "Sleep briefly", "command": "sleep 2", "timeoutMs": 100})
-	if isError || !strings.Contains(output, "[timed out after 100ms]") {
+	output, isError = callTool(t, executor, inv, "bash", map[string]any{"description": "Sleep briefly", "command": "sleep 2; echo finished", "timeoutMs": 100})
+	if isError || !strings.Contains(output, "[still running after 100ms; moved to background job bash-") {
 		t.Fatalf("timeout output = %q, %v", output, isError)
 	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("timeout took %s", elapsed)
+	}
+	jobLine := output[strings.Index(output, "moved to background job ")+len("moved to background job "):]
+	jobID := strings.TrimSuffix(strings.TrimSpace(jobLine), "]")
+	read, readErr := callTool(t, executor, inv, "job_output", map[string]any{"job_id": jobID, "wait": true, "timeout_ms": 5000})
+	if readErr || !strings.Contains(read, "finished") {
+		t.Fatalf("job_output = %q, %v", read, readErr)
 	}
 }
 

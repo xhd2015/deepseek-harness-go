@@ -181,10 +181,63 @@ func TestCompactRefusesAnAlreadyShadowedRange(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// A caller that names a node an earlier compaction shadowed is claiming a
+	// surface node that no longer exists: refuse instead of double-shadowing.
 	err := opened.Compact(CompactionInput{
 		CompactionID: "c2", Summary: "second", Range: SeqRange{Start: 1, End: 3},
+		ShadowedSeqs: []int64{1, 2, 3},
 	})
 	if err == nil || !strings.Contains(err.Error(), "already shadowed") {
 		t.Fatalf("error = %v, want a shadowed-range refusal", err)
 	}
+	// A range that merely contains a pruned node is ordinary: the replacement
+	// stands for the nodes still on the surface.
+	if err := opened.Compact(CompactionInput{
+		CompactionID: "c3", Summary: "third", Range: SeqRange{Start: 1, End: 4},
+	}); err != nil {
+		t.Fatalf("compact over a pruned range: %v", err)
+	}
+}
+
+// TestCompactOverAPrunedRange: a prune inside the range is not a reason to refuse
+// the compaction. The replacement stands for the nodes still on the surface, and
+// the seq a prune already shadowed keeps its own replacement.
+func TestCompactOverAPrunedRange(t *testing.T) {
+	opened := newProjectionSession(t)
+	for i := 0; i < 6; i++ {
+		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
+			"role": "user", "id": NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "msg"}},
+			"source":  map[string]any{"kind": "user"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A prune inside the range the compaction will replace.
+	if err := opened.CompactPrune(SeqRange{Start: 1, End: 1}, []int64{1}, 42, "(pruned)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := opened.Compact(CompactionInput{
+		CompactionID: "c1", Summary: "sum", Range: SeqRange{Start: 0, End: 3},
+	}); err != nil {
+		t.Fatalf("compact over a pruned range: %v", err)
+	}
+	for _, event := range opened.Events() {
+		if event.Type != EventCompactionSummary {
+			continue
+		}
+		var stored struct {
+			ShadowedSeqs []int64 `json:"shadowedSeqs"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			t.Fatal(err)
+		}
+		for _, seq := range stored.ShadowedSeqs {
+			if seq == 1 {
+				t.Fatalf("shadowed seqs include the pruned node 1: %v", stored.ShadowedSeqs)
+			}
+		}
+		return
+	}
+	t.Fatal("no compaction/summary row")
 }

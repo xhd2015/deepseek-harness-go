@@ -129,9 +129,17 @@ func (s *Session) Compact(input CompactionInput) error {
 	if strings.TrimSpace(input.Summary) == "" {
 		return fmt.Errorf("compaction summary is empty")
 	}
+	// The replacement stands for the surface nodes in its range, not for every
+	// numeric seq: an earlier prune already shadowed some of them, and those keep
+	// their own replacement. Filling the range blindly would list a shadowed seq
+	// here and trip the guard below on a session that was merely pruned before.
+	compacted := FoldCompaction(s.Events()).CompactedSeqs
 	seqs := input.ShadowedSeqs
 	if len(seqs) == 0 {
 		for seq := input.Range.Start; seq <= input.Range.End; seq++ {
+			if compacted[seq] {
+				continue
+			}
 			seqs = append(seqs, seq)
 		}
 	} else {
@@ -144,7 +152,6 @@ func (s *Session) Compact(input CompactionInput) error {
 	// The range was chosen from a surface that has to still be the one written
 	// here: a span another compaction already shadowed would be replaced twice, and
 	// a reader would lose the node the first one kept.
-	compacted := FoldCompaction(s.Events()).CompactedSeqs
 	for _, seq := range seqs {
 		if compacted[seq] {
 			return fmt.Errorf("compaction range already shadowed at seq %d", seq)

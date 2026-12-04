@@ -587,30 +587,60 @@ func newSession(store *Store, dir, path string, header Header, compression Compr
 	}
 }
 
-// Surface reports the events the model is currently shown, in order.
+// Surface reports the events the model is currently shown, in the order it sees
+// them.
 //
 // A compaction replaces a span rather than deleting it, so the surface is what a
 // reader reconstructs from the replace ops — not the raw log. It is what a
 // pressure check must measure, because bytes already replaced are no longer sent.
+//
+// A replacement takes the *position* of the span it stands for: DSH's fold
+// splices the new node into the replaced slot (core/session/src/surface.ts:
+// `state.nodes.splice(plan.startIdx, ...)`). Keeping log order instead puts the
+// checkpoint after the tail it summarizes, so the model read a summary of the
+// oldest turns last — and the next compaction's range started after the
+// checkpoint rather than at it.
 func (s *Session) Surface() []Event {
 	events := s.Events()
-	replaced := map[int64]bool{}
+	bySeq := make(map[int64]Event, len(events))
+	nodes := make([]int64, 0, len(events))
 	for _, event := range events {
-		if event.SurfaceOp == nil || !event.SurfaceOp.IsReplace() {
+		bySeq[event.Seq] = event
+		if !SurfaceType(event.Type) {
 			continue
 		}
-		for seq := event.SurfaceOp.StartSeq; seq <= event.SurfaceOp.EndSeq; seq++ {
-			replaced[seq] = true
+		if event.SurfaceOp != nil && event.SurfaceOp.IsReplace() {
+			start := indexOfSeq(nodes, event.SurfaceOp.StartSeq)
+			end := indexOfSeq(nodes, event.SurfaceOp.EndSeq)
+			if start < 0 || end < start {
+				// An op this log cannot resolve leaves the surface as it was; the
+				// replacement is still in the log for a reader that can.
+				continue
+			}
+			next := make([]int64, 0, len(nodes)-(end-start))
+			next = append(next, nodes[:start]...)
+			next = append(next, event.Seq)
+			next = append(next, nodes[end+1:]...)
+			nodes = next
+			continue
 		}
+		nodes = append(nodes, event.Seq)
 	}
-	surface := make([]Event, 0, len(events))
-	for _, event := range events {
-		if replaced[event.Seq] {
-			continue
-		}
-		surface = append(surface, event)
+	surface := make([]Event, 0, len(nodes))
+	for _, seq := range nodes {
+		surface = append(surface, bySeq[seq])
 	}
 	return surface
+}
+
+// indexOfSeq finds one seq in the surface node list.
+func indexOfSeq(nodes []int64, seq int64) int {
+	for i, node := range nodes {
+		if node == seq {
+			return i
+		}
+	}
+	return -1
 }
 
 // AppendReplacing appends one surface event that replaces an existing range.

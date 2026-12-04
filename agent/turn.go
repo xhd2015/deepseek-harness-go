@@ -88,24 +88,19 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 	if claimErr != nil {
 		r.logf("session %s: claim step messages: %v", sess.ID(), claimErr)
 	}
-	if err := started(sess, req, turn, TextContent(req.Content)); err != nil {
+	req, err := started(sess, req, turn)
+	if err != nil {
 		r.logf("session %s: start turn: %v", sess.ID(), err)
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
 		return
-	}
-	for _, message := range claimed {
-		if err := r.appendClaimedUser(sess, message); err != nil {
-			r.logf("session %s: append steered message: %v", sess.ID(), err)
-			r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
-			return
-		}
 	}
 	route, client, err := r.resolve(r.currentSelection(sess))
 	if err != nil {
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
 		return
 	}
-	r.drive(ctx, sess, turn, route, client)
+	// The claimed input is committed by drive(), after the pre-step compaction.
+	r.drive(ctx, sess, turn, route, client, req, claimed)
 }
 
 // recoverTurn closes a turn that panicked and reports the fault, so the log
@@ -126,14 +121,14 @@ func (r *Runner) recoverTurn(sess *session.Session, turn int) {
 }
 
 // startContinuationTurn opens a turn on already-committed history.
-func (r *Runner) startContinuationTurn(sess *session.Session, _ PromptRequest, turn int, _ string) error {
+func (r *Runner) startContinuationTurn(sess *session.Session, req PromptRequest, turn int) (PromptRequest, error) {
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {
-		return err
+		return req, err
 	}
-	return nil
+	return req, nil
 }
 
-func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, route modelconfig.Route, client *llm.Client) {
+func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, route modelconfig.Route, client *llm.Client, req PromptRequest, claimed []session.InboxMessage) {
 	// A turn is bounded by what the model asks for, not by a step count: it runs
 	// while each step returns tool calls and ends at the first step that returns
 	// none. That is the rule DSH uses -- its loop is `while (true)` and exits on a
@@ -168,14 +163,31 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		//
 		// DSH compacts inside the pre-step hook and appends step/start after it
 		// (agent-loop/src/agent.ts: preStep at 586, step/start at 602), so a
-		// compaction checkpoint is a turn-level node: it sits after the message
-		// that opened the turn and before the step. A checkpoint written after
-		// step/start is a step-level node instead, and the transcript — which
-		// groups by turn — drops it along with the "Compacted …" card, even
-		// though both events are in the log and served by the page API.
+		// compaction checkpoint is a turn-level node. A checkpoint written after
+		// step/start is a step-level node instead, and the transcript folds it into
+		// the turn's process — which is collapsed — so the "Compacted …" card is
+		// hidden even though both events are in the log and served by the page API.
 		if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": step}); err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
+		}
+		if step == 1 {
+			// The claimed input is committed inside the step, after step/start: DSH
+			// opens the step and then appends decision.messages (agent.ts:708).
+			if !req.Continuation {
+				if err := r.commitTurnInput(sess, req, turn, TextContent(req.Content)); err != nil {
+					r.logf("session %s: commit turn input: %v", sess.ID(), err)
+					r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+					return
+				}
+			}
+			for _, message := range claimed {
+				if err := r.appendClaimedUser(sess, message); err != nil {
+					r.logf("session %s: append steered message: %v", sess.ID(), err)
+					r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+					return
+				}
+			}
 		}
 		// The request header records the route and the assembled tool schemas a
 		// committed request actually used; consumers fold it into lastUsed.

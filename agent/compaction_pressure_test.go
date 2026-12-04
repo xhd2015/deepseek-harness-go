@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -161,7 +162,15 @@ func TestCompactionLandsInsideTheTurn(t *testing.T) {
 				turnStart = index
 			}
 		case session.EventUserMessage:
-			if turnStart >= 0 && prompt == -1 {
+			// The checkpoint is a user message too; the opening prompt is the one
+			// the person sent.
+			var stored struct {
+				Source struct {
+					Kind string `json:"kind"`
+				} `json:"source"`
+			}
+			_ = json.Unmarshal(event.Data, &stored)
+			if turnStart >= 0 && prompt == -1 && stored.Source.Kind == "user" {
 				prompt = index
 			}
 		case session.EventCompactionStart:
@@ -180,8 +189,12 @@ func TestCompactionLandsInsideTheTurn(t *testing.T) {
 	if turnStart == -1 || prompt == -1 || stepStart == -1 {
 		t.Fatalf("turn/start %d, prompt %d, step/start %d", turnStart, prompt, stepStart)
 	}
-	if !(turnStart < prompt && prompt < compaction && compaction < stepStart) {
-		t.Fatalf("turn/start %d, prompt %d, compaction %d, step/start %d: the checkpoint must be a turn-level node",
-			turnStart, prompt, compaction, stepStart)
+	// DSH opens the turn, compacts at pre-step, opens the step, and only then
+	// commits the claimed input (agent.ts: 575 turn/start, 586 preStep, 602
+	// step/start, 708 decision.messages). A checkpoint between turn/start and
+	// step/start is a turn-level node, which is what the transcript renders.
+	if !(turnStart < compaction && compaction < stepStart && stepStart < prompt) {
+		t.Fatalf("turn/start %d, compaction %d, step/start %d, prompt %d: the checkpoint must precede the step",
+			turnStart, compaction, stepStart, prompt)
 	}
 }

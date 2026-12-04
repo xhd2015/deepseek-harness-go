@@ -522,7 +522,18 @@ func lastSelection(sess *session.Session) modelconfig.Selection {
 	return selection
 }
 
-func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, text string) error {
+// startTurn opens a turn, but does not commit the message it opens with.
+//
+// DSH appends turn/start, runs the pre-step hook (which may compact), and only
+// then commits the claimed input (core/agent-loop/src/agent.ts: turn/start, then
+// preStep, then step/start). Keeping the message out of the opening is what makes
+// a turn-starting compaction sit in front of the input: a checkpoint written
+// after it belongs to the turn's process fold instead of the turn itself, and the
+// transcript hides it with the collapsed process row.
+//
+// It returns the request the turn actually opens with, which may be a queued
+// prompt rather than the caller's.
+func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int) (PromptRequest, error) {
 	// A log whose tail turn was never closed came back from a crash. Closing it
 	// before this turn opens keeps the request sendable -- providers reject a
 	// dangling tool call -- and tells the model an interrupted call's outcome is
@@ -530,7 +541,7 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	// after that this very turn is the open one.
 	if closers := session.OpenTurnClosers(sess.Events(), session.CloseCauseInterrupted); len(closers) > 0 {
 		if _, err := sess.AppendEvents(closers); err != nil {
-			return err
+			return req, err
 		}
 	}
 	// A turn that was interrupted while holding a batch for a step it never opened
@@ -551,8 +562,14 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 		}
 	}
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {
-		return err
+		return req, err
 	}
+	return req, nil
+}
+
+// commitTurnInput writes the message the turn opens with, after the pre-step
+// compaction has had its say.
+func (r *Runner) commitTurnInput(sess *session.Session, req PromptRequest, turn int, text string) error {
 	content := contentPartsJSON(req.Content)
 	if content == nil {
 		content = []any{map[string]any{"type": "text", "text": ""}}
@@ -577,9 +594,6 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	if err := r.ensureTitle(sess, text, message.Seq); err != nil {
 		r.logf("session %s: title: %v", sess.ID(), err)
 	}
-	// step/start belongs to the step loop, not here: it has to follow the opening
-	// step's pre-step compaction so a checkpoint is a turn-level node
-	// (agent/turn.go drive()).
 	return nil
 }
 

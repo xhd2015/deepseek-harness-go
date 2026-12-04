@@ -82,6 +82,17 @@ func TestResumeOpensATurnWithoutNewInput(t *testing.T) {
 		t.Fatal("Start reported busy")
 	}
 	waitUntil(t, func() bool { return runner.Running(opened.ID()) })
+	// The stream is cut after the turn committed its opening message: a pause in
+	// the moment between turn/start and the message commit never delivered it, and
+	// the queue is then right to hand it to the next turn.
+	waitUntil(t, func() bool {
+		for _, event := range opened.Events() {
+			if event.Type == session.EventUserMessage {
+				return true
+			}
+		}
+		return false
+	})
 	runner.Pause(opened.ID())
 	waitIdle(t, runner, opened)
 	close(release)

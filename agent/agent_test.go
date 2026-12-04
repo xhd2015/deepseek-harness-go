@@ -129,9 +129,12 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		session.EventAgentInboxSpliced,
 		session.EventAgentInboxSpliced,
 		session.EventTurnStart,
+		// DSH opens the step before it commits the claimed input
+		// (core/agent-loop/src/agent.ts: step/start at 602, decision.messages at
+		// 708), so the turn's first message sits inside step 1.
+		session.EventStepStart,
 		session.EventUserMessage,
 		session.EventSessionTitle,
-		session.EventStepStart,
 		session.EventRequestHeader,
 		// The route and window this request used, the row a context panel divides
 		// occupancy by. It sits after the header because it is written with it.

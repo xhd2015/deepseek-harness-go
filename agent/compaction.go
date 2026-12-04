@@ -334,7 +334,7 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 // compacting too much removes the context the model was still using.
 func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
 	events := opened.Events()
-	candidates := compactableRange(events, budget)
+	candidates := compactableRange(opened, budget)
 	if candidates == nil {
 		// Nothing worth replacing — but "nothing to replace" and "still too big" can
 		// both be true, and that combination is exactly a compaction that reports
@@ -544,33 +544,30 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 //
 // It ends before the retained tail and never touches a system message, an open
 // turn, or a span an earlier compaction already replaced.
-func compactableRange(events []session.Event, budget *session.CompactionBudget) *session.SeqRange {
-	state := session.FoldCompaction(events)
-	var start, end int64
-	found := false
-	depth := 0
-	for _, event := range events {
-		switch event.Type {
-		case session.EventTurnStart:
-			depth++
-		case session.EventTurnEnd:
-			depth--
-		}
-		if event.SurfaceOp != nil && event.SurfaceOp.IsReplace() {
+func compactableRange(opened *session.Session, budget *session.CompactionBudget) *session.SeqRange {
+	// Choose from the surface, never from the raw log.
+	//
+	// A replacement is resolved by seq *in the surface*: the reader looks
+	// startSeq and endSeq up in the folded node list and throws when either is
+	// missing (core/session/src/surface.ts: state.nodes.indexOf(op.startSeq)).
+	// A range bounded by bookkeeping rows — seq 0 is model/selection in a fresh
+	// session — is therefore unreadable: the reader rejects the op, the
+	// replacement never lands, and the transcript keeps both the old messages and
+	// no checkpoint. Measuring the surface also keeps the next range starting at
+	// the previous checkpoint instead of restarting at seq 0.
+	surface := opened.Surface()
+	nodes := make([]session.Event, 0, len(surface))
+	for _, event := range surface {
+		if !session.SurfaceType(event.Type) {
 			continue
 		}
-		if state.CompactedSeqs[event.Seq] {
+		// The system head is not history to condense; DSH never folds node 0.
+		if event.Type == session.EventSystemMessage {
 			continue
 		}
-		if event.Type == session.EventSystemMessage || event.Type == session.EventSessionTitle {
-			continue
-		}
-		if !found {
-			start, found = event.Seq, true
-		}
-		end = event.Seq
+		nodes = append(nodes, event)
 	}
-	if !found {
+	if len(nodes) < compactionMinMessages*2 {
 		return nil
 	}
 	// Keep the tail: the newest messages are what the model is working on.
@@ -580,29 +577,22 @@ func compactableRange(events []session.Event, budget *session.CompactionBudget) 
 	// fifth of them and still holds more than the window, so a "successful"
 	// compaction leaves nothing usable. The window is a token budget, so what is
 	// retained has to be one too.
-	candidates := seqsOf(events, start, end, state.CompactedSeqs)
-	if len(candidates) < compactionMinMessages*2 {
-		return nil
+	candidates := make([]int64, len(nodes))
+	for i, event := range nodes {
+		candidates[i] = event.Seq
 	}
 	retainTokens := int64(0)
 	if budget != nil {
 		retainTokens = budget.RetainTokens
 	}
-	keepFrom := retainedFrom(candidates, events, retainTokens)
+	keepFrom := retainedFrom(candidates, opened.Events(), retainTokens)
 	if keepFrom <= compactionMinMessages {
 		return nil
 	}
-	selected := candidates[:keepFrom]
-	return &session.SeqRange{Start: selected[0], End: selected[len(selected)-1]}
+	selected := nodes[:keepFrom]
+	return &session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
 }
 
-// compactableSeqs lists the surface nodes a compaction range stands for.
-//
-// DSH's replacement carries exactly the surface nodes it shadows
-// (compaction-basic/src/region.ts: shadowedSeqs: nodes.slice(startIdx, endIdx+1)).
-// The numeric span between two endpoints is not that list: it also contains
-// step/start, request/header and a pruned node's original, none of which are
-// surface nodes.
 func compactableSeqs(events []session.Event, span session.SeqRange) []int64 {
 	compacted := session.FoldCompaction(events).CompactedSeqs
 	surface := make([]int64, 0, span.End-span.Start+1)

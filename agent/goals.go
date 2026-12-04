@@ -176,7 +176,9 @@ func recordGoalEvent(opened *session.Session, goal *Goal, action string) error {
 	if opened == nil {
 		return nil
 	}
-	_, err := opened.AppendSurface("goal/change", map[string]any{
+	// goal/change is not a surface node (DSH appends it bare); a surfaceOp here
+	// would make a DSH client refuse the session's entire history.
+	_, err := opened.Append("goal/change", map[string]any{
 		"action": action,
 		"goal":   goal,
 	})

@@ -54,6 +54,14 @@ type assistantFrameEntry struct {
 
 // recordOf wraps one durable event.
 func recordOf(event session.Event) eventEntry {
+	// A DSH client rejects the WHOLE history when it finds a surfaceOp on a type
+	// that cannot be a surface node (packages/core/session/src/surface.ts). Logs
+	// written before that rule was enforced here contain such rows — a title, a
+	// presented deliverable, a goal change — so the serving path drops the op
+	// instead of handing the client a log it will refuse.
+	if event.SurfaceOp != nil && !session.SurfaceType(event.Type) {
+		event.SurfaceOp = nil
+	}
 	return eventEntry{Type: "event", Event: event}
 }
 

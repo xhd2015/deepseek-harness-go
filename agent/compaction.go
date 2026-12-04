@@ -399,6 +399,7 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		Summary:            summary,
 		Range:              *candidates,
 		ShadowedTokenCount: tokenCount,
+		ShadowedSeqs:       compactableSeqs(events, *candidates),
 		Provider:           provider,
 		Model:              model,
 		SourceCommandID:    sourceCommandID,
@@ -579,6 +580,31 @@ func compactableRange(events []session.Event, budget *session.CompactionBudget) 
 	}
 	selected := candidates[:keepFrom]
 	return &session.SeqRange{Start: selected[0], End: selected[len(selected)-1]}
+}
+
+// compactableSeqs lists the surface nodes a compaction range stands for.
+//
+// DSH's replacement carries exactly the surface nodes it shadows
+// (compaction-basic/src/region.ts: shadowedSeqs: nodes.slice(startIdx, endIdx+1)).
+// The numeric span between two endpoints is not that list: it also contains
+// step/start, request/header and a pruned node's original, none of which are
+// surface nodes.
+func compactableSeqs(events []session.Event, span session.SeqRange) []int64 {
+	compacted := session.FoldCompaction(events).CompactedSeqs
+	surface := make([]int64, 0, span.End-span.Start+1)
+	for _, event := range events {
+		if event.Seq < span.Start || event.Seq > span.End {
+			continue
+		}
+		if compacted[event.Seq] {
+			continue
+		}
+		if !session.SurfaceType(event.Type) {
+			continue
+		}
+		surface = append(surface, event.Seq)
+	}
+	return surface
 }
 
 // retainedFrom returns how many candidates the replacement keeps, counting back

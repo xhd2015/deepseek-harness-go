@@ -140,7 +140,9 @@ func (s *Service) rename(args json.RawMessage) (any, error) {
 	if title == "" {
 		return nil, fail(CodeBadRequest, "title is required")
 	}
-	event, err := opened.AppendSurface(session.EventSessionTitle, map[string]any{
+	// A title is not a surface node: DSH appends it bare (session-title/src/
+	// index.ts), and a surfaceOp on it makes the client reject the whole log.
+	event, err := opened.Append(session.EventSessionTitle, map[string]any{
 		"title":       title,
 		"messageSeqs": []int64{},
 		"source":      map[string]any{"kind": "user"},

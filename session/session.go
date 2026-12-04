@@ -200,12 +200,22 @@ func (s *Session) Append(typ string, data any) (Event, error) {
 }
 
 // AppendSurface records a surface event that appends to the transcript.
+//
+// Only the five message types DSH treats as surface nodes may carry a surfaceOp
+// (packages/core/session/src/surface.ts). Writing one on any other event makes the
+// log unreadable to a DSH client, which rejects the whole session rather than the
+// row: a `session/title`, `deliverables/presented` or `goal/change` recorded here
+// used to fail history loading for the entire conversation.
 func (s *Session) AppendSurface(typ string, data any) (Event, error) {
 	raw, err := EncodeData(data)
 	if err != nil {
 		return Event{}, err
 	}
-	return s.append(Event{Type: typ, Data: raw, SurfaceOp: SplitSurface})
+	event := Event{Type: typ, Data: raw}
+	if SurfaceType(typ) {
+		event.SurfaceOp = SplitSurface
+	}
+	return s.append(event)
 }
 
 // AppendWithSource records one surface event that cites earlier sources.

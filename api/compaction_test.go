@@ -384,3 +384,18 @@ func fillPressured(t *testing.T, opened *session.Session) {
 	t.Helper()
 	fillHistorySized(t, opened, 16, strings.Repeat("q", 40000), strings.Repeat("a", 40000))
 }
+
+// TestServedEventsDropAnInvalidSurfaceOp: a log written before the write-side
+// guard may carry a surfaceOp on a non-surface type, and a DSH client refuses the
+// entire history for it. The serving path normalizes instead.
+func TestServedEventsDropAnInvalidSurfaceOp(t *testing.T) {
+	event := session.Event{Type: session.EventSessionTitle, Seq: 0, Data: []byte(`{"title":"t"}`), SurfaceOp: session.SplitSurface}
+	entry := recordOf(event)
+	if entry.Event.SurfaceOp != nil {
+		t.Fatal("a title kept a surfaceOp through the serving path")
+	}
+	surface := session.Event{Type: session.EventUserMessage, Seq: 1, Data: []byte(`{}`), SurfaceOp: session.SplitSurface}
+	if recordOf(surface).Event.SurfaceOp == nil {
+		t.Fatal("a user message lost its surfaceOp")
+	}
+}

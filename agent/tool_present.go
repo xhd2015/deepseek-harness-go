@@ -80,7 +80,10 @@ func (e *ToolExecutor) present(ctx context.Context, inv ToolInvocation, args map
 	// The durable event is separate from the tool result: the page reads the
 	// event to build the deliverable list, and a result alone would leave the
 	// delivery invisible after a reload.
-	if _, err := inv.Session.AppendSurface("deliverables/presented", map[string]any{
+	// deliverables/presented is not a surface node: DSH appends it bare
+	// (tool-present/src/index.ts:106). A surfaceOp would make the client reject
+	// the whole log, not just this row.
+	if _, err := inv.Session.Append("deliverables/presented", map[string]any{
 		"turn":   turn,
 		"callId": inv.CallID,
 		"files":  resolved,

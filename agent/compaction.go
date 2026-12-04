@@ -306,11 +306,25 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 	if !ok || billed < anchorEstimate {
 		return estimated, "estimated", 0
 	}
-	delta := estimated - anchorEstimate
-	if delta < 0 {
-		delta = 0
+	// The delta is signed on purpose, and only the total is floored.
+	//
+	// A compaction, a prune, or an edit removes surface the anchor was billed
+	// for, and the billed number cannot know that: it is the provider's price of
+	// a request that has already happened. The heuristic's drop is therefore the
+	// only evidence that the session got smaller, and flooring it away leaves the
+	// stale billed number in place forever. The retry loop then re-reads the same
+	// pressure after every pass, believes the compaction failed, spends its one
+	// retry on a span that no longer exists, and logs "still above threshold"
+	// while the next request is already a fraction of the window.
+	//
+	// DSH does exactly this (token-meter/src/index.ts: `totalTokens:
+	// Math.max(0, baseline.tokens + surfaceDeltaTokens)`), so a negative delta
+	// shrinks the total there too.
+	pressure := billed + (estimated - anchorEstimate)
+	if pressure < 0 {
+		pressure = 0
 	}
-	return billed + delta, "usage", anchorSeq
+	return pressure, "usage", anchorSeq
 }
 
 // compactSurface selects the span to replace and writes the compaction.

@@ -21,8 +21,13 @@ import (
 const (
 	// compactionSummaryTimeout caps one summarization call.
 	compactionSummaryTimeout = 45 * time.Second
-	// compactionSummaryMaxTokens caps what the summary may cost.
-	compactionSummaryMaxTokens = 1200
+	// compactionSummaryMaxTokens caps what the summary may cost. DSH leaves this
+	// at its headroom default (compaction-basic/src/config.ts: `maxTokens ??
+	// headroomTokens`), and a smaller cap truncates the checkpoint mid-structure:
+	// a real 500k-window session filled a 1,200-token budget exactly, so the
+	// summary stopped inside its first section and the next turn resumed from a
+	// half-written checkpoint.
+	compactionSummaryMaxTokens = 65_536
 	// compactionSummaryInputChars caps how much history is handed to the model.
 	// The span being replaced can be tens of megabytes; a summary of it does not
 	// need all of that in the prompt, and sending it would recreate the very

@@ -268,17 +268,47 @@ func (r *Runner) generateTitle(sess *session.Session, client *llm.Client, reques
 }
 
 // titleInput frames the messages as JSON, so user text cannot be read as
-// instructions or break the delimiters. The byte cap is checked here, before the
+// instructions or break the delimiters. The byte cap is enforced here, before the
 // call, because a huge first message must not become a huge title request.
+//
+// The cap truncates the text instead of refusing the call. DSH sends the first
+// prompt as-is, so a long first message still gets a model-written title; failing
+// here only turned the cap into a log line that read like an error while the
+// session kept its fallback title.
 func titleInput(humans []titleHumanMessage) (string, error) {
 	payload, err := json.Marshal(humans)
 	if err != nil {
 		return "", err
 	}
 	if len(payload) > titleMaxInputBytes {
-		return "", fmt.Errorf("first message is %d bytes; the title input limit is %d", len(payload), titleMaxInputBytes)
+		humans = truncateTitleHumans(humans, titleMaxInputBytes)
+		if payload, err = json.Marshal(humans); err != nil {
+			return "", err
+		}
 	}
 	return "Generate the session title from this JSON array of human messages:\n" + string(payload), nil
+}
+
+// truncateTitleHumans shrinks every message to an even share of the byte cap,
+// halving the share until the encoded array fits. JSON framing and escaping cost
+// bytes beyond the text itself, which is what the first share leaves room for.
+func truncateTitleHumans(humans []titleHumanMessage, maxBytes int) []titleHumanMessage {
+	out := make([]titleHumanMessage, len(humans))
+	copy(out, humans)
+	if len(out) == 0 {
+		return out
+	}
+	share := maxBytes / (2 * len(out))
+	for {
+		for i := range out {
+			out[i].Text = truncateTitleBytes(humans[i].Text, share)
+		}
+		payload, err := json.Marshal(out)
+		if err != nil || len(payload) <= maxBytes || share == 0 {
+			return out
+		}
+		share /= 2
+	}
 }
 
 // titleFromCompletion accepts only a plain text answer and reduces it to one title.

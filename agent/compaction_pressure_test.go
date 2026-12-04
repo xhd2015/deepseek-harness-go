@@ -119,3 +119,65 @@ func TestCompactionRunsOnePassWhenOnePassSuffices(t *testing.T) {
 		t.Fatal("the session still reads as over the threshold after one pass")
 	}
 }
+
+// TestCompactionLandsInsideTheTurn pins the position of a turn-starting
+// compaction: after turn/start and after the message that opened the turn.
+//
+// DSH appends turn/start before its step loop and compacts at pre-step, so every
+// compaction row belongs to a turn. Writing them before turn/start put them
+// between turns, and a transcript grouped by turn dropped the "Compacted …"
+// card on every reload even though the events were in the log.
+func TestCompactionLandsInsideTheTurn(t *testing.T) {
+	runner, opened := newTestAgent(t, &fakeModel{answer: "ok"})
+	// A Compaction config has to exist for automatic pressure to be measured at
+	// all; the window itself comes from the runner's default catalog.
+	runner.SetCompactionWindow(100_000)
+	// 30 x 16,000 characters is ~120,000 estimated tokens: over the 128k default
+	// catalog's 102,400 trigger, and enough that folding leaves a retained tail.
+	for i := 0; i < 30; i++ {
+		if _, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+			"role": "user", "id": session.NewID(),
+			"content": []any{map[string]any{"type": "text", "text": strings.Repeat("x", 16_000)}},
+			"source":  map[string]any{"kind": "user"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, pressed := runner.shouldCompact(opened); !pressed {
+		t.Fatal("the fixture is not over the threshold")
+	}
+	if !runner.Start(context.Background(), PromptRequest{
+		Session: opened, Content: []ContentPart{{Type: "text", Text: "hi"}}, RPCID: "rpc-1",
+	}) {
+		t.Fatal("Start reported the session was busy")
+	}
+	waitIdle(t, runner, opened)
+
+	turnStart, prompt, compaction := -1, -1, -1
+	for index, event := range opened.Events() {
+		switch event.Type {
+		case session.EventTurnStart:
+			if turnStart == -1 {
+				turnStart = index
+			}
+		case session.EventUserMessage:
+			if turnStart >= 0 && prompt == -1 {
+				prompt = index
+			}
+		case session.EventCompactionStart:
+			if compaction == -1 {
+				compaction = index
+			}
+		}
+	}
+	if compaction == -1 {
+		t.Fatal("no compaction/start row")
+	}
+	if turnStart == -1 || prompt == -1 {
+		t.Fatalf("turn/start at %d, prompt at %d", turnStart, prompt)
+	}
+	if !(turnStart < prompt && prompt < compaction) {
+		t.Fatalf("turn/start %d, prompt %d, compaction %d: the compaction must follow both",
+			turnStart, prompt, compaction)
+	}
+}

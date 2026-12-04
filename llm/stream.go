@@ -424,6 +424,24 @@ type wireChatToolCall struct {
 	} `json:"function"`
 }
 
+// wireChatUsage is the usage block an OpenAI-compatible endpoint reports.
+//
+// `prompt_tokens` is the aggregate prompt size: it folds both cache buckets in.
+// `prompt_cache_miss_tokens` is the uncached remainder, not a cache write.
+type wireChatUsage struct {
+	PromptTokens      int `json:"prompt_tokens"`
+	CompletionTokens  int `json:"completion_tokens"`
+	TotalTokens       int `json:"total_tokens"`
+	PromptCacheHit    int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMiss   int `json:"prompt_cache_miss_tokens"`
+	CompletionDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+	PromptDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
 type wireChatChunk struct {
 	Model   string `json:"model"`
 	Choices []struct {
@@ -441,22 +459,47 @@ type wireChatChunk struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens      int `json:"prompt_tokens"`
-		CompletionTokens  int `json:"completion_tokens"`
-		TotalTokens       int `json:"total_tokens"`
-		PromptCacheHit    int `json:"prompt_cache_hit_tokens"`
-		PromptCacheMiss   int `json:"prompt_cache_miss_tokens"`
-		CompletionDetails *struct {
-			ReasoningTokens int `json:"reasoning_tokens"`
-		} `json:"completion_tokens_details"`
-		PromptDetails *struct {
-			CachedTokens int `json:"cached_tokens"`
-		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	Usage *wireChatUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// chatUsage maps an OpenAI-compatible usage block onto DSH's disjoint buckets.
+//
+// DSH's contract (packages/llm/llm/src/types.ts, TokenUsage) is explicit: the
+// four counts never overlap, `inputTokens` is the uncached input only, and an
+// adapter whose provider folds cache hits into a prompt total subtracts them
+// out. `prompt_tokens` is exactly such a total, so adding it to the cache
+// buckets double-counted the cached part of every request: a 9,817-token prompt
+// with 8,064 cached tokens was recorded as 17,900 tokens, and the meter fired a
+// compaction at 46% of the window instead of 80%.
+//
+// There is no cache-write bucket in this protocol: `prompt_cache_miss_tokens`
+// is the uncached remainder that `inputTokens` already carries.
+func chatUsage(u *wireChatUsage) Usage {
+	cacheRead := u.PromptCacheHit
+	if cacheRead == 0 && u.PromptDetails != nil {
+		cacheRead = u.PromptDetails.CachedTokens
+	}
+	uncached := u.PromptTokens - cacheRead
+	if uncached < 0 {
+		uncached = 0
+	}
+	usage := Usage{
+		InputTokens:     uncached,
+		OutputTokens:    u.CompletionTokens,
+		TotalTokens:     u.TotalTokens,
+		CacheReadTokens: cacheRead,
+	}
+	if u.CompletionDetails != nil {
+		usage.ReasoningTokens = u.CompletionDetails.ReasoningTokens
+	}
+	if usage.TotalTokens == 0 {
+		usage.TotalTokens = usage.InputTokens + usage.OutputTokens +
+			usage.CacheReadTokens + usage.CacheWriteTokens
+	}
+	return usage
 }
 
 func decodeChatStream(ctx context.Context, body io.Reader, emit func(Chunk) error, supportsFinishReason bool) (bool, error) {
@@ -595,19 +638,7 @@ func (s *chatStreamState) event(payload []byte) error {
 		s.model = parsed.Model
 	}
 	if parsed.Usage != nil {
-		s.usage = Usage{
-			InputTokens:      parsed.Usage.PromptTokens,
-			OutputTokens:     parsed.Usage.CompletionTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-			CacheReadTokens:  parsed.Usage.PromptCacheHit,
-			CacheWriteTokens: parsed.Usage.PromptCacheMiss,
-		}
-		if parsed.Usage.PromptCacheHit == 0 && parsed.Usage.PromptDetails != nil {
-			s.usage.CacheReadTokens = parsed.Usage.PromptDetails.CachedTokens
-		}
-		if parsed.Usage.CompletionDetails != nil {
-			s.usage.ReasoningTokens = parsed.Usage.CompletionDetails.ReasoningTokens
-		}
+		s.usage = chatUsage(parsed.Usage)
 	}
 	for _, choice := range parsed.Choices {
 		reasoning := choice.Delta.ReasoningContent
@@ -784,16 +815,7 @@ func decodeChatJSONAnswer(ctx context.Context, body io.Reader, emit func(Chunk) 
 	if len(parsed.Usage) > 0 {
 		var usage wireChatChunk
 		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"usage":%s}`, parsed.Usage)), &usage); err == nil && usage.Usage != nil {
-			state.usage = Usage{
-				InputTokens:      usage.Usage.PromptTokens,
-				OutputTokens:     usage.Usage.CompletionTokens,
-				TotalTokens:      usage.Usage.TotalTokens,
-				CacheReadTokens:  usage.Usage.PromptCacheHit,
-				CacheWriteTokens: usage.Usage.PromptCacheMiss,
-			}
-			if usage.Usage.CompletionDetails != nil {
-				state.usage.ReasoningTokens = usage.Usage.CompletionDetails.ReasoningTokens
-			}
+			state.usage = chatUsage(usage.Usage)
 		}
 	}
 	return state.finish(state.finishReason)
@@ -1437,14 +1459,26 @@ func (s *responsesStreamState) event(payload []byte) error {
 			s.model = parsed.Model
 		}
 		if parsed.Usage != nil {
+			// The Responses API's `input_tokens` is an aggregate that already
+			// includes the cached prompt, the same way chat's `prompt_tokens` does,
+			// and DSH keeps the buckets disjoint (llm/src/types.ts: TokenUsage).
+			cached := 0
+			if parsed.Usage.InputTokensDetails != nil {
+				cached = parsed.Usage.InputTokensDetails.CachedTokens
+			}
+			uncached := parsed.Usage.InputTokens - cached
+			if uncached < 0 {
+				uncached = 0
+			}
 			s.usage = Usage{
-				InputTokens:     parsed.Usage.InputTokens,
+				InputTokens:     uncached,
 				OutputTokens:    parsed.Usage.OutputTokens,
 				TotalTokens:     parsed.Usage.TotalTokens,
-				ReasoningTokens: 0,
+				CacheReadTokens: cached,
 			}
-			if parsed.Usage.InputTokensDetails != nil {
-				s.usage.CacheReadTokens = parsed.Usage.InputTokensDetails.CachedTokens
+			if s.usage.TotalTokens == 0 {
+				s.usage.TotalTokens = s.usage.InputTokens + s.usage.OutputTokens +
+					s.usage.CacheReadTokens + s.usage.CacheWriteTokens
 			}
 			if parsed.Usage.OutputTokensDetails != nil {
 				s.usage.ReasoningTokens = parsed.Usage.OutputTokensDetails.ReasoningTokens

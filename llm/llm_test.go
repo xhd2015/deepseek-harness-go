@@ -66,9 +66,14 @@ func TestCompleteStreamsTextUsageAndModel(t *testing.T) {
 	if completion.Model != "fake-1" || completion.FinishReason != "stop" {
 		t.Fatalf("completion = %+v", completion)
 	}
-	want := Usage{InputTokens: 7, OutputTokens: 5, TotalTokens: 12, CacheReadTokens: 3, CacheWriteTokens: 4}
+	// prompt_tokens=7 folds the 3 cached tokens in; the buckets are disjoint, so
+	// the uncached input is the 4-token miss and there is no write bucket.
+	want := Usage{InputTokens: 4, OutputTokens: 5, TotalTokens: 12, CacheReadTokens: 3}
 	if completion.Usage != want {
 		t.Fatalf("usage = %+v, want %+v", completion.Usage, want)
+	}
+	if sum := sumUsageBuckets(completion.Usage); sum != completion.Usage.TotalTokens {
+		t.Fatalf("buckets sum to %d, total is %d", sum, completion.Usage.TotalTokens)
 	}
 	if seen.path != "/v1/chat/completions" {
 		t.Fatalf("path = %q", seen.path)
@@ -284,9 +289,14 @@ func TestAnthropicCompleteStreamsTextAndUsage(t *testing.T) {
 	if completion.Model != "deepseek/deepseek-v4.1-flash" || completion.FinishReason != "stop" {
 		t.Fatalf("completion = %+v", completion)
 	}
-	want := Usage{InputTokens: 11, OutputTokens: 2, TotalTokens: 13, CacheReadTokens: 3, CacheWriteTokens: 4}
+	// The four counts are disjoint and the total is their sum (DSH derives it the
+	// same way in llm-deepseek/src/translate.ts).
+	want := Usage{InputTokens: 11, OutputTokens: 2, TotalTokens: 20, CacheReadTokens: 3, CacheWriteTokens: 4}
 	if completion.Usage != want {
 		t.Fatalf("usage = %+v, want %+v", completion.Usage, want)
+	}
+	if sum := sumUsageBuckets(completion.Usage); sum != completion.Usage.TotalTokens {
+		t.Fatalf("buckets sum to %d, total is %d", sum, completion.Usage.TotalTokens)
 	}
 	if seen.path != "/v1/messages" {
 		t.Fatalf("path = %q", seen.path)
@@ -572,4 +582,39 @@ func sseServer(t *testing.T, chunks []string) *httptest.Server {
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+// sumUsageBuckets is the invariant DSH's token meter relies on
+// (llm/src/types.ts: "Counts are DISJOINT"; token-meter sums the four).
+func sumUsageBuckets(usage Usage) int {
+	return usage.InputTokens + usage.OutputTokens + usage.CacheReadTokens + usage.CacheWriteTokens
+}
+
+// TestChatUsageKeepsTheBucketsDisjoint pins the adapter half of that contract.
+// Reporting prompt_tokens as input AND the cache counters beside it double-counts
+// the cached prompt: the meter then compacts at half the window, and every
+// billed-pressure reading is twice the request.
+func TestChatUsageKeepsTheBucketsDisjoint(t *testing.T) {
+	cached := &wireChatUsage{PromptTokens: 9_817, CompletionTokens: 19, TotalTokens: 9_836, PromptCacheHit: 8_064}
+	if got := chatUsage(cached); got != (Usage{
+		InputTokens: 1_753, OutputTokens: 19, TotalTokens: 9_836, CacheReadTokens: 8_064,
+	}) {
+		t.Fatalf("usage = %+v", got)
+	}
+	// The same total arrives as prompt_tokens_details.cached_tokens on routes that
+	// do not report prompt_cache_hit_tokens.
+	withDetails := &wireChatUsage{PromptTokens: 1_000, CompletionTokens: 10, TotalTokens: 1_010}
+	withDetails.PromptDetails = &struct {
+		CachedTokens int `json:"cached_tokens"`
+	}{CachedTokens: 600}
+	if got := chatUsage(withDetails); got.InputTokens != 400 || got.CacheReadTokens != 600 ||
+		sumUsageBuckets(got) != got.TotalTokens {
+		t.Fatalf("usage = %+v", got)
+	}
+	// A route that reports no total gets one derived from the buckets, so the
+	// meter still has a prompt price.
+	noTotal := &wireChatUsage{PromptTokens: 50, CompletionTokens: 5}
+	if got := chatUsage(noTotal); got.TotalTokens != 55 || sumUsageBuckets(got) != 55 {
+		t.Fatalf("usage = %+v", got)
+	}
 }

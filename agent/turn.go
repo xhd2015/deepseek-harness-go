@@ -67,16 +67,19 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 		// batch or an edit), so it opens a turn without appending a user message.
 		started = r.startContinuationTurn
 	}
-	// Pressure is checked before the turn's request is assembled: a session that
-	// no longer fits its window must be shrunk before the model is sent a history
-	// the provider will refuse.
+	// Pressure is checked at the top of the step loop, not here.
 	//
-	// The model-free prune runs first and the result is re-measured, exactly as
-	// DSH orders it: cutting a few oversized tool results usually closes the
-	// excess on its own, and summarizing history to reclaim text that could
-	// simply be trimmed would spend a model call to lose more than it saved.
-	turnNumber := int64(turn)
-	r.compactUnderPressure(ctx, sess, &turnNumber)
+	// DSH opens the turn first and compacts at pre-step (agent-loop/src/agent.ts
+	// appends turn/start before the loop; compaction-basic subscribes to
+	// agent/pre-step), and the order is load-bearing beyond the log: a
+	// compaction row written before turn/start belongs to no turn, and a reader
+	// that groups the transcript by turn drops it — the "Compacted …" card
+	// disappeared on every reload while the events were in the log.
+	//
+	// The model-free prune still runs first and the result is re-measured, in
+	// compactUnderPressure itself: cutting a few oversized tool results usually
+	// closes the excess on its own, and summarizing history to reclaim text that
+	// could simply be trimmed would spend a model call to lose more than it saved.
 	// Steers that outlived their turn are claimed by this turn's first step. The
 	// claim is written before the turn opens so a reader sees the batch as claimed
 	// before the message that carries it. Its messages are committed below, after

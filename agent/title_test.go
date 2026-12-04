@@ -391,14 +391,36 @@ func utf8Valid(s string) bool {
 	return true
 }
 
+// TestTitleInputCapsTheFirstMessage: the cap bounds the request, and a message
+// over it is truncated rather than refused. Refusing left the session with its
+// fallback title and logged a line that read like a failure.
 func TestTitleInputCapsTheFirstMessage(t *testing.T) {
 	ok := []titleHumanMessage{{Seq: 1, Text: "hello"}}
 	if _, err := titleInput(ok); err != nil {
 		t.Fatalf("small input rejected: %v", err)
 	}
-	huge := []titleHumanMessage{{Seq: 1, Text: strings.Repeat("x", titleMaxInputBytes)}}
-	if _, err := titleInput(huge); err == nil {
-		t.Fatal("an oversized first message was accepted")
+	huge := []titleHumanMessage{{Seq: 1, Text: strings.Repeat("x", 10*titleMaxInputBytes)}}
+	input, err := titleInput(huge)
+	if err != nil {
+		t.Fatalf("an oversized first message was refused: %v", err)
+	}
+	if len(input) > titleMaxInputBytes+200 {
+		t.Fatalf("title input is %d bytes, over the %d-byte cap", len(input), titleMaxInputBytes)
+	}
+	if !strings.Contains(input, strings.Repeat("x", 64)) {
+		t.Fatalf("the truncated input kept no message text: %q", input)
+	}
+	// Several oversized messages share the budget instead of the last one winning.
+	many := []titleHumanMessage{
+		{Seq: 1, Text: strings.Repeat("a", 8*titleMaxInputBytes)},
+		{Seq: 2, Text: strings.Repeat("b", 8*titleMaxInputBytes)},
+	}
+	input, err = titleInput(many)
+	if err != nil {
+		t.Fatalf("oversized messages were refused: %v", err)
+	}
+	if !strings.Contains(input, "aaaa") || !strings.Contains(input, "bbbb") {
+		t.Fatalf("a message was dropped from the truncated input: %q", input[:120])
 	}
 }
 

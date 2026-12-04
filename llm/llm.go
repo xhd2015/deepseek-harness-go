@@ -385,7 +385,13 @@ func mergeAnthropicUsage(target *Usage, source *anthropicUsage) {
 	if source.CacheCreationInputTokens != 0 {
 		target.CacheWriteTokens = source.CacheCreationInputTokens
 	}
+	// Anthropic reports the four counts separately and never sends an aggregate,
+	// so the total is their sum — the whole call's prompt plus answer. DSH derives
+	// it the same way (llm-deepseek/src/translate.ts: totalTokens = input +
+	// output + cacheRead + cacheWrite), and the meter's disjoint-bucket sum has to
+	// agree with it.
 	if target.InputTokens != 0 || target.OutputTokens != 0 {
-		target.TotalTokens = target.InputTokens + target.OutputTokens
+		target.TotalTokens = target.InputTokens + target.OutputTokens +
+			target.CacheReadTokens + target.CacheWriteTokens
 	}
 }

@@ -136,8 +136,18 @@ func (s *Session) Compact(input CompactionInput) error {
 	compacted := FoldCompaction(s.Events()).CompactedSeqs
 	seqs := input.ShadowedSeqs
 	if len(seqs) == 0 {
+		bySeq := map[int64]Event{}
+		for _, event := range s.Events() {
+			bySeq[event.Seq] = event
+		}
 		for seq := input.Range.Start; seq <= input.Range.End; seq++ {
 			if compacted[seq] {
+				continue
+			}
+			// The replacement stands for surface nodes only; a bare span also
+			// contains step/start, request/header and tool calls, which DSH never
+			// lists in a replacement (compaction-basic/src/region.ts).
+			if event, ok := bySeq[seq]; !ok || !SurfaceType(event.Type) {
 				continue
 			}
 			seqs = append(seqs, seq)

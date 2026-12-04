@@ -25,40 +25,34 @@ func firstBlock(t *testing.T, message any) map[string]any {
 	return block
 }
 
-// TestAnthropicUnsignedThinkingBecomesText pins the fix for a session that could
-// never send another turn: a reasoning block whose stream was cut before the
-// provider's signature is not replayable as thinking, but it is still content the
-// model wrote, so it travels as text instead of vanishing.
-func TestAnthropicUnsignedThinkingBecomesText(t *testing.T) {
+// TestAnthropicDropsReasoningFromTheRequest pins what the reference sends: a
+// request assembled from 227 assistant messages carried zero thinking blocks
+// (captured from DSH's own gateway for the same session and provider). Reasoning
+// is display-only here, and replaying it re-seeded a degenerate `" "` block into
+// every following step.
+func TestAnthropicDropsReasoningFromTheRequest(t *testing.T) {
 	messages := encodedAnthropicMessages(t, []Message{{
 		Role:    "assistant",
 		Content: "",
 		Blocks:  []ContentBlock{{Type: "reasoning", Text: "half a thought"}},
 	}})
-	if len(messages) != 1 {
-		t.Fatalf("messages = %d, want 1", len(messages))
-	}
-	block := firstBlock(t, messages[0])
-	if block["type"] != "text" || block["text"] != "half a thought" {
-		t.Fatalf("block = %v, want the thinking as text", block)
+	if len(messages) != 0 {
+		t.Fatalf("messages = %d, want none: the reasoning block must not travel", len(messages))
 	}
 }
 
-// TestAnthropicKeepsSignedThinking is the regression guard: a signed block must
-// stay a thinking block so the provider can replay it.
-func TestAnthropicKeepsSignedThinking(t *testing.T) {
+// TestAnthropicDropsSignedReasoning: a signature does not make the block
+// replayable here either — the request carries no thinking blocks at all.
+func TestAnthropicDropsSignedReasoning(t *testing.T) {
 	messages := encodedAnthropicMessages(t, []Message{{
 		Role:   "assistant",
 		Blocks: []ContentBlock{{Type: "reasoning", Text: "a thought", Signature: "sig"}},
 	}})
-	block := firstBlock(t, messages[0])
-	if block["type"] != "thinking" || block["thinking"] != "a thought" || block["signature"] != "sig" {
-		t.Fatalf("block = %v, want a signed thinking block", block)
+	if len(messages) != 0 {
+		t.Fatalf("messages = %d, want none", len(messages))
 	}
 }
 
-// TestAnthropicUnsignedThinkingKeepsFollowingTextOrder makes sure the converted
-// block lands where the thinking was, not after the answer it preceded.
 func TestAnthropicUnsignedThinkingKeepsFollowingTextOrder(t *testing.T) {
 	messages := encodedAnthropicMessages(t, []Message{{
 		Role: "assistant",
@@ -69,14 +63,11 @@ func TestAnthropicUnsignedThinkingKeepsFollowingTextOrder(t *testing.T) {
 	}})
 	entry := messages[0].(map[string]any)
 	blocks := entry["content"].([]any)
-	if len(blocks) != 2 {
-		t.Fatalf("blocks = %d, want 2", len(blocks))
+	if len(blocks) != 1 {
+		t.Fatalf("blocks = %d, want just the answer", len(blocks))
 	}
-	if first := blocks[0].(map[string]any); first["type"] != "text" || first["text"] != "why" {
-		t.Fatalf("first block = %v, want the thinking as text", first)
-	}
-	if second := blocks[1].(map[string]any); second["type"] != "text" || second["text"] != "answer" {
-		t.Fatalf("second block = %v", second)
+	if first := blocks[0].(map[string]any); first["type"] != "text" || first["text"] != "answer" {
+		t.Fatalf("first block = %v, want the answer", first)
 	}
 }
 

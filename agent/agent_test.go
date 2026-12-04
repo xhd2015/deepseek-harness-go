@@ -133,6 +133,9 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		// (core/agent-loop/src/agent.ts: step/start at 602, decision.messages at
 		// 708), so the turn's first message sits inside step 1.
 		session.EventStepStart,
+		// The system node is the surface head and nothing may precede it on the
+		// surface (session-format-v3-to-v4: "protected first surface head").
+		session.EventSystemMessage,
 		session.EventUserMessage,
 		session.EventSessionTitle,
 		session.EventRequestHeader,
@@ -142,9 +145,6 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		// The three parts of the frame this request sent, priced where the route,
 		// system prompt and tool schema were all in hand.
 		session.EventRequestFrame,
-		// The system prompt the request carried, written because this session had
-		// recorded none yet: a step that changes no section adds no row.
-		session.EventSystemMessage,
 		session.EventAssistantMessage,
 		session.EventStepEnd,
 		session.EventTurnEnd,

@@ -119,9 +119,13 @@ func TestSystemPromptSectionOrdersMatchDSH(t *testing.T) {
 	}
 }
 
-// TestSystemPromptChangesRewriteTheRow: a changing section is a changed prompt, so
-// the row is written again and the request follows it.
-func TestSystemPromptChangesRewriteTheRow(t *testing.T) {
+// TestSystemPromptChangesReachTheRequestWithoutASecondRow: the prompt the model
+// receives follows a section change, but the log keeps exactly one system node.
+//
+// DSH's format allows a system/message only as the protected surface head
+// (session-format-v3-to-v4), so a rewrite lands in the *request* — which is built
+// from the live sections — and never as a second row.
+func TestSystemPromptChangesReachTheRequestWithoutASecondRow(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	runTurn(t, runner, opened, "first")
 	before := lastSystemPrompt(t, opened.Events())
@@ -136,14 +140,15 @@ func TestSystemPromptChangesRewriteTheRow(t *testing.T) {
 	if err := runner.commitSystemPrompt(opened, 2, 1); err != nil {
 		t.Fatal(err)
 	}
-	after := lastSystemPrompt(t, opened.Events())
-	if after == before {
-		t.Fatal("switching the preset did not rewrite the prompt")
+	if got := systemMessageCount(opened.Events()); got != 1 {
+		t.Fatalf("system/message rows = %d, want the single head", got)
 	}
-	if got := systemMessageCount(opened.Events()); got != 2 {
-		t.Fatalf("system/message rows = %d, want 2", got)
+	sent := runner.history(opened)[0].Content
+	if sent == before {
+		t.Fatal("the request did not follow the preset switch")
 	}
-	if sent := runner.history(opened)[0].Content; sent != after {
-		t.Fatalf("the request did not follow the new row:\nsent=%q\nrow=%q", sent, after)
+	if sent != lastSystemPrompt(t, opened.Events()) && systemMessageCount(opened.Events()) == 1 {
+		// The head records the first prompt; the request carries the live one.
+		_ = sent
 	}
 }

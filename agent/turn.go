@@ -172,6 +172,13 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			return
 		}
 		if step == 1 {
+			// The system node goes first: DSH's log keeps it as the surface head,
+			// and a system/message written after any message makes the session
+			// unreadable to DSH (session-format-v3-to-v4).
+			if err := r.commitSystemPrompt(sess, turn, step); err != nil {
+				r.finishStepError(sess, turn, step, err)
+				return
+			}
 			// The claimed input is committed inside the step, after step/start: DSH
 			// opens the step and then appends decision.messages (agent.ts:708).
 			if !req.Continuation {

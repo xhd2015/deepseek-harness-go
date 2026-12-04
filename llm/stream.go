@@ -1877,22 +1877,16 @@ func anthropicAssistantBlocks(message Message) []any {
 				out = append(out, map[string]any{"type": "text", "text": block.Text})
 			}
 		case "reasoning":
-			if block.Text == "" {
-				continue
-			}
-			// A thinking block is only replayable with the signature the provider
-			// issued alongside it. A stream cut before that signature (process exit,
-			// a cancel, a dropped connection) leaves text without one; dropping the
-			// block loses the content and can leave the message empty, which the
-			// provider rejects. Send it as text instead, which is what pi-ai does
-			// for an unsigned thinking block.
-			if block.Signature == "" {
-				out = append(out, map[string]any{"type": "text", "text": block.Text})
-				continue
-			}
-			out = append(out, map[string]any{
-				"type": "thinking", "thinking": block.Text, "signature": block.Signature,
-			})
+			// Reasoning is display-only here: the model is not sent its earlier
+			// thinking back.
+			//
+			// DSH's request for this route carries no thinking blocks at all —
+			// captured with 227 assistant messages and zero `thinking` entries —
+			// while sending them back kept replaying the degenerate ones. The
+			// provider answers a history that already contains a `" "` thinking
+			// block with another `" "`, so a single junk block used to seed runs of
+			// empty thinking (steps 165-171, 187-190 in one session).
+			continue
 		case "tool-call":
 			var input any = map[string]any{}
 			if block.Arguments != "" && json.Valid([]byte(block.Arguments)) {
@@ -1957,7 +1951,10 @@ func encodeAnthropicRequest(req Request) []byte {
 		if budget < anthropicMinAnswerTokens {
 			budget = anthropicMinAnswerTokens
 		}
-		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		// `display: summarized` is what DSH sends for a route that returns a
+		// summarized trace: the client shows a summary and the model is not asked
+		// to reproduce the full trace.
+		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget, "display": "summarized"}
 	} else if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}

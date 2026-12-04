@@ -794,7 +794,9 @@ func estimateChars(text string) int64 {
 // for it would hide that cost inside the conversation's part.
 func (r *Runner) logRequestFrame(sess *session.Session, route modelconfig.Route) error {
 	surface, system, tools := r.requestFrameBreakdown(sess)
-	_, err := sess.Append(session.EventRequestFrame, map[string]any{
+	// A dsh-go-only row: an ignorable marker keeps the pricing data for this
+	// implementation while a DSH reader skips what it does not know.
+	_, err := sess.AppendIgnorable(session.EventRequestFrame, map[string]any{
 		"provider": route.Provider,
 		"model":    route.Model,
 		"surface":  surface,

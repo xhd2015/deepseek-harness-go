@@ -298,12 +298,13 @@ func (r *Runner) toolImages(blocks []transcriptBlock) []llm.Image {
 // A preset that names its own prompt replaces the default text entirely; a preset
 // that only narrows the tools keeps it, because the tool list is what changed.
 func (r *Runner) systemPromptFor(sess *session.Session) string {
-	// A committed system/message wins: it is what the model was last told, and the
-	// log is the record of that. Recomputing here would let the request and the
-	// record disagree whenever a section changed without a new row being written.
-	if committed, ok := committedSystemPrompt(sess); ok {
-		return committed
-	}
+	// The request carries the live prompt, not the recorded one.
+	//
+	// The log keeps a single system node at the surface head (DSH's format allows
+	// no second one), so a section that changes after it cannot rewrite that row.
+	// Reading the row here would freeze the session on the prompt it was created
+	// under — a preset switch, a new skill or a changed profile would never reach
+	// the model. DSH builds the system field per request the same way.
 	return renderPromptSections(r.promptSectionsFor(sess))
 }
 
@@ -356,6 +357,14 @@ func committedSystemPrompt(sess *session.Session) (string, bool) {
 // force, the way DSH's assembly.systemUpdates() does: a step that changed no
 // section adds no row.
 func (r *Runner) commitSystemPrompt(sess *session.Session, turn, step int) error {
+	// One system node, at the surface head — DSH's format allows exactly that
+	// (session-format-v3-to-v4: "system/message requires a protected first surface
+	// head"), and a session whose head is a user message is unreadable there.
+	// The request's system prompt is computed at request time either way, so a
+	// later change needs no row.
+	if len(sess.Surface()) > 0 {
+		return nil
+	}
 	rendered := renderPromptSections(r.promptSectionsFor(sess))
 	if committed, ok := committedSystemPrompt(sess); ok && committed == rendered {
 		return nil
@@ -365,6 +374,8 @@ func (r *Runner) commitSystemPrompt(sess *session.Session, turn, step int) error
 		"step": step,
 		"message": map[string]any{
 			"role":    "system",
+			// DSH's v4 reader requires an id on every system message row.
+			"id":      session.NewID(),
 			"content": []map[string]any{{"type": "text", "text": rendered}},
 			"source":  map[string]any{"kind": "system-prompt"},
 		},

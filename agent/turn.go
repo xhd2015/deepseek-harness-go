@@ -130,9 +130,6 @@ func (r *Runner) startContinuationTurn(sess *session.Session, _ PromptRequest, t
 	if _, err := sess.Append(session.EventTurnStart, map[string]any{"turn": turn}); err != nil {
 		return err
 	}
-	if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": 1}); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -166,10 +163,19 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 				route, client = next, nextClient
 			}
 			r.appendPendingNotices(sess)
-			if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": step}); err != nil {
-				r.finishStepError(sess, turn, step, err)
-				return
-			}
+		}
+		// step/start follows the pre-step compaction, for the opening step too.
+		//
+		// DSH compacts inside the pre-step hook and appends step/start after it
+		// (agent-loop/src/agent.ts: preStep at 586, step/start at 602), so a
+		// compaction checkpoint is a turn-level node: it sits after the message
+		// that opened the turn and before the step. A checkpoint written after
+		// step/start is a step-level node instead, and the transcript — which
+		// groups by turn — drops it along with the "Compacted …" card, even
+		// though both events are in the log and served by the page API.
+		if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": step}); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
 		}
 		// The request header records the route and the assembled tool schemas a
 		// committed request actually used; consumers fold it into lastUsed.

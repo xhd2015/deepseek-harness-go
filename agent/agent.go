@@ -577,9 +577,9 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int, t
 	if err := r.ensureTitle(sess, text, message.Seq); err != nil {
 		r.logf("session %s: title: %v", sess.ID(), err)
 	}
-	if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": 1}); err != nil {
-		return err
-	}
+	// step/start belongs to the step loop, not here: it has to follow the opening
+	// step's pre-step compaction so a checkpoint is a turn-level node
+	// (agent/turn.go drive()).
 	return nil
 }
 

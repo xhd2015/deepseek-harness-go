@@ -153,7 +153,7 @@ func TestCompactionLandsInsideTheTurn(t *testing.T) {
 	}
 	waitIdle(t, runner, opened)
 
-	turnStart, prompt, compaction := -1, -1, -1
+	turnStart, prompt, compaction, stepStart := -1, -1, -1, -1
 	for index, event := range opened.Events() {
 		switch event.Type {
 		case session.EventTurnStart:
@@ -168,16 +168,20 @@ func TestCompactionLandsInsideTheTurn(t *testing.T) {
 			if compaction == -1 {
 				compaction = index
 			}
+		case session.EventStepStart:
+			if turnStart >= 0 && stepStart == -1 {
+				stepStart = index
+			}
 		}
 	}
 	if compaction == -1 {
 		t.Fatal("no compaction/start row")
 	}
-	if turnStart == -1 || prompt == -1 {
-		t.Fatalf("turn/start at %d, prompt at %d", turnStart, prompt)
+	if turnStart == -1 || prompt == -1 || stepStart == -1 {
+		t.Fatalf("turn/start %d, prompt %d, step/start %d", turnStart, prompt, stepStart)
 	}
-	if !(turnStart < prompt && prompt < compaction) {
-		t.Fatalf("turn/start %d, prompt %d, compaction %d: the compaction must follow both",
-			turnStart, prompt, compaction)
+	if !(turnStart < prompt && prompt < compaction && compaction < stepStart) {
+		t.Fatalf("turn/start %d, prompt %d, compaction %d, step/start %d: the checkpoint must be a turn-level node",
+			turnStart, prompt, compaction, stepStart)
 	}
 }

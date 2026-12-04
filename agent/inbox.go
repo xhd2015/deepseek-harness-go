@@ -124,9 +124,14 @@ func (r *Runner) returnClaims(sess *session.Session) error {
 	for _, message := range append(append([]session.InboxMessage(nil), state.NextTurn...), state.NextStep...) {
 		queued[message.ID] = true
 	}
+	// A claim whose message is already on the surface is finished, not lost: the
+	// turn opened and committed it before the step that would have settled the
+	// claim. Putting it back would run the same prompt again, so the model reads
+	// it twice after a pause and resume.
+	committed := committedUserIDs(sess.Events())
 	inserted := make([]session.InboxMessage, 0, len(state.Pending))
 	for _, message := range state.Pending {
-		if !queued[message.ID] {
+		if !queued[message.ID] && !committed[message.ID] {
 			inserted = append(inserted, message)
 		}
 	}
@@ -151,9 +156,10 @@ func (r *Runner) restoreInterruptedClaims(sess *session.Session) error {
 	for _, message := range append(append([]session.InboxMessage(nil), state.NextTurn...), state.NextStep...) {
 		queued[message.ID] = true
 	}
+	committed := committedUserIDs(sess.Events())
 	inserted := make([]session.InboxMessage, 0, len(state.Interrupted))
 	for _, message := range state.Interrupted {
-		if !queued[message.ID] {
+		if !queued[message.ID] && !committed[message.ID] {
 			inserted = append(inserted, message)
 		}
 	}
@@ -382,4 +388,26 @@ func locateQueuedMessage(state session.InboxState, itemID string) (target string
 		}
 	}
 	return "", 0, session.InboxMessage{}, false
+}
+
+// committedUserIDs names the user messages already on the surface.
+//
+// A queue row and the transcript row it becomes share one id, which is what lets
+// a claim be settled by looking at what the log actually holds rather than by
+// waiting for a later marker: a message appended before the step opened is
+// delivered, even if the turn stopped right there.
+func committedUserIDs(events []session.Event) map[string]bool {
+	ids := map[string]bool{}
+	for _, event := range events {
+		if event.Type != session.EventUserMessage {
+			continue
+		}
+		var stored struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(event.Data, &stored) == nil && stored.ID != "" {
+			ids[stored.ID] = true
+		}
+	}
+	return ids
 }

@@ -27,6 +27,7 @@ const (
 	orderToolBash          = 1000
 	orderToolRead          = 1100
 	orderToolWrite         = 1200
+	orderToolApplyPatch    = 1350
 	orderToolJobs          = 1600
 	orderToolWebSearch     = 2000
 	orderToolWebFetch      = 2100
@@ -69,6 +70,11 @@ func (r *Runner) promptSectionsFor(sess *session.Session) []promptSection {
 			Name:  "tool-write",
 			Order: orderToolWrite,
 			Text:  "Under workspace-write, file modifications must stay inside the session workspace.",
+		},
+		promptSection{
+			Name:  "tool-apply-patch",
+			Order: orderToolApplyPatch,
+			Text:  applyPatchGuidance,
 		},
 		promptSection{
 			Name:  "tool-jobs",

@@ -392,6 +392,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"file_path", "old_string", "new_string"},
 			},
 		},
+		applyPatchDefinition(),
 		{
 			Name:        "glob",
 			Description: "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result is sampled across top-level entries and reports where the complete list was saved.",
@@ -547,6 +548,10 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 	case "edit":
 		text, failed := e.edit(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}
+	case applyPatchToolName:
+		text, outcome := e.applyPatch(ctx, inv, args)
+		outcome.Text = text
+		return outcome
 	case "glob":
 		text, failed := e.glob(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}

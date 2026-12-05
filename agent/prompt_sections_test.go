@@ -104,6 +104,7 @@ func TestSystemPromptSectionOrdersMatchDSH(t *testing.T) {
 		"tool-bash":        1000,
 		"tool-read":        1100,
 		"tool-write":       1200,
+		"tool-apply-patch": 1350,
 		"tool-jobs":        1600,
 		"tool-web-search":  2000,
 	}

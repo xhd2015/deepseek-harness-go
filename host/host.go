@@ -11,6 +11,7 @@ package host
 
 import (
 	"fmt"
+	"github.com/xhd2015/deepseek-harness-go/schedule"
 	"io"
 	"net"
 	"net/http"
@@ -203,6 +204,12 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
+	scheduleStore, err := schedule.Open(filepath.Join(opts.DataDir, "storages"))
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
+	scheduleService := schedule.NewService(scheduleStore)
 	drafts, err := api.OpenDrafts(filepath.Join(opts.DataDir, "storages"))
 	if err != nil {
 		_ = store.Close()
@@ -235,7 +242,10 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		// refusing to compact because a summary call failed would leave a session
 		// over its window and unable to run at all.
 		Compaction: &agent.CompactionConfig{ContextWindowTokens: compactionWindow(catalog)},
-		Skills:     loadSkillsFor(opts, logf),
+		// Scheduled tasks live in the Host's storages directory; the runner only
+		// needs the service to answer the four tools.
+		Schedule: scheduleService,
+		Skills:   loadSkillsFor(opts, logf),
 		// The catalog is per project, so it is re-resolved for a session whose cwd
 		// differs from the boot directory. Boot-time resolution alone would give a
 		// session the skills of whatever directory the server happened to start in.

@@ -31,16 +31,16 @@ func ruleError(field, message string, args ...any) error {
 
 // RRule is one parsed recurrence.
 type RRule struct {
-	Freq     string
-	Interval int
-	Count    int
-	Until    *time.Time
-	WKST     time.Weekday
-	BySecond []int
-	ByMinute []int
-	ByHour   []int
-	ByDay    []byDay
-	ByMonth  []int
+	Freq       string
+	Interval   int
+	Count      int
+	Until      *time.Time
+	WKST       time.Weekday
+	BySecond   []int
+	ByMinute   []int
+	ByHour     []int
+	ByDay      []byDay
+	ByMonth    []int
 	ByMonthDay []int
 	ByYearDay  []int
 	ByWeekNo   []int
@@ -70,10 +70,10 @@ var rruleWeekdays = map[string]time.Weekday{
 }
 
 const (
-	maxRRuleCount     = 1000
+	maxRRuleCount       = 1000
 	maxPeriodCandidates = 10080
-	maxSetPositions   = 31
-	minRRuleYear      = 100
+	maxSetPositions     = 31
+	minRRuleYear        = 100
 )
 
 // ParseRRULE reads DSH's two-line RRULE input.
@@ -457,9 +457,9 @@ func selectSetPositions(candidates []time.Time, positions []int) []time.Time {
 func (r *RRule) periodCandidates(period int) []time.Time {
 	switch r.Freq {
 	case "MINUTELY":
-		return r.stepCandidates(r.StartWall.Add(time.Duration(period*r.Interval)*time.Minute))
+		return r.stepCandidates(r.StartWall.Add(time.Duration(period*r.Interval) * time.Minute))
 	case "HOURLY":
-		return r.stepCandidates(r.StartWall.Add(time.Duration(period*r.Interval)*time.Hour))
+		return r.stepCandidates(r.StartWall.Add(time.Duration(period*r.Interval) * time.Hour))
 	case "DAILY":
 		return r.stepCandidates(r.StartWall.AddDate(0, 0, period*r.Interval))
 	case "WEEKLY":

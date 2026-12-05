@@ -272,10 +272,10 @@ func trimWhitespace(value string, leading bool) string {
 }
 
 var (
-	patchDashPunct = regexp.MustCompile("[\u2010-\u2015\u2212]")
-	patchQuotePunct = regexp.MustCompile("[\u2018-\u201B]")
+	patchDashPunct   = regexp.MustCompile("[\u2010-\u2015\u2212]")
+	patchQuotePunct  = regexp.MustCompile("[\u2018-\u201B]")
 	patchDQoutePunct = regexp.MustCompile("[\u201C-\u201F]")
-	patchSpacePunct = regexp.MustCompile("[\u00A0\u2002-\u200A\u202F\u205F\u3000]")
+	patchSpacePunct  = regexp.MustCompile("[\u00A0\u2002-\u200A\u202F\u205F\u3000]")
 )
 
 func normalizePunctuation(value string) string {

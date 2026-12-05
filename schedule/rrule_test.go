@@ -69,20 +69,20 @@ func TestRRuleSkipsNonexistentLocalTime(t *testing.T) {
 // TestRRuleRejects pins the documented subset; every case must name its field.
 func TestRRuleRejects(t *testing.T) {
 	cases := map[string]string{
-		"one line":            "RRULE:FREQ=DAILY",
-		"floating start":      "DTSTART:20260101T090000\nRRULE:FREQ=DAILY",
-		"numeric offset":      "DTSTART:20260101T090000+0800\nRRULE:FREQ=DAILY",
-		"date only":           "DTSTART:20260101\nRRULE:FREQ=DAILY",
-		"count and until":     "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;COUNT=2;UNTIL=20260105T000000Z",
-		"until without z":     "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;UNTIL=20260105T000000",
-		"secondly":            "DTSTART:20260101T090000Z\nRRULE:FREQ=SECONDLY",
-		"two bysecond":        "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYSECOND=0,30",
-		"bysetpos alone":      "DTSTART:20260101T090000Z\nRRULE:FREQ=MONTHLY;BYSETPOS=1",
-		"monthday on daily":   "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYMONTHDAY=1",
+		"one line":             "RRULE:FREQ=DAILY",
+		"floating start":       "DTSTART:20260101T090000\nRRULE:FREQ=DAILY",
+		"numeric offset":       "DTSTART:20260101T090000+0800\nRRULE:FREQ=DAILY",
+		"date only":            "DTSTART:20260101\nRRULE:FREQ=DAILY",
+		"count and until":      "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;COUNT=2;UNTIL=20260105T000000Z",
+		"until without z":      "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;UNTIL=20260105T000000",
+		"secondly":             "DTSTART:20260101T090000Z\nRRULE:FREQ=SECONDLY",
+		"two bysecond":         "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYSECOND=0,30",
+		"bysetpos alone":       "DTSTART:20260101T090000Z\nRRULE:FREQ=MONTHLY;BYSETPOS=1",
+		"monthday on daily":    "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYMONTHDAY=1",
 		"ordinal byday weekly": "DTSTART:20260101T090000Z\nRRULE:FREQ=WEEKLY;BYDAY=1MO",
-		"unknown part":        "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYEASTER=1",
-		"count zero":          "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;COUNT=0",
-		"ancient year":        "DTSTART:00990101T090000Z\nRRULE:FREQ=DAILY",
+		"unknown part":         "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;BYEASTER=1",
+		"count zero":           "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY;COUNT=0",
+		"ancient year":         "DTSTART:00990101T090000Z\nRRULE:FREQ=DAILY",
 	}
 	for name, text := range cases {
 		if _, err := ParseRRULE(text); err == nil {

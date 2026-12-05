@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
+	"github.com/xhd2015/deepseek-harness-go/schedule"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -76,6 +77,7 @@ type ToolExecutor struct {
 	enabled     bool
 	initErr     error
 	observed    observationStore
+	schedule    *schedule.Service
 	jobs        *jobManager
 	// skills is the catalog this executor can load by name. It is resolved once
 	// per executor so a load does not walk the directories again.
@@ -171,7 +173,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 	if !e.Enabled() {
 		return nil
 	}
-	return []llm.ToolDef{
+	definitions := []llm.ToolDef{
 		{
 			Name: "bash",
 			Description: "Execute a bash command (`bash -c`) and return its stdout/stderr. " +
@@ -512,6 +514,17 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 			},
 		},
 	}
+	return append(definitions, e.scheduleTools()...)
+}
+
+// scheduleDefinitions are appended only when the host installed a schedule
+// service, the way DSH mounts the four tools with the composition that enables
+// them.
+func (e *ToolExecutor) scheduleTools() []llm.ToolDef {
+	if e == nil || e.schedule == nil {
+		return nil
+	}
+	return scheduleDefinitions()
 }
 
 // Execute runs one tool call and returns model-facing text plus whether the
@@ -555,6 +568,22 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 	case "glob":
 		text, failed := e.glob(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}
+	case scheduleCreateToolName:
+		text, outcome := e.scheduleCreate(ctx, inv, args)
+		outcome.Text = text
+		return outcome
+	case scheduleListToolName:
+		text, outcome := e.scheduleList(args)
+		outcome.Text = text
+		return outcome
+	case scheduleViewToolName:
+		text, outcome := e.scheduleView(args)
+		outcome.Text = text
+		return outcome
+	case scheduleEditToolName:
+		text, outcome := e.scheduleEdit(args)
+		outcome.Text = text
+		return outcome
 	case "grep":
 		text, failed := e.grep(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}

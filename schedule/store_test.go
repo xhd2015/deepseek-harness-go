@@ -60,7 +60,10 @@ func TestGoldenStoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	var envelope struct {
-		Unit   struct{ Name string; Version int }
+		Unit struct {
+			Name    string
+			Version int
+		}
 		Global any
 		Tables map[string]map[string]json.RawMessage
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
+	"github.com/xhd2015/deepseek-harness-go/schedule"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -74,6 +75,9 @@ type Config struct {
 	// Compaction configures the pressure-driven compaction of long sessions. Nil
 	// leaves it off, which is what a caller that manages its own window wants.
 	Compaction *CompactionConfig
+	// Schedule is the Host's scheduled-task service. Nil leaves the four schedule
+	// tools unregistered, the way a composition that mounts no service offers none.
+	Schedule *schedule.Service
 	// Store opens a session by id for work that has no handle in hand, such as a
 	// manual compaction request. Nil disables the manual path.
 	Store *session.Store
@@ -202,6 +206,7 @@ func New(cfg Config) *Runner {
 		}
 		return runner.requestApproval(inv.Session, requested, effective, inv, command)
 	}
+	tools.SetSchedule(cfg.Schedule)
 	tools.SetDSHHome(cfg.DSHHome)
 	// Skills are resolved once per runner: a load must not walk the directories
 	// again on every tool call, and a catalog that changes mid-session would make

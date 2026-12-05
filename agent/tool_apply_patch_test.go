@@ -66,22 +66,44 @@ func TestApplyPatchCommitsEveryOperation(t *testing.T) {
 	if !ok {
 		t.Fatalf("meta = %T", outcome.Meta)
 	}
-	if meta["stopped"] != false {
-		t.Fatalf("stopped = %v", meta["stopped"])
+	if meta["phase"] != "commit" || meta["cancelled"] != false {
+		t.Fatalf("meta = %v", meta)
 	}
-	diffs, _ := meta["diffs"].([]any)
-	// Only the update produces a diff: a creation stores none, and a deletion is
-	// reported as removed text.
-	paths := make([]string, 0, len(diffs))
-	for _, raw := range diffs {
-		diff, _ := raw.(map[string]any)
-		paths = append(paths, diff["path"].(string))
+	operations, _ := meta["operations"].([]any)
+	if len(operations) != 3 {
+		t.Fatalf("operations = %v", meta["operations"])
+	}
+	// Every completed operation carries path/before/after, and a move records
+	// both endpoints so its destination is part of the value.
+	var move map[string]any
+	var paths []string
+	for _, raw := range operations {
+		operation, _ := raw.(map[string]any)
+		if operation["kind"] == "move" {
+			move = operation
+		}
+		for _, change := range operation["changes"].([]any) {
+			entry, _ := change.(map[string]any)
+			paths = append(paths, entry["path"].(string))
+			if _, ok := entry["before"]; !ok {
+				t.Fatalf("change without before: %v", entry)
+			}
+		}
 	}
 	joined := strings.Join(paths, ",")
-	// A move removes its source (a deletion diff) and creates its destination
-	// (a creation stores none), so the reported diffs name the source.
-	if !strings.Contains(joined, filepath.Join(root, "b.txt")) || !strings.Contains(joined, filepath.Join(root, "d.txt")) {
-		t.Fatalf("diff paths = %v", paths)
+	if !strings.Contains(joined, filepath.Join(root, "c.txt")) || !strings.Contains(joined, filepath.Join(root, "b.txt")) {
+		t.Fatalf("change paths = %v", paths)
+	}
+	if move == nil {
+		t.Fatalf("no move operation: %v", operations)
+	}
+	changes := move["changes"].([]any)
+	if len(changes) != 2 {
+		t.Fatalf("move changes = %v", changes)
+	}
+	destination, _ := changes[1].(map[string]any)
+	if destination["path"] != filepath.Join(root, "c.txt") || destination["before"] != nil {
+		t.Fatalf("move destination = %v", destination)
 	}
 }
 
@@ -182,5 +204,71 @@ func TestApplyPatchSchemaAndPresets(t *testing.T) {
 	}
 	if names("minimal")[applyPatchToolName] {
 		t.Fatal("minimal must not offer apply_patch")
+	}
+}
+
+// TestApplyPatchRefusalWording: DSH's preflight messages are part of the tool's
+// contract, so the missing source names the verb and the path, not an internal
+// sentence.
+func TestApplyPatchRefusalWording(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	patch := "*** Begin Patch\n*** Update File: nope.txt\n-x\n+y\n*** End Patch"
+	text, outcome := applyPatchOutcome(t, executor, root, patch)
+	if !outcome.IsError {
+		t.Fatalf("patch succeeded: %s", text)
+	}
+	want := "only one"
+	_ = want
+	if !strings.Contains(text, "cannot edit ") || !strings.Contains(text, "not found") {
+		t.Fatalf("text = %q", text)
+	}
+	if !strings.Contains(text, filepath.Join(root, "nope.txt")) {
+		t.Fatalf("text = %q, want the path", text)
+	}
+	// A hunk that does not match names the patch line and the first old line.
+	writeTestFile(t, filepath.Join(root, "file.txt"), "alpha\n")
+	mismatch := "*** Begin Patch\n*** Update File: file.txt\n-missing\n+new\n*** End Patch"
+	text, outcome = applyPatchOutcome(t, executor, root, mismatch)
+	if !outcome.IsError || !strings.Contains(text, "cannot patch ") || !strings.Contains(text, "does not match") {
+		t.Fatalf("mismatch = %q", text)
+	}
+}
+
+// TestApplyPatchAddOverwrites: without an observation policy DSH's add has no
+// create-if-absent guard, so adding over an existing file replaces it.
+func TestApplyPatchAddOverwrites(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	writeTestFile(t, filepath.Join(root, "existing.txt"), "old\n")
+	patch := "*** Begin Patch\n*** Add File: existing.txt\n+new\n*** End Patch"
+	text, outcome := applyPatchOutcome(t, executor, root, patch)
+	if outcome.IsError {
+		t.Fatalf("add over an existing file was refused: %s", text)
+	}
+	if got := readFileForTest(t, filepath.Join(root, "existing.txt")); got != "new\n" {
+		t.Fatalf("content = %q", got)
+	}
+}
+
+// TestApplyPatchDisplayKeepsTheWorkspaceSpelling: a workspace reached through a
+// symlink is reported as the caller spelled it, the way DSH's displayPath is.
+func TestApplyPatchDisplayKeepsTheWorkspaceSpelling(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	writeTestFile(t, filepath.Join(real, "a.txt"), "old\n")
+	executor := NewToolExecutor(link)
+	patch := "*** Begin Patch\n*** Update File: a.txt\n-old\n+new\n*** End Patch"
+	text, outcome := applyPatchOutcome(t, executor, link, patch)
+	if outcome.IsError {
+		t.Fatalf("patch failed: %s", text)
+	}
+	if !strings.Contains(text, filepath.Join(link, "a.txt")) {
+		t.Fatalf("text = %q, want the %s spelling", text, link)
 	}
 }

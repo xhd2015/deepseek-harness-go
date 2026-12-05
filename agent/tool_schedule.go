@@ -229,14 +229,15 @@ func encodeScheduleTask(task schedule.Task) string {
 // scheduleTaskValue is one task's tool-facing shape.
 func scheduleTaskValue(task schedule.Task) map[string]any {
 	value := map[string]any{
-		"id":          task.Record.ID,
-		"kind":        task.Record.Kind,
-		"title":       task.Record.Title,
-		"prompt":      task.Record.Prompt,
-		"rrule":       task.Record.RRULE,
-		"scheduledAt": task.Record.At,
-		"status":      string(task.Status),
-		"updatedAt":   task.UpdatedAt,
+		"id":               task.Record.ID,
+		"kind":             task.Record.Kind,
+		"title":            task.Record.Title,
+		"prompt":           task.Record.Prompt,
+		"rrule":            task.Record.RRULE,
+		"scheduledAt":      task.Record.At,
+		"scheduledAtLocal": task.LocalScheduledAt(),
+		"status":           string(task.Status),
+		"updatedAt":        task.UpdatedAt,
 	}
 	if task.Target != nil {
 		target := map[string]any{"kind": string(task.Target.Kind)}

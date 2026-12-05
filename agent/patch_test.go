@@ -51,10 +51,10 @@ func TestParsePatchOperations(t *testing.T) {
 // TestParsePatchRejects pins the syntax failures, including the line number.
 func TestParsePatchRejects(t *testing.T) {
 	cases := map[string]string{
-		"no begin":       "hello\n*** End Patch",
-		"no end":         "*** Begin Patch\n*** Add File: a.txt\n+x",
-		"empty update":   "*** Begin Patch\n*** Update File: a.txt\n*** End Patch",
-		"bad body":       "*** Begin Patch\n*** Add File: a.txt\nx\n*** End Patch",
+		"no begin":     "hello\n*** End Patch",
+		"no end":       "*** Begin Patch\n*** Add File: a.txt\n+x",
+		"empty update": "*** Begin Patch\n*** Update File: a.txt\n*** End Patch",
+		"bad body":     "*** Begin Patch\n*** Add File: a.txt\nx\n*** End Patch",
 	}
 	for name, patch := range cases {
 		if _, err := parsePatch(patch); err == nil {

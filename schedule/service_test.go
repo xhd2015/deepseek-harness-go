@@ -173,7 +173,7 @@ func TestScheduleDueAndDelivery(t *testing.T) {
 	if got := service.Due(testNow.Add(-time.Hour)); len(got) != 0 {
 		t.Fatalf("early due = %+v", got)
 	}
-	receipt := Delivery{
+	receipt := HistoryRecord{
 		ScheduledAt: task.Record.At, DeliveredAt: FormatTime(testNow),
 		MessageID: "m1", TargetSessionID: "session-actor", Prompt: "do it",
 	}

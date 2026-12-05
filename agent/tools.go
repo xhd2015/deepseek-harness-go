@@ -659,11 +659,13 @@ func canonicalDir(raw string) (string, error) {
 // the lexical display path used in model-facing error messages. DSH reports
 // the path as the caller spelled it (made absolute), not as the symlink target.
 func (e *ToolExecutor) resolvePath(inv ToolInvocation, raw string, allowMissing bool) (string, string, error) {
-	base, err := e.baseDir(inv)
-	if err != nil {
+	if _, err := e.baseDir(inv); err != nil {
 		return "", filepath.ToSlash(raw), err
 	}
-	display := lexicalDisplayPath(base, raw)
+	// The display path is the caller's spelling rooted at the workspace, never a
+	// realpath: DSH's localDisplayPath keeps symlinked ancestors as written, so a
+	// workspace under /tmp stays /tmp rather than /private/tmp.
+	display := lexicalDisplayPath(e.displayBase(inv), raw)
 	candidate := display
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
@@ -683,9 +685,25 @@ func (e *ToolExecutor) resolvePath(inv ToolInvocation, raw string, allowMissing 
 func lexicalDisplayPath(base, raw string) string {
 	candidate := raw
 	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(base, candidate)
+		candidate = base + string(filepath.Separator) + raw
 	}
-	return filepath.ToSlash(filepath.Clean(candidate))
+	if strings.Contains(candidate, "..") {
+		candidate = filepath.Clean(candidate)
+	}
+	return filepath.ToSlash(candidate)
+}
+
+// displayBase is the workspace spelling a caller sees: the configured cwd as
+// written, not its realpath.
+func (e *ToolExecutor) displayBase(inv ToolInvocation) string {
+	raw := strings.TrimSpace(inv.Cwd)
+	if raw == "" {
+		raw = e.root
+	}
+	if absolute, err := filepath.Abs(raw); err == nil {
+		return absolute
+	}
+	return raw
 }
 
 // pathErrorText reduces an OS path error to the stable wording DSH exposes.

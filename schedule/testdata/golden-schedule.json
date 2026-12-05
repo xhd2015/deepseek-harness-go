@@ -1,36 +1,50 @@
 {
-  "unit": { "name": "schedule", "version": 2 },
+  "unit": {
+    "name": "schedule",
+    "version": 2
+  },
   "global": null,
-  "tables": { "tasks": {
-    "schedule-8fc67374-8390-4ab8-a143-ade884ced008": {
-      "record": {
-        "id": "schedule-8fc67374-8390-4ab8-a143-ade884ced008",
-        "kind": "rrule",
-        "title": "Observation task",
-        "prompt": "Check the deployment every ten minutes.",
-        "rrule": "DTSTART;TZID=Asia/Shanghai:20261202T1340\nRRULE:FREQ=MINUTELY;INTERVAL=30",
-        "scheduledAt": "2026-12-02T08:30:00.000Z"
-      },
-      "target": { "kind": "session", "sessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a" },
-      "status": "ended",
-      "involvedSessionIds": ["session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a"],
-      "createdAt": "2026-12-02T05:28:51.537Z",
-      "updatedAt": "2026-12-02T08:30:00.049Z",
-      "lastDelivery": {
-        "scheduledAt": "2026-12-02T08:30:00.000Z",
-        "deliveredAt": "2026-12-02T08:30:00.049Z",
-        "messageId": "d2810df8-cca9-4030-b27a-ab3b7f6cb0d6",
-        "targetSessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a"
-      },
-      "deliveryHistory": { "records": [
-        {
-          "scheduledAt": "2026-12-02T05:40:00.000Z",
-          "deliveredAt": "2026-12-02T05:40:00.215Z",
-          "messageId": "b7f638d7-b684-4d7e-b785-1dbd0e4fb362",
-          "targetSessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a",
-          "prompt": "Check the deployment every ten minutes."
+  "tables": {
+    "tasks": {
+      "schedule-8fc67374-8390-4ab8-a143-ade884ced008": {
+        "record": {
+          "id": "schedule-8fc67374-8390-4ab8-a143-ade884ced008",
+          "kind": "rrule",
+          "title": "Observation task",
+          "prompt": "Check the deployment every ten minutes.",
+          "rrule": "DTSTART;TZID=Asia/Shanghai:20261202T134000\nRRULE:FREQ=MINUTELY;INTERVAL=30",
+          "scheduledAt": "2026-12-02T08:30:00.000Z"
+        },
+        "target": {
+          "kind": "session",
+          "sessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a"
+        },
+        "status": "ended",
+        "involvedSessionIds": [
+          "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a"
+        ],
+        "createdAt": "2026-12-02T05:28:51.537Z",
+        "updatedAt": "2026-12-02T08:30:00.049Z",
+        "lastDelivery": {
+          "scheduledAt": "2026-12-02T08:30:00.000Z",
+          "deliveredAt": "2026-12-02T08:30:00.049Z",
+          "messageId": "d2810df8-cca9-4030-b27a-ab3b7f6cb0d6",
+          "targetSessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a"
+        },
+        "deliveryHistory": {
+          "records": [
+            {
+              "scheduledAt": "2026-12-02T05:40:00.000Z",
+              "deliveredAt": "2026-12-02T05:40:00.215Z",
+              "messageId": "b7f638d7-b684-4d7e-b785-1dbd0e4fb362",
+              "targetSessionId": "session-b3a4345d-ec0f-419c-a9cb-aa5438a9775a",
+              "prompt": "Check the deployment every ten minutes."
+            }
+          ],
+          "earlierRecordsUnavailable": false,
+          "earlierRecordsPruned": false
         }
-      ] }
+      }
     }
-  } }
+  }
 }

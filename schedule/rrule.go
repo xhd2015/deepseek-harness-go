@@ -133,10 +133,8 @@ func parseDTStart(line string) (time.Time, *time.Location, error) {
 	if utc {
 		value = strings.TrimSuffix(value, "Z")
 	}
+	// DSH requires the full YYYYMMDDTHHMMSS form: a truncated HHMM is rejected.
 	layout := "20060102T150405"
-	if len(value) == len("20060102T1504") {
-		layout = "20060102T1504"
-	}
 	if len(value) != len(layout) || !strings.Contains(value, "T") {
 		return time.Time{}, nil, ruleError("dtstart", "DTSTART must be a real YYYYMMDDTHHMMSS date-time")
 	}

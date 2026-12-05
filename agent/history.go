@@ -384,7 +384,7 @@ func (r *Runner) commitSystemPrompt(sess *session.Session, turn, step int) error
 		"turn": turn,
 		"step": step,
 		"message": map[string]any{
-			"role":    "system",
+			"role": "system",
 			// DSH's v4 reader requires an id on every system message row.
 			"id":      session.NewID(),
 			"content": []map[string]any{{"type": "text", "text": rendered}},

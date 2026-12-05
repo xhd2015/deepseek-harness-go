@@ -80,20 +80,32 @@ type Record struct {
 	Weekday []int  `json:"weekdays,omitempty"`
 }
 
-// Delivery is one receipt.
-type Delivery struct {
+// Receipt is one delivery receipt. The newest receipt is stored as
+// lastDelivery, whose schema is strict: it carries no prompt.
+type Receipt struct {
 	ScheduledAt     string `json:"scheduledAt"`
 	DeliveredAt     string `json:"deliveredAt"`
 	MessageID       string `json:"messageId"`
 	TargetSessionID string `json:"targetSessionId"`
-	Prompt          string `json:"prompt,omitempty"`
 }
 
-// DeliveryHistory is the retained receipt list.
+// HistoryRecord is one receipt in deliveryHistory, which also keeps the
+// instruction that was delivered.
+type HistoryRecord struct {
+	ScheduledAt     string `json:"scheduledAt"`
+	DeliveredAt     string `json:"deliveredAt"`
+	MessageID       string `json:"messageId"`
+	TargetSessionID string `json:"targetSessionId"`
+	Prompt          string `json:"prompt"`
+}
+
+// DeliveryHistory is the retained receipt list. Both availability flags are
+// required booleans: DSH's decoder rejects a history that omits
+// earlierRecordsUnavailable, so they are written even when false.
 type DeliveryHistory struct {
-	Records                   []Delivery `json:"records"`
-	EarlierRecordsUnavailable bool       `json:"earlierRecordsUnavailable,omitempty"`
-	EarlierRecordsPruned      bool       `json:"earlierRecordsPruned,omitempty"`
+	Records                   []HistoryRecord `json:"records"`
+	EarlierRecordsUnavailable bool            `json:"earlierRecordsUnavailable"`
+	EarlierRecordsPruned      bool            `json:"earlierRecordsPruned"`
 }
 
 // PendingDelivery reserves a per-delivery Session before it is created.
@@ -109,7 +121,7 @@ type Task struct {
 	InvolvedSessionIDs []string         `json:"involvedSessionIds,omitempty"`
 	CreatedAt          string           `json:"createdAt,omitempty"`
 	UpdatedAt          string           `json:"updatedAt,omitempty"`
-	LastDelivery       *Delivery        `json:"lastDelivery,omitempty"`
+	LastDelivery       *Receipt         `json:"lastDelivery,omitempty"`
 	DeliveryHistory    *DeliveryHistory `json:"deliveryHistory,omitempty"`
 	PendingDelivery    *PendingDelivery `json:"pendingDelivery,omitempty"`
 }
@@ -221,6 +233,27 @@ func (s *Store) Save() error {
 		return err
 	}
 	return os.Rename(temp, s.path)
+}
+
+// LocalScheduledAt renders the committed occurrence in the rule's own zone, the
+// way DSH's scheduledAtLocal does: zoned ISO-8601 to the second, with the offset
+// and without a zone name.
+func (t Task) LocalScheduledAt() string {
+	instant, ok := ParseTime(t.Record.At)
+	if !ok {
+		return ""
+	}
+	loc := time.UTC
+	if t.Record.Kind == "rrule" {
+		if rule, err := ParseRRULE(t.Record.RRULE); err == nil {
+			loc = rule.Loc
+		}
+	} else if t.Record.Zone != "" {
+		if loaded, err := time.LoadLocation(t.Record.Zone); err == nil {
+			loc = loaded
+		}
+	}
+	return instant.In(loc).Format("2006-01-02T15:04:05-07:00")
 }
 
 // FormatTime renders one instant in the stored format.

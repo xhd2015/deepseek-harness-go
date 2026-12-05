@@ -340,17 +340,21 @@ func (s *Service) Due(now time.Time) []Task {
 }
 
 // RecordDelivery appends one receipt and advances the task.
-func (s *Service) RecordDelivery(id string, receipt Delivery, next *time.Time, ended bool) error {
+func (s *Service) RecordDelivery(id string, record HistoryRecord, next *time.Time, ended bool) error {
 	task, ok := s.store.Get(id)
 	if !ok {
 		return newError(CodeNotFound, "no task %q", id)
 	}
 	now := time.Now().UTC()
+	receipt := Receipt{
+		ScheduledAt: record.ScheduledAt, DeliveredAt: record.DeliveredAt,
+		MessageID: record.MessageID, TargetSessionID: record.TargetSessionID,
+	}
 	task.LastDelivery = &receipt
 	if task.DeliveryHistory == nil {
 		task.DeliveryHistory = &DeliveryHistory{}
 	}
-	task.DeliveryHistory.Records = append(task.DeliveryHistory.Records, receipt)
+	task.DeliveryHistory.Records = append(task.DeliveryHistory.Records, record)
 	if len(task.DeliveryHistory.Records) > 200 {
 		task.DeliveryHistory.Records = task.DeliveryHistory.Records[len(task.DeliveryHistory.Records)-200:]
 		task.DeliveryHistory.EarlierRecordsPruned = true

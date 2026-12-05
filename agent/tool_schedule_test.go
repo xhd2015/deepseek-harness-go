@@ -43,6 +43,9 @@ func TestScheduleToolsCreateListViewEdit(t *testing.T) {
 	if id == "" || task["status"] != "active" {
 		t.Fatalf("task = %v", task)
 	}
+	if task["scheduledAtLocal"] != "2099-01-01T09:00:00+00:00" {
+		t.Fatalf("scheduledAtLocal = %v", task["scheduledAtLocal"])
+	}
 
 	listText, failed := callSchedule(t, executor, root, scheduleListToolName, map[string]any{})
 	if failed {

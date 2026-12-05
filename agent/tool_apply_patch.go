@@ -144,8 +144,8 @@ func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, oper
 					operation.Index+1, operation.Kind, display, operation.LineNumber))
 				continue
 			case statErr == nil && operation.Kind != "delete" && !info.Mode().IsRegular():
-				refusals = append(refusals, fmt.Sprintf("- operation %d (%s %s, patch line %d): not a regular file",
-					operation.Index+1, operation.Kind, display, operation.LineNumber))
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot modify %q: not a regular file", display)))
 				continue
 			case statErr == nil:
 				raw, readErr := os.ReadFile(target)
@@ -166,43 +166,54 @@ func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, oper
 		exists := known || statOnDisk(target)
 		switch operation.Kind {
 		case "add":
-			if exists {
-				refusals = append(refusals, fmt.Sprintf("- operation %d (add %s, patch line %d): file already exists",
-					operation.Index+1, display, operation.LineNumber))
-				continue
-			}
+			// DSH's add writes the path whether or not it existed: without an
+			// observation policy there is no create-if-absent guard.
 			item.content = operation.Content
 			simulated[target] = operation.Content
 		case "delete":
 			if !exists {
-				refusals = append(refusals, fmt.Sprintf("- operation %d (delete %s, patch line %d): file does not exist",
-					operation.Index+1, display, operation.LineNumber))
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot delete %q: not found", display)))
 				continue
 			}
 			before := content
 			item.before = &before
 			delete(simulated, target)
 		case "update", "move":
+			verb := "edit"
+			if operation.Kind == "move" {
+				verb = "move"
+			}
 			if !exists {
-				refusals = append(refusals, fmt.Sprintf("- operation %d (%s %s, patch line %d): file does not exist",
-					operation.Index+1, operation.Kind, display, operation.LineNumber))
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot %s %q: not found", verb, display)))
+				continue
+			}
+			if item.destination != "" && item.destination == target {
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot move %q to itself", display)))
+				continue
+			}
+			if strings.IndexByte(content, 0) >= 0 {
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot patch %q: binary file", display)))
 				continue
 			}
 			updated, failedHunk, err := applyHunks(content, operation.Hunks)
 			if err != nil {
-				refusals = append(refusals, fmt.Sprintf("- operation %d (%s %s, patch line %d): hunk at line %d did not match: %v",
-					operation.Index+1, operation.Kind, display, operation.LineNumber, failedHunk.LineNumber, err))
+				preview := ""
+				if failedHunk != nil && len(failedHunk.OldLines) > 0 {
+					preview = failedHunk.OldLines[0]
+				}
+				refusals = append(refusals, patchRefusal(operation, display,
+					fmt.Sprintf("cannot patch %q: hunk at patch line %d (oldLines) does not match — %s",
+						display, failedHunk.LineNumber, preview)))
 				continue
 			}
 			item.content = updated
 			before := content
 			item.before = &before
 			if item.destination != "" {
-				if _, err := os.Lstat(item.destination); err == nil {
-					refusals = append(refusals, fmt.Sprintf("- operation %d (move %s -> %s, patch line %d): destination already exists",
-						operation.Index+1, display, item.dstDisplay, operation.LineNumber))
-					continue
-				}
 				delete(simulated, target)
 				simulated[item.destination] = updated
 			} else {
@@ -234,6 +245,12 @@ func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, oper
 		break
 	}
 	return report, ""
+}
+
+// patchRefusal renders one preflight refusal the way DSH's refusalError does.
+func patchRefusal(operation PatchOperation, path, message string) string {
+	return fmt.Sprintf("- operation %d (%s %s, patch line %d): %s",
+		operation.Index+1, operation.Kind, path, operation.LineNumber, message)
 }
 
 func statOnDisk(path string) bool {
@@ -381,32 +398,49 @@ func patchSummaryLine(outcome patchOutcome) string {
 	}
 }
 
-// patchReportMeta is the meta stored on the tool result, DSH's
-// patchPresentationMeta: the applied hunks and whether the patch stopped.
+// patchReportMeta is the canonical value stored on the tool result:
+// phase/cancelled/operations[].changes[{path,before,after}]/affectedPaths.
+// A move records both endpoints, so its destination is never lost.
 func patchReportMeta(report patchReport) map[string]any {
-	diffs := make([]any, 0)
-	stopped := false
+	operations := make([]any, 0, len(report.Operations))
 	for _, outcome := range report.Operations {
-		if outcome.Status != "completed" {
-			stopped = true
+		entry := map[string]any{
+			"index": outcome.Index, "kind": outcome.Kind, "path": outcome.Path,
+			"patchLine": outcome.PatchLine, "status": outcome.Status,
 		}
-		if outcome.Status != "completed" && outcome.Status != "failed" {
-			continue
+		if outcome.Destination != "" {
+			entry["destination"] = outcome.Destination
 		}
+		if outcome.Code != "" {
+			entry["code"] = outcome.Code
+		}
+		if outcome.Message != "" {
+			entry["message"] = outcome.Message
+		}
+		changes := make([]any, 0, len(outcome.Changes))
 		for _, change := range outcome.Changes {
+			item := map[string]any{"path": change.Path}
 			if change.Before == nil {
-				continue
+				item["before"] = nil
+			} else {
+				item["before"] = *change.Before
 			}
 			if change.After == nil {
-				diffs = append(diffs, map[string]any{
-					"path": change.Path, "oldText": *change.Before, "newText": "",
-				})
-				continue
+				item["after"] = nil
+			} else {
+				item["after"] = *change.After
 			}
-			for _, diff := range computeHunkDiffs(change.Path, *change.Before, *change.After) {
-				diffs = append(diffs, diff)
-			}
+			changes = append(changes, item)
 		}
+		if len(changes) > 0 {
+			entry["changes"] = changes
+		}
+		operations = append(operations, entry)
 	}
-	return map[string]any{"diffs": diffs, "stopped": stopped}
+	return map[string]any{
+		"phase":         report.Phase,
+		"cancelled":     report.Cancelled,
+		"operations":    operations,
+		"affectedPaths": report.AffectedPaths,
+	}
 }

@@ -113,7 +113,7 @@ func deliverTask(runner *agent.Runner, store *session.Store, service *schedule.S
 		return err
 	}
 	next, ok := rule.NextOccurrence(now)
-	receipt := schedule.Delivery{
+	receipt := schedule.HistoryRecord{
 		ScheduledAt: task.Record.At, DeliveredAt: schedule.FormatTime(now),
 		MessageID: messageID, TargetSessionID: opened.ID(), Prompt: task.Record.Prompt,
 	}

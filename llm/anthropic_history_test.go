@@ -25,28 +25,44 @@ func firstBlock(t *testing.T, message any) map[string]any {
 	return block
 }
 
-// TestAnthropicDropsReasoningFromTheRequest pins what the reference sends: a
-// request assembled from 227 assistant messages carried zero thinking blocks
-// (captured from DSH's own gateway for the same session and provider). Reasoning
-// is display-only here, and replaying it re-seeded a degenerate `" "` block into
-// every following step.
-func TestAnthropicDropsReasoningFromTheRequest(t *testing.T) {
+// TestAnthropicUnsignedThinkingBecomesText mirrors DSH's adapter (pi-ai
+// anthropic-messages convertMessages): a reasoning block without a signature is
+// replayed as text, because the provider can only verify a signed block.
+func TestAnthropicUnsignedThinkingBecomesText(t *testing.T) {
 	messages := encodedAnthropicMessages(t, []Message{{
 		Role:    "assistant",
 		Content: "",
 		Blocks:  []ContentBlock{{Type: "reasoning", Text: "half a thought"}},
 	}})
-	if len(messages) != 0 {
-		t.Fatalf("messages = %d, want none: the reasoning block must not travel", len(messages))
+	if len(messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(messages))
+	}
+	block := firstBlock(t, messages[0])
+	if block["type"] != "text" || block["text"] != "half a thought" {
+		t.Fatalf("block = %v, want the thinking as text", block)
 	}
 }
 
-// TestAnthropicDropsSignedReasoning: a signature does not make the block
-// replayable here either — the request carries no thinking blocks at all.
-func TestAnthropicDropsSignedReasoning(t *testing.T) {
+// TestAnthropicKeepsSignedThinking: a signed block stays a thinking block, which
+// is what a preserved-thinking model reads back and what keeps the cached prefix
+// unchanged.
+func TestAnthropicKeepsSignedThinking(t *testing.T) {
 	messages := encodedAnthropicMessages(t, []Message{{
 		Role:   "assistant",
 		Blocks: []ContentBlock{{Type: "reasoning", Text: "a thought", Signature: "sig"}},
+	}})
+	block := firstBlock(t, messages[0])
+	if block["type"] != "thinking" || block["thinking"] != "a thought" || block["signature"] != "sig" {
+		t.Fatalf("block = %v, want a signed thinking block", block)
+	}
+}
+
+// TestAnthropicDropsEmptyUnsignedReasoning: an empty, unsigned block carries
+// nothing the provider can verify, so the adapter omits it.
+func TestAnthropicDropsEmptyUnsignedReasoning(t *testing.T) {
+	messages := encodedAnthropicMessages(t, []Message{{
+		Role:   "assistant",
+		Blocks: []ContentBlock{{Type: "reasoning", Text: "  "}},
 	}})
 	if len(messages) != 0 {
 		t.Fatalf("messages = %d, want none", len(messages))
@@ -63,11 +79,14 @@ func TestAnthropicUnsignedThinkingKeepsFollowingTextOrder(t *testing.T) {
 	}})
 	entry := messages[0].(map[string]any)
 	blocks := entry["content"].([]any)
-	if len(blocks) != 1 {
-		t.Fatalf("blocks = %d, want just the answer", len(blocks))
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %d, want 2", len(blocks))
 	}
-	if first := blocks[0].(map[string]any); first["type"] != "text" || first["text"] != "answer" {
-		t.Fatalf("first block = %v, want the answer", first)
+	if first := blocks[0].(map[string]any); first["type"] != "text" || first["text"] != "why" {
+		t.Fatalf("first block = %v, want the thinking as text", first)
+	}
+	if second := blocks[1].(map[string]any); second["type"] != "text" || second["text"] != "answer" {
+		t.Fatalf("second block = %v", second)
 	}
 }
 

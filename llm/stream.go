@@ -1877,16 +1877,25 @@ func anthropicAssistantBlocks(message Message) []any {
 				out = append(out, map[string]any{"type": "text", "text": block.Text})
 			}
 		case "reasoning":
-			// Reasoning is display-only here: the model is not sent its earlier
-			// thinking back.
+			// Replay the thinking block the way DSH's adapter does (pi-ai's
+			// anthropic-messages convertMessages):
 			//
-			// DSH's request for this route carries no thinking blocks at all —
-			// captured with 227 assistant messages and zero `thinking` entries —
-			// while sending them back kept replaying the degenerate ones. The
-			// provider answers a history that already contains a `" "` thinking
-			// block with another `" "`, so a single junk block used to seed runs of
-			// empty thinking (steps 165-171, 187-190 in one session).
-			continue
+			//   empty + unsigned            -> omitted
+			//   unsigned (text present)     -> a text block
+			//   signed                      -> a thinking block with its signature
+			//
+			// A signed block is what a preserved-thinking model reads back, and
+			// dropping it would change the cached prefix from that block onward.
+			if strings.TrimSpace(block.Text) == "" && block.Signature == "" {
+				continue
+			}
+			if block.Signature == "" {
+				out = append(out, map[string]any{"type": "text", "text": block.Text})
+				continue
+			}
+			out = append(out, map[string]any{
+				"type": "thinking", "thinking": block.Text, "signature": block.Signature,
+			})
 		case "tool-call":
 			var input any = map[string]any{}
 			if block.Arguments != "" && json.Valid([]byte(block.Arguments)) {

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回放（replay）机制 — 为什么 thinking 会被送回模型</title>
+<style>
+  :root{
+    --bg:#f7f7f8; --panel:#fff; --ink:#1b1d21; --muted:#6b7280; --line:#e5e7eb;
+    --reason:#7c3aed; --reason-bg:#f3eefe; --text:#2563eb; --text-bg:#eef4ff;
+    --tool:#059669; --tool-bg:#e9f9f1; --warn:#b45309; --warn-bg:#fff7e6;
+    --bad:#b91c1c; --bad-bg:#feefef; --ok:#15803d; --ok-bg:#eefaf1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+  main{max-width:1080px;margin:0 auto;padding:48px 24px 96px}
+  h1{font-size:30px;line-height:1.3;margin:0 0 8px;letter-spacing:-.01em}
+  .sub{color:var(--muted);margin:0 0 32px}
+  h2{font-size:20px;margin:56px 0 6px;letter-spacing:-.01em}
+  h2 .n{color:var(--muted);font-weight:600;margin-right:8px}
+  h3{font-size:15px;margin:24px 0 8px;color:var(--muted);font-weight:600;text-transform:none}
+  p{margin:10px 0}
+  .lead{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--reason);
+    border-radius:10px;padding:16px 18px;margin:24px 0;font-size:17px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin:18px 0}
+  code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px}
+  code{background:#f2f3f5;border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+  pre{background:#0f1115;color:#e6e6e6;border-radius:10px;padding:16px 18px;overflow:auto;font-size:13px;line-height:1.6}
+  pre .c{color:#8b93a7}
+  .chip{display:inline-block;border-radius:999px;padding:2px 9px;font-size:12.5px;font-weight:600;line-height:1.6}
+  .r{color:var(--reason);background:var(--reason-bg)}
+  .t{color:var(--text);background:var(--text-bg)}
+  .u{color:var(--tool);background:var(--tool-bg)}
+  .bad{color:var(--bad);background:var(--bad-bg)}
+  .ok{color:var(--ok);background:var(--ok-bg)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:820px){.grid2{grid-template-columns:1fr}}
+  .col{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .col h4{margin:0 0 4px;font-size:14px}
+  .col .tag{font-size:12px;color:var(--muted);margin-bottom:10px}
+  .msg{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0;background:#fcfcfd}
+  .msg .role{font-size:12px;color:var(--muted);margin-bottom:6px;letter-spacing:.02em;text-transform:uppercase}
+  .blk{display:flex;gap:8px;align-items:flex-start;margin:6px 0}
+  .blk .bar{width:4px;border-radius:3px;align-self:stretch;background:var(--line)}
+  .blk.r .bar{background:var(--reason)} .blk.t .bar{background:var(--text)} .blk.u .bar{background:var(--tool)}
+  .blk .body{flex:1;font-size:13.5px;line-height:1.6}
+  .blk .body .k{font-size:11.5px;color:var(--muted);font-family:ui-monospace,monospace}
+  .flow{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0}
+  .node{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:10px 14px;font-size:13.5px}
+  .node.dark{background:#0f1115;color:#e8e8e8;border-color:#0f1115}
+  .arrow{color:var(--muted);font-size:18px}
+  table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14px;background:var(--panel)}
+  th,td{border:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+  th{background:#fafafb;font-weight:600;color:var(--muted);font-size:13px}
+  td.num{font-variant-numeric:tabular-nums}
+  .callout{border-radius:10px;padding:12px 16px;font-size:14px;margin:14px 0}
+  .callout.warn{background:var(--warn-bg);border:1px solid #f3d9a4}
+  .callout.ok{background:var(--ok-bg);border:1px solid #bfe6cb}
+  .loop{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;align-items:stretch}
+  @media (max-width:820px){.loop{grid-template-columns:1fr 1fr}}
+  .loop .step{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;position:relative}
+  .loop .step b{display:block;font-size:12px;color:var(--muted);font-weight:600;margin-bottom:4px}
+  .loop .step.degen{border-color:#f0c2c2;background:#fffafa}
+  .kbd{font-family:ui-monospace,monospace;font-size:12.5px;background:#f2f3f5;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:0 5px}
+  footer{margin-top:64px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);padding-top:16px}
+</style>
+</head>
+<body>
+<main>
+
+<h1>回放（replay）机制</h1>
+<p class="sub">模型没有记忆，每一轮请求都是把会话日志重新拼一遍发过去。“回放”就是这一步拼接——而 thinking（reasoning）要不要拼进去，正是空 thinking 的根因。</p>
+
+<div class="lead">
+  一句话：<b>dsh-go 之前把模型上一轮的 thinking 原样拼回下一次请求</b>；DSH 不拼。一个退化的 <code>" "</code> thinking 被拼回去之后，模型会接着产出同样退化的 thinking，于是成串出现。
+</div>
+
+<h2><span class="n">1</span>模型是无状态的：每轮都重发整段历史</h2>
+<p>API 不保存对话。第 N 轮请求要带上前 N-1 轮的完整内容，第 N+1 轮再带一次。所以“会话日志”不是给人看的记录，它是<b>下一次请求的输入源</b>。</p>
+
+<div class="flow">
+  <div class="node">会话日志<br><span class="mono" style="color:var(--muted)">session.v4.jsonl</span></div>
+  <div class="arrow">→</div>
+  <div class="node">拼装 messages<br><span class="mono" style="color:var(--muted)">history()</span></div>
+  <div class="arrow">→</div>
+  <div class="node dark">POST /v1/messages</div>
+  <div class="arrow">→</div>
+  <div class="node">模型回复<br><span class="mono" style="color:var(--muted)">thinking + text + tool_use</span></div>
+</div>
+
+<p>回复被追加回日志，下一轮再从日志拼装。日志里的一条 assistant 消息大致长这样（简化）：</p>
+
+<div class="panel">
+  <div class="msg">
+    <div class="role">assistant/message · seq 4295</div>
+    <div class="blk r"><div class="bar"></div><div class="body">
+      <span class="chip r">reasoning</span> <span class="mono">" "</span>
+      <div class="k">+ signature（provider 签发，用来证明“这段 thinking 是我生成的”）</div>
+    </div></div>
+    <div class="blk u"><div class="bar"></div><div class="body">
+      <span class="chip u">tool-call</span> <span class="mono">bash {command: "sed -n 360,470p …"}</span>
+    </div></div>
+  </div>
+</div>
+
+<p>注意：日志里既有 <span class="chip t">text</span> / <span class="chip u">tool-call</span>（模型“说出口”的），也有 <span class="chip r">reasoning</span>（模型“想”的）。<b>回放</b>要回答的就是：把哪些块拼进下一轮请求。</p>
+
+<h2><span class="n">2</span>回放的两个选择</h2>
+<p>同一段历史，两个实现拼出来不一样：</p>
+
+<div class="grid2">
+  <div class="col">
+    <h4>DSH（实测抓包）</h4>
+    <div class="tag">227 条 assistant 消息 · 23 个 tool · 0 个 thinking 块</div>
+    <div class="msg">
+      <div class="role">messages[·] · assistant</div>
+      <div class="blk t"><div class="bar"></div><div class="body"><span class="chip t">text</span> 可见内容</div></div>
+      <div class="blk u"><div class="bar"></div><div class="body"><span class="chip u">tool_use</span> 工具调用</div></div>
+    </div>
+    <div class="callout ok">thinking 只留在本地日志/界面里，<b>不发给模型</b>。</div>
+  </div>
+
+  <div class="col">
+    <h4>dsh-go（v0.1.72 及以前）</h4>
+    <div class="tag">161 条 assistant 消息 · 20 个 tool · 129 个 thinking 块</div>
+    <div class="msg">
+      <div class="role">messages[·] · assistant</div>
+      <div class="blk r"><div class="bar"></div><div class="body"><span class="chip r">thinking</span> 上一轮的原始 thinking + signature</div></div>
+      <div class="blk t"><div class="bar"></div><div class="body"><span class="chip t">text</span> 可见内容</div></div>
+      <div class="blk u"><div class="bar"></div><div class="body"><span class="chip u">tool_use</span> 工具调用</div></div>
+    </div>
+    <div class="callout warn">其中 <b>56 个</b> thinking 的内容就是 <code>" "</code>。</div>
+  </div>
+</div>
+
+<h2><span class="n">3</span>为什么 thinking 会带签名</h2>
+<p>Anthropic 那套协议里，thinking 块可以带 <code>signature</code>。它的用途是：当你把这段思考<b>原样</b>送回去时，provider 能验证“这确实是我上一轮生成的”，从而允许模型接着自己的思路继续，而不是重新想一遍。</p>
+
+<pre><span class="c">// 回放一个带签名的 thinking 块（dsh-go 旧行为）</span>
+{"type": "thinking",
+ "thinking": "Now update sessionregistry…",
+ "signature": "4/CKdfkzkmU8RngCDxvlMYBwN+7c4z6mMZADIVISyF8=4/CKdfkzkmU8RngC…="}
+</pre>
+
+<div class="callout warn">
+  <b>注意那个签名是重复的</b>（<code>X=X=</code>）。这不是 dsh-go 的 bug：provider 在 <code>content_block_start</code> 里给一次、随后又用 <code>signature_delta</code> 发一次，两边都做“起始赋值 + 追加”，于是拼成两段。DSH 的 <code>thinkingSignature</code> 也是同样的重复。这条差异<b>不是</b>空 thinking 的原因。
+</div>
+
+<h2><span class="n">4</span>退化是怎么被“传染”的</h2>
+<p>provider 对历史里已经存在的 thinking 是<b>续写</b>，不是重写。所以一旦某一步产出了 <code>" "</code>，它被拼回下一轮，模型看到“我刚才只打了个引号加空格”，就继续这么写。</p>
+
+<div class="loop">
+  <div class="step"><b>step N</b>模型返回 reasoning = <code>" "</code></div>
+  <div class="step"><b>写日志</b>reasoning + signature 落盘</div>
+  <div class="step degen"><b>step N+1 请求</b>把 <code>" "</code> 拼回 messages</div>
+  <div class="step degen"><b>step N+1 回复</b>reasoning 又是 <code>" "</code></div>
+</div>
+
+<p style="margin-top:14px">在这条会话里它成串出现，不是随机的：</p>
+<div class="panel mono" style="font-size:13px;line-height:1.9">
+  step 78 → 79 → 80 → 81 &nbsp;<span class="chip bad">连续 4 步</span><br>
+  step 165 → 166 → … → 171 &nbsp;<span class="chip bad">连续 7 步</span><br>
+  step 187 → 188 → 189 → 190 &nbsp;<span class="chip bad">连续 4 步</span><br>
+  <span style="color:var(--muted)">整条会话：400 个 reasoning block，72 个是 <code>" "</code>（18%）</span>
+</div>
+
+<h2><span class="n">5</span>实测数字</h2>
+<table>
+  <thead><tr><th>对象</th><th>assistant 消息</th><th>请求里的 thinking 块</th><th>其中 <code>" "</code></th></tr></thead>
+  <tbody>
+    <tr><td>DSH（同一条 227 条前缀，同模型）</td><td class="num">227</td><td class="num">0</td><td class="num">0</td></tr>
+    <tr><td>dsh-go v0.1.72</td><td class="num">161</td><td class="num">129</td><td class="num">56</td></tr>
+    <tr><td>dsh-go v0.1.73（修复后）</td><td class="num">161</td><td class="num">0</td><td class="num">0</td></tr>
+  </tbody>
+</table>
+<p style="color:var(--muted);font-size:13.5px">抓包方式：在模型代理前挂一个记录 body 的转发服务，让 DSH 与 dsh-go 分别用同一段会话前缀发一次请求，逐字段对比。</p>
+
+<h2><span class="n">6</span>修复：不回放 reasoning</h2>
+<p>两处改动（<code>llm/stream.go</code>）：</p>
+
+<pre><span class="c">// 1) 拼装请求时跳过 reasoning 块</span>
+case "reasoning":
+    <span class="c">// reasoning 只用于展示；模型不再收到自己之前的 thinking。</span>
+    <span class="c">// DSH 对同一条历史的请求里 0 个 thinking 块，而回放会让退化块自我延续。</span>
+    continue
+
+<span class="c">// 2) thinking 参数补上 DSH 的 display</span>
+body["thinking"] = {"type": "enabled", "budget_tokens": budget, <b>"display": "summarized"</b>}
+</pre>
+
+<div class="callout ok">
+  修复后同一条前缀的请求：<code>thinking blocks = 0</code>，参数为 <code>{"type":"enabled","budget_tokens":16384,"display":"summarized"}</code>。新的 <code>" "</code> 不会再被种出来；历史里已有的 72 条只是留在界面上，不再参与请求。
+</div>
+
+<h2><span class="n">7</span>一个已知取舍</h2>
+<p>“不回放”与实测到的 DSH 行为一致，但 Anthropic 原生 extended thinking + tool use 的场景通常<b>要求</b>把带签名的 thinking 原样送回（否则 provider 可能报 “thinking blocks must be preserved”）。当前实现是<b>全局不回放</b>；等真的接入需要回放的 route 时，应改成按 provider compat 开关（例如 <code>replayThinking</code>），只对 deepseek / commandcode 关闭。</p>
+
+<footer>
+  文档随 dsh-go v0.1.73 更新 · 数据来自 <span class="mono">session-99168f4e</span> 的实机抓包与日志 ·
+  代码位置：<span class="mono">llm/stream.go</span>（<span class="mono">anthropicAssistantBlocks</span>、<span class="mono">encodeAnthropicRequest</span>）
+</footer>
+
+</main>
+</body>
+</html>

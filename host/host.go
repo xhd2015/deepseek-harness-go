@@ -10,6 +10,7 @@
 package host
 
 import (
+	"context"
 	"fmt"
 	"github.com/xhd2015/deepseek-harness-go/schedule"
 	"io"
@@ -341,7 +342,11 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		logf("frontend: %d responses", opts.Frontend.Responses())
 	}
 
+	// Scheduled tasks deliver while the Host runs; the loop stops with the server.
+	loopCtx, stopLoop := context.WithCancel(context.Background())
+	go runScheduleLoop(loopCtx, runner, store, scheduleService, logf)
 	cleanup := func() {
+		stopLoop()
 		runner.Close()
 		_ = store.Close()
 	}

@@ -135,6 +135,16 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 				Blocks:  transcriptBlocks(stored.Message.Content),
 				Replay:  stored.Message.Source.ReplayState,
 			}
+			// The digest the response was produced under decides whether its
+			// signed thinking may be replayed (agent/prefix_binding.go).
+			var replay struct {
+				Response struct {
+					PrefixDigest string `json:"prefixDigest"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(stored.Message.Source.ReplayState, &replay) == nil {
+				message.PrefixDigest = replay.Response.PrefixDigest
+			}
 			restoreSignatures(&message)
 			messages = append(messages, message)
 			sources = append(sources, event.Seq)
@@ -160,6 +170,7 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 		}
 	}
 	messages = applyMessageEdits(messages, sources, sess.Events())
+	messages, _ = r.bindThinkingToPrefix(sess, messages)
 	return limitHistory(messages, r.cfg.HistoryLimit)
 }
 

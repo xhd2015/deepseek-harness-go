@@ -360,7 +360,9 @@ func (r *Runner) appendAssistantMessage(
 		"model":    model,
 	}
 	if len(completion.Replay) > 0 && !interrupted {
-		source["replayState"] = completion.Replay
+		// Record the prefix this response was produced under, so a later request
+		// replays its signed thinking only while that prefix still holds.
+		source["replayState"] = withPrefixDigest(completion.Replay, r.requestPrefixDigest(sess))
 	}
 	data := map[string]any{
 		"turn": turn,

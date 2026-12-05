@@ -117,6 +117,10 @@ type Message struct {
 	Provider   string
 	Model      string
 	Replay     json.RawMessage
+	// PrefixDigest is the request-prefix digest recorded with this assistant
+	// message's response. A signed thinking block may only be replayed while the
+	// reconstructed prefix still has this digest (DSH's prefix-binding).
+	PrefixDigest string
 }
 
 // CodeContextWindowExceeded is the failure code for a prompt larger than the

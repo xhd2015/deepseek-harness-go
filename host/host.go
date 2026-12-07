@@ -171,6 +171,16 @@ func (opts *Options) ApplyDefaults() error {
 	if opts.SessionsRoot == "" {
 		opts.SessionsRoot = filepath.Join(opts.DataDir, "sessions")
 	}
+	// The two deployment facts the runtime context names can come from the
+	// launcher's environment instead of a flag, which is what a service manager
+	// that starts this process can set. They are never derived: only the
+	// deployment knows which tree it built and which GUI it serves.
+	if opts.HarnessSource == "" {
+		opts.HarnessSource = strings.TrimSpace(os.Getenv("DSH_HARNESS_SOURCE"))
+	}
+	if opts.WebSurfaceURL == "" {
+		opts.WebSurfaceURL = strings.TrimSpace(os.Getenv("DSH_WEB_SURFACE"))
+	}
 	if sameDir(opts.DataDir, filepath.Join(opts.UserHome, ".dsh")) {
 		opts.sharedHarnessHome = true
 	}

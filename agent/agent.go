@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -61,7 +62,16 @@ type Config struct {
 	Clients map[string]*llm.Client
 	// Catalog is the model surface the runner may route to. A nil catalog is
 	// synthesized from Provider/Model/ReasoningEffort.
-	Catalog          *modelconfig.Catalog
+	Catalog *modelconfig.Catalog
+	// AwaitCatalog, when set, blocks until the catalog is as complete as its
+	// source can make it — the runtime listing's first probe in this host. DSH
+	// awaits its live catalog on every route-touching path
+	// (`awaitLiveCatalog` in packages/llm/llm-pi-ai/src/live-catalog.ts, called
+	// from listModels, resolveModel and prepareCall); without one here a turn that
+	// begins during boot resolves against the static snapshot and can name a model
+	// whose client does not exist yet. A nil hook means the catalog is already
+	// final, which is the static-only case.
+	AwaitCatalog     func(ctx context.Context) error
 	Provider         string
 	Model            string
 	ReasoningEffort  string
@@ -112,6 +122,36 @@ type Config struct {
 // maxOverflowRetries bounds the context-overflow recovery DSH also defaults to 1.
 const maxOverflowRetries = 1
 
+// Surface is one immutable routing snapshot: the catalog and the clients built
+// for it.
+//
+// They are one value on purpose. A background refresh replaces whole providers,
+// so a catalog that gained a model while the client map did not is a route the
+// page offers and the runner cannot call. Nothing in this type is mutated after
+// construction; a refresh installs a new Surface and running turns keep the one
+// they already resolved.
+type Surface struct {
+	catalog *modelconfig.Catalog
+	clients map[string]*llm.Client
+}
+
+// NewSurface pairs a catalog with its clients.
+func NewSurface(catalog *modelconfig.Catalog, clients map[string]*llm.Client) *Surface {
+	return &Surface{catalog: catalog, clients: clients}
+}
+
+// Catalog is the routing catalog this snapshot holds.
+func (s *Surface) Catalog() *modelconfig.Catalog {
+	if s == nil {
+		return nil
+	}
+	return s.catalog
+}
+
+// snapshot reads the current surface. The pointer load is the only synchronization
+// a reader needs: every field behind it was written before the store.
+func (r *Runner) snapshot() *Surface { return r.surface.Load() }
+
 // PromptRequest is one accepted prompt.
 type PromptRequest struct {
 	Session        *session.Session
@@ -143,8 +183,11 @@ type PromptRequest struct {
 type Runner struct {
 	cfg Config
 
-	catalog *modelconfig.Catalog
-	clients map[string]*llm.Client
+	// surface is the routed catalog together with the clients built for it,
+	// replaced as one value. Splitting them is what let a refreshed catalog name a
+	// model the old client map had never heard of, and the next turn failed with
+	// "no client configured" for a route the page had just offered.
+	surface atomic.Pointer[Surface]
 	tools   *ToolExecutor
 
 	mu             sync.Mutex
@@ -251,8 +294,6 @@ func New(cfg Config) *Runner {
 	// escalation reach the page instead of failing closed forever.
 	created := &Runner{
 		cfg:                cfg,
-		catalog:            catalog,
-		clients:            clients,
 		tools:              tools,
 		cancels:            map[string]context.CancelCauseFunc{},
 		paused:             map[string]bool{},
@@ -264,12 +305,13 @@ func New(cfg Config) *Runner {
 		approvalWait:       5 * time.Minute,
 		waking:             map[string]bool{},
 	}
+	created.surface.Store(NewSurface(catalog, clients))
 	runner = created
 	return created
 }
 
 // Catalog returns the model catalog this runner routes over.
-func (r *Runner) Catalog() *modelconfig.Catalog { return r.catalog }
+func (r *Runner) Catalog() *modelconfig.Catalog { return r.snapshot().Catalog() }
 
 // History is the model-visible transcript this session would be sent, which is
 // what a surface verifying "did the model see this" must read. Exported for
@@ -280,14 +322,52 @@ func (r *Runner) History(sess *session.Session) []llm.Message { return r.history
 // came from the single-route fallback.
 func (r *Runner) ModelsPath() string { return r.cfg.ModelsPath }
 
-// ReplaceCatalog swaps the route catalog after a successful refresh. Running
-// turns keep the client they already resolved.
-func (r *Runner) ReplaceCatalog(catalog *modelconfig.Catalog, clients map[string]*llm.Client) {
+// ReplaceSurface installs a new routing snapshot after a successful refresh.
+//
+// The catalog and its clients arrive together because a reader resolves both
+// from one load; replacing them separately would let a turn read a new catalog
+// against an old client map. Running turns keep the snapshot they already
+// resolved, which is why a model switch takes effect at the next step boundary
+// rather than mid-request.
+func (r *Runner) ReplaceSurface(surface *Surface) {
+	if surface == nil {
+		return
+	}
+	r.surface.Store(surface)
+}
+
+// SetAwaitCatalog installs the hook a turn awaits before it resolves a route.
+//
+// It lives behind a setter rather than in Config because the host builds the
+// runtime listing after the runner: the controller's first probe is wired to the
+// runner's surface, so the runner has to exist before there is anything to wait
+// on. A nil hook leaves resolve() reading whatever surface is installed, which is
+// the static-only case.
+func (r *Runner) SetAwaitCatalog(fn func(ctx context.Context) error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.catalog = catalog
-	r.cfg.Catalog = catalog
-	r.clients = clients
+	r.cfg.AwaitCatalog = fn
+	r.mu.Unlock()
+}
+
+// awaitCatalog runs the installed hook, if any.
+//
+// The read is guarded because the host installs the hook after construction while
+// turns may already be running; reading r.cfg.AwaitCatalog directly from the turn
+// path raced that assignment.
+func (r *Runner) awaitCatalog(ctx context.Context) error {
+	r.mu.Lock()
+	hook := r.cfg.AwaitCatalog
+	r.mu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	return hook(ctx)
+}
+
+// ReplaceCatalog keeps the older two-argument form working for a host that has a
+// catalog and clients in hand.
+func (r *Runner) ReplaceCatalog(catalog *modelconfig.Catalog, clients map[string]*llm.Client) {
+	r.ReplaceSurface(NewSurface(catalog, clients))
 }
 
 // Model returns the configured model name.
@@ -443,12 +523,13 @@ func (r *Runner) ensurePreamble(sess *session.Session) error {
 	}
 	// Older sessions predate the model catalog. Give them a valid selection
 	// instead of leaving the composer stuck on an unusable route.
-	if _, err := r.catalog.Resolve(modelconfig.Selection{
+	catalog := r.Catalog()
+	if _, err := catalog.Resolve(modelconfig.Selection{
 		Provider:        selectionProvider(sess),
 		Model:           selectionModel(sess),
 		ReasoningEffort: selectionEffort(sess),
 	}); err != nil || !seen[session.EventModelSelection] {
-		selection := r.catalog.Default
+		selection := catalog.Default
 		if _, err := sess.Append(session.EventModelSelection, session.ModelSelection{
 			Provider:        selection.Provider,
 			Model:           selection.Model,
@@ -466,6 +547,7 @@ func (r *Runner) currentSelection(sess *session.Session) modelconfig.Selection {
 		selection modelconfig.Selection
 		seq       int64 = -1
 	)
+	catalog := r.Catalog()
 	for _, event := range sess.Events() {
 		if event.Type != session.EventModelSelection || event.Seq <= seq {
 			continue
@@ -479,7 +561,7 @@ func (r *Runner) currentSelection(sess *session.Session) modelconfig.Selection {
 			Model:           stored.Model,
 			ReasoningEffort: stored.ReasoningEffort,
 		}
-		if _, err := r.catalog.Resolve(candidate); err != nil {
+		if _, err := catalog.Resolve(candidate); err != nil {
 			continue
 		}
 		selection, seq = candidate, event.Seq
@@ -487,15 +569,24 @@ func (r *Runner) currentSelection(sess *session.Session) modelconfig.Selection {
 	if seq >= 0 {
 		return selection
 	}
-	return r.catalog.Default
+	return catalog.Default
 }
 
+// resolve reads one snapshot for both halves of the answer.
+//
+// The catalog and the client map come from the same load on purpose: a refresh
+// that installed a new provider while a reader still held the old map would
+// report "no client configured" for a model the catalog had just listed.
 func (r *Runner) resolve(selection modelconfig.Selection) (modelconfig.Route, *llm.Client, error) {
-	route, err := r.catalog.Resolve(selection)
+	surface := r.snapshot()
+	if surface == nil || surface.Catalog() == nil {
+		return modelconfig.Route{}, nil, fmt.Errorf("no model catalog configured")
+	}
+	route, err := surface.Catalog().Resolve(selection)
 	if err != nil {
 		return modelconfig.Route{}, nil, err
 	}
-	client := r.clients[routeKey(route.Provider, route.Model)]
+	client := surface.clients[routeKey(route.Provider, route.Model)]
 	if client == nil {
 		return modelconfig.Route{}, nil, fmt.Errorf("no client configured for %s/%s", route.Provider, route.Model)
 	}

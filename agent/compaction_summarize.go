@@ -167,7 +167,7 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 	}
 	fallback := lastSelection(opened)
 	if fallback.Provider == "" || fallback.Model == "" {
-		fallback = r.catalog.Default
+		fallback = r.Catalog().Default
 	}
 	resolved, resolvedClient, resolveErr := r.resolve(fallback)
 	if resolveErr != nil {

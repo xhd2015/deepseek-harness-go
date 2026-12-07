@@ -125,16 +125,26 @@ func (r *Runner) compactionBudget(opened *session.Session) *session.CompactionBu
 
 // maxTokensFor resolves the output budget the session's routed model declares,
 // the reservation DSH subtracts before measuring pressure.
+//
+// Only a *declared* cap reserves room. DSH's reservation reads
+// `header.config.maxTokens ?? info.defaultMaxTokens ?? 0`, and that
+// `defaultMaxTokens` is populated from a profile's own `maxTokens` entry — never
+// from a route-level default invented to size a model that declared nothing
+// (packages/llm/llm-pi-ai/src/adapter.ts: "Only a cap the deployment configured
+// is a request default; the catalog's maxTokens sizes the model and stops
+// there"). Reserving an inherited 128,000 would shrink every undeclared route's
+// message budget by an eighth for no reason the provider ever stated.
 func (r *Runner) maxTokensFor(opened *session.Session) int64 {
-	if opened == nil || r.catalog == nil {
+	catalog := r.Catalog()
+	if opened == nil || catalog == nil {
 		return 0
 	}
 	selection := lastSelection(opened)
 	if selection.Provider == "" || selection.Model == "" {
-		selection = r.catalog.Default
+		selection = catalog.Default
 	}
-	route, err := r.catalog.Resolve(selection)
-	if err != nil {
+	route, err := catalog.Resolve(selection)
+	if err != nil || route.MaxTokensInherited {
 		return 0
 	}
 	return int64(route.MaxTokens)
@@ -142,52 +152,45 @@ func (r *Runner) maxTokensFor(opened *session.Session) int64 {
 
 // contextWindowFor resolves the capacity of the model this session is routed to.
 //
-// The second return names where the number came from: a budget recorded against an
-// assumed window is a different claim from one recorded against a catalog entry,
-// and a compaction that later fails should say which it used.
+// The number comes from the resolved route, which already applied DSH's
+// per-model order (the model's declaration, then its route's default, then the
+// catalog's). This function therefore never borrows another model's window: a
+// session whose route declares nothing is sized by that route, not by whichever
+// model the catalog makes default.
+//
+// The second return names where the number came from, because a budget recorded
+// against an assumed window is a different claim from one recorded against a
+// declared capacity, and a compaction that later fails is asked which it used.
 func (r *Runner) contextWindowFor(opened *session.Session) (int64, string) {
-	if opened != nil && r.catalog != nil {
+	if catalog := r.Catalog(); opened != nil && catalog != nil {
 		selection := lastSelection(opened)
-		// A session that never selected a model is not routed by its own choice, so
-		// the source says "catalog default" even though the window comes from the
-		// same lookup. The distinction matters when a compaction is later found to
-		// have used the wrong capacity: which of the two it read is the first
-		// question asked.
 		fromSession := selection.Provider != "" && selection.Model != ""
 		if !fromSession {
-			selection = r.catalog.Default
+			selection = catalog.Default
 		}
-		if route, err := r.catalog.Resolve(selection); err == nil {
-			if window := contextWindowOf(r.catalog, route.Selection.Provider, route.Selection.Model); window > 0 {
+		if route, err := catalog.Resolve(selection); err == nil && route.ContextWindow > 0 {
+			routeName := route.Selection.Provider + "/" + route.Selection.Model
+			if route.ContextWindowInherited {
+				// The route default, not this model's own number: naming it keeps a
+				// later "why did it compact at 1M" answer honest.
 				if fromSession {
-					return window, "session model " + route.Selection.Provider + "/" + route.Selection.Model
+					return int64(route.ContextWindow), "route default, session model " + routeName
 				}
-				return window, "catalog default"
+				return int64(route.ContextWindow), "route default, catalog default"
 			}
+			if fromSession {
+				return int64(route.ContextWindow), "session model " + routeName
+			}
+			return int64(route.ContextWindow), "catalog default"
 		}
 	}
+	// A catalog that resolved nothing is the legacy single-route deployment. Its
+	// configured window is the only capacity there is, and it is that route's
+	// own number rather than an assumption about another model.
 	if cfg := r.cfg.Compaction; cfg != nil && cfg.ContextWindowTokens > 0 {
-		return cfg.ContextWindowTokens, "catalog default"
+		return cfg.ContextWindowTokens, "configured"
 	}
 	return 0, ""
-}
-
-// contextWindowOf reads one model's declared capacity out of the catalog.
-func contextWindowOf(catalog *modelconfig.Catalog, provider, model string) int64 {
-	if catalog == nil {
-		return 0
-	}
-	for _, entry := range catalog.Providers {
-		if entry.ID != provider {
-			continue
-		}
-		for _, item := range entry.Models {
-			if item.ID == model {
-				return int64(item.ContextWindow)
-			}
-		}
-	}
-	return 0
 }
 
 // shouldCompact reports whether the session's surface has crossed the threshold.
@@ -994,10 +997,17 @@ const contextSafetyTokens = 4096
 // left after the prompt, DSH's clampMaxTokensToContext. A request that asks for
 // the model's whole output allowance while the prompt already fills the window is
 // refused before it starts; this asks only for what fits.
+//
+// Zero means "ask for no cap". A window of zero is a route that declared none,
+// and clamping that to one token is worse than asking for nothing: one token is
+// a request every provider rejects or truncates, while an absent `max_tokens`
+// lets the provider apply its own ceiling. The Anthropic Messages protocol
+// requires the field, so its encoder supplies `anthropicDefaultMaxTokens` for a
+// zero cap rather than relying on this function to invent one.
 func clampOutputToContext(maxTokens, promptTokens, contextWindow int64) int64 {
 	if contextWindow <= 0 {
-		if maxTokens < 1 {
-			return 1
+		if maxTokens < 0 {
+			return 0
 		}
 		return maxTokens
 	}

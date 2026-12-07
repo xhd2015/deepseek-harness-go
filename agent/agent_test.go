@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -827,4 +828,61 @@ func eventOfType(t *testing.T, events []session.Event, typ string) session.Event
 	}
 	t.Fatalf("no %s event among %v", typ, typesOf(events))
 	return session.Event{}
+}
+
+// TestTurnAwaitsTheCatalogBeforeRouting pins the hook that makes the first turn
+// after boot see the runtime listing.
+//
+// Without it a request could resolve against the static snapshot while the probe
+// was still in flight, and fail with "no client configured" for a model the picker
+// had already offered. The assertion is ordering, not timing: the hook has run
+// before the first request reaches the provider.
+func TestTurnAwaitsTheCatalogBeforeRouting(t *testing.T) {
+	var mu sync.Mutex
+	awaited := false
+	var awaitedBeforeRequest bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		awaitedBeforeRequest = awaited
+		mu.Unlock()
+		w.Header().Set("content-type", "text/event-stream")
+		_, _ = io.WriteString(w,
+			"data: "+`{"choices":[{"delta":{"content":"done"}}]}`+"\n\n"+
+				"data: "+`{"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
+				"data: [DONE]\n\n")
+	}))
+	t.Cleanup(server.Close)
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened, err := store.Create(t.TempDir(), "std-no-subagent")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	runner := New(Config{
+		Client:   llm.New(llm.Config{BaseURL: server.URL, Model: "fake-model", APIKey: "k"}),
+		Provider: "fake-provider",
+		Model:    "fake-model",
+	})
+	t.Cleanup(runner.Close)
+	runner.SetAwaitCatalog(func(context.Context) error {
+		mu.Lock()
+		awaited = true
+		mu.Unlock()
+		return nil
+	})
+	if !runner.Start(context.Background(), PromptRequest{
+		Session: opened, Content: []ContentPart{{Type: "text", Text: "run"}}, RPCID: "rpc-await",
+	}) {
+		t.Fatal("Start reported the session was busy")
+	}
+	waitIdle(t, runner, opened)
+	mu.Lock()
+	defer mu.Unlock()
+	if !awaitedBeforeRequest {
+		t.Fatal("the first request reached the provider before the catalog was awaited")
+	}
 }

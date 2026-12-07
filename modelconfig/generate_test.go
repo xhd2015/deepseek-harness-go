@@ -133,10 +133,7 @@ func TestAgentDefaultOverride(t *testing.T) {
 		remote("a-model", "aaa", 1000, "high"),
 		remote("b-model", "bbb", 1000, "high"),
 	}
-	withDefault := overrides{Default: &struct {
-		Provider string `yaml:"provider"`
-		Model    string `yaml:"model"`
-	}{Provider: "bbb", Model: "b-model"}}
+	withDefault := overrides{Default: &defaultOverride{Provider: "bbb", Model: "b-model"}}
 
 	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: withDefault})
 	if err != nil {
@@ -186,10 +183,7 @@ func TestGeneratedPatchLoads(t *testing.T) {
 		Providers: map[string]override{
 			"commandcode": {API: "anthropic-messages", DisplayName: "Command Code (llm-proxy)"},
 		},
-		Default: &struct {
-			Provider string `yaml:"provider"`
-			Model    string `yaml:"model"`
-		}{Provider: "opencode", Model: "deepseek-v4.1-flash"},
+		Default: &defaultOverride{Provider: "opencode", Model: "deepseek-v4.1-flash"},
 	}
 	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: value})
 	if err != nil {
@@ -370,5 +364,177 @@ func TestRouteIdsUseTheShellPrefixOnlyOnce(t *testing.T) {
 	}
 	if !strings.Contains(string(custom), "mygateway-grok:") {
 		t.Fatalf("--shell was ignored:\n%s", custom)
+	}
+}
+
+// protoOf reads the api a generated route declares.
+func protoOf(t *testing.T, generated []byte, routeID string) string {
+	t.Helper()
+	current := ""
+	for _, line := range strings.Split(string(generated), "\n") {
+		if strings.HasPrefix(line, "      llm-proxy-") && strings.HasSuffix(line, ":") {
+			current = strings.TrimSuffix(strings.TrimSpace(line), ":")
+			continue
+		}
+		if current != routeID {
+			continue
+		}
+		if strings.HasPrefix(line, "        api: ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "        api: "))
+		}
+	}
+	return ""
+}
+
+func withProtocol(list []remoteModel, protocol string) []remoteModel {
+	out := make([]remoteModel, len(list))
+	copy(out, list)
+	for index := range out {
+		out[index].Protocol = protocol
+	}
+	return out
+}
+
+// TestGeneratorFollowsTheListingProtocol is the change that makes five of this
+// deployment's seven override entries redundant.
+//
+// The generator used to default to `openai-chat` regardless of the listing, so a
+// route the listing described correctly still needed a hand-written override. The
+// cost was measured: with an empty override file the snapshot declared seven chat
+// routes and five of them answered 404 (`unknown model`, and for ais-openai an
+// empty-body upstream 404).
+func TestGeneratorFollowsTheListingProtocol(t *testing.T) {
+	cases := []struct{ advertised, want string }{
+		{"anthropic-messages", "anthropic-messages"},
+		{"openai-responses", "openai-responses"},
+		// DSH spells chat `openai-completions`; reading only `openai-chat` would
+		// treat this as "no opinion" and fall through to responses.
+		{"openai-completions", "openai-chat"},
+		// A listing that names nothing gets DSH's fallback, not chat.
+		{"", "openai-responses"},
+	}
+	for _, tc := range cases {
+		models := withProtocol([]remoteModel{remote("m", "owner", 1000, "high")}, tc.advertised)
+		out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+		if err != nil {
+			t.Fatalf("%q: %v", tc.advertised, err)
+		}
+		if got := protoOf(t, out, "llm-proxy-owner"); got != tc.want {
+			t.Fatalf("advertised %q generated api %q, want %q", tc.advertised, got, tc.want)
+		}
+	}
+}
+
+// TestGeneratorOverrideStillWins keeps the escape hatch: a route proven on another
+// wire must be recordable, and the generated comment has to say which value it
+// overrode so a reviewer can tell a measurement from a translation.
+func TestGeneratorOverrideStillWins(t *testing.T) {
+	models := withProtocol([]remoteModel{remote("m", "opencode", 1000, "high")}, "openai-responses")
+	value := overrides{Providers: map[string]override{"opencode": {API: "openai-chat"}}}
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := protoOf(t, out, "llm-proxy-opencode"); got != "openai-chat" {
+		t.Fatalf("api = %q, want the override's openai-chat", got)
+	}
+	if !strings.Contains(string(out), "advertised: openai-responses; applied: openai-chat (override)") {
+		t.Fatalf("the generated comment does not name the override:\n%s", out)
+	}
+}
+
+// TestGeneratorDropsAMixedProtocolGroup pins DSH's all-or-nothing rule: a route
+// whose rows disagree has no single wire, and generating one would produce routes
+// that fail at the first request instead of a shorter list.
+func TestGeneratorDropsAMixedProtocolGroup(t *testing.T) {
+	models := []remoteModel{
+		{ID: "a", OwnedBy: "mixed", Protocol: "anthropic-messages", ContextWindow: 1000},
+		{ID: "b", OwnedBy: "mixed", Protocol: "openai-chat", ContextWindow: 1000},
+		{ID: "c", OwnedBy: "clean", Protocol: "openai-responses", ContextWindow: 1000},
+	}
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "llm-proxy-mixed:") {
+		t.Fatalf("a mixed-protocol group was generated:\n%s", out)
+	}
+	if got := protoOf(t, out, "llm-proxy-clean"); got != "openai-responses" {
+		t.Fatalf("the clean group = %q, want openai-responses", got)
+	}
+	if !strings.Contains(string(out), "is not generated") {
+		t.Fatalf("the dropped group left no explanation:\n%s", out)
+	}
+}
+
+// TestGeneratorWritesInputModalities pins the field the loader already read and
+// the generator never wrote: without it, the next `models sync` erased a
+// hand-edited text-only declaration and the route went back to accepting images
+// its endpoint refuses.
+func TestGeneratorWritesInputModalities(t *testing.T) {
+	models := []remoteModel{{
+		ID: "text-only", OwnedBy: "owner", ContextWindow: 1000,
+		InputModalities: []string{"text", "audio"},
+	}}
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "inputModalities:\n              - text\n") {
+		t.Fatalf("inputModalities missing or unfiltered:\n%s", out)
+	}
+	if strings.Contains(string(out), "- audio") {
+		t.Fatalf("a modality this encoder cannot send was written:\n%s", out)
+	}
+}
+
+// TestGeneratorWritesTheDefaultReasoningEffort pins the field that differed
+// between the two harnesses' default model entries.
+func TestGeneratorWritesTheDefaultReasoningEffort(t *testing.T) {
+	models := withProtocol([]remoteModel{{ID: "m", OwnedBy: "owner", ContextWindow: 1000,
+		Reasoning: remoteReasoning{DefaultEffort: "high", Efforts: []string{"low", "high"}}}}, "openai-chat")
+	value := overrides{Default: &defaultOverride{Provider: "owner", Model: "m", ReasoningEffort: "low"}}
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy", Overrides: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "reasoningEffort: low") {
+		t.Fatalf("the default's reasoningEffort was not written:\n%s", out)
+	}
+}
+
+// TestFiveNoOpOverridesAreRedundant is the regression that lets this deployment's
+// override file drop five of its seven `api:` lines.
+//
+// It states the property the removal depends on: a provider whose override merely
+// restates its listing generates the same bytes as one with no override at all. If
+// the generator ever stops reading the listing, this fails and the five entries
+// have to come back before the file is trimmed again.
+func TestFiveNoOpOverridesAreRedundant(t *testing.T) {
+	owners := map[string]string{
+		"ais-anthropic": "anthropic-messages",
+		"ais-openai":    "openai-responses",
+		"codex":         "openai-responses",
+		"commandcode":   "anthropic-messages",
+		"compass-api":   "anthropic-messages",
+	}
+	for owner, protocol := range owners {
+		models := withProtocol([]remoteModel{remote("m", owner, 1000, "high")}, protocol)
+		bare, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restated, err := Generate(models, GenerateOptions{
+			SourceURL: "http://proxy",
+			Overrides: overrides{Providers: map[string]override{owner: {API: protocol}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The restated form adds one provenance comment (`advertised: X; applied:
+		// X`), so compare what the patch declares rather than its bytes.
+		if got, want := protoOf(t, restated, "llm-proxy-"+owner), protoOf(t, bare, "llm-proxy-"+owner); got != want {
+			t.Fatalf("%s: restating the listing's protocol changed the route from %q to %q", owner, want, got)
+		}
 	}
 }

@@ -108,6 +108,12 @@ Options:
                            (default https://api.deepseek.com/v1)
       --tool-root DIR      fallback workspace when a session has no cwd
                            (default: process working directory)
+      --model-listing-dynamic ID=URL
+                           discover providers and models from GET {url}/v1/models
+                           at runtime (repeatable; optional ,groupByProviders=true|false,
+                           ,keyEnv=ENV and ,agent-runner=NAME). Defaults to
+                           llm-proxy=http://127.0.0.1:8890,groupByProviders=true,
+                           agent-runner=dsh; pass "off" to serve the patch only
   -v, --version            print the version
   -h, --help               show this help
 
@@ -141,7 +147,7 @@ var valueFlags = map[string]bool{
 	"--assets-dir": true, "--token": true, "--proxy-to": true,
 	"--provider": true, "--model": true, "--reasoning": true,
 	"--protocol": true, "--models": true, "--base-url": true,
-	"--tool-root": true,
+	"--tool-root": true, "--model-listing-dynamic": true,
 }
 
 // splitCommand separates a subcommand and its own flags from the serve flags.
@@ -193,6 +199,7 @@ func Main(args []string) {
 		String("--models", &opts.Models).
 		String("--base-url", &opts.BaseURL).
 		String("--tool-root", &opts.ToolRoot).
+		StringSlice("--model-listing-dynamic", &opts.ModelListingDynamic).
 		Bool("-v,--version", &showVersion).
 		Help("-h,--help", serveHelp).
 		Parse(head)

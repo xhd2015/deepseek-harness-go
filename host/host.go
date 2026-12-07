@@ -105,6 +105,14 @@ type Options struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
+	// ModelListingDynamic lists runtime model-listing shells, the Go half of
+	// DSH's `--model-listing-dynamic`. Empty means the deployment default (see
+	// ApplyDefaults); "off" or "none" serves the static patch only.
+	ModelListingDynamic []string
+	// ModelListingBaseURL overrides the default shell's gateway for a host that
+	// runs the gateway somewhere else. Empty keeps the default.
+	ModelListingBaseURL string
+
 	// routeExplicit is set when the provider/model came from a flag or the
 	// environment rather than from the built-in single-route default.
 	routeExplicit bool
@@ -185,7 +193,47 @@ func (opts *Options) ApplyDefaults() error {
 	if opts.Stderr == nil {
 		opts.Stderr = os.Stderr
 	}
+	opts.applyModelListingDefaults()
 	return nil
+}
+
+// DefaultModelListingSpec is the shell this deployment probes when a host names
+// none.
+//
+// It is spelled out rather than derived because two of its parts cannot be
+// defaulted later: `groupByProviders=true` is the flag's default and not the
+// profile's, and without it every grouped route would be named `llm-proxy`
+// instead of `llm-proxy-opencode`, orphaning the selections existing sessions
+// already recorded. `agent-runner=dsh` is what narrows a gateway that serves one
+// upstream per client variant to this client's rows.
+const (
+	DefaultModelListingBaseURL = "http://127.0.0.1:8890"
+	DefaultModelListingID      = "llm-proxy"
+)
+
+// applyModelListingDefaults fills the runtime listing shells.
+func (opts *Options) applyModelListingDefaults() {
+	if len(opts.ModelListingDynamic) == 1 {
+		switch strings.ToLower(strings.TrimSpace(opts.ModelListingDynamic[0])) {
+		case "off", "none":
+			// An explicit opt-out. It exists because the default is on: a
+			// deployment with no gateway, and every test that wants the static
+			// layer alone, needs a way to say so.
+			opts.ModelListingDynamic = []string{}
+			return
+		}
+	}
+	if len(opts.ModelListingDynamic) > 0 {
+		return
+	}
+	baseURL := strings.TrimSpace(opts.ModelListingBaseURL)
+	if baseURL == "" {
+		baseURL = DefaultModelListingBaseURL
+	}
+	opts.ModelListingDynamic = []string{
+		DefaultModelListingID + "=" + baseURL +
+			",groupByProviders=true,agent-runner=" + modelconfig.DefaultLiveAgentRunner,
+	}
 }
 
 // NewServer builds a server and its cleanup function.
@@ -222,6 +270,24 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
+	// The runtime listing overlays the static catalog. Boot does not wait for it:
+	// a probe that cannot answer leaves the static routes served, which is exactly
+	// what DSH does with its own hand-declared providers. Nothing here depends on
+	// the patch having been rewritten into a dynamic route.
+	staticCatalog := catalog
+	shells, overridesPath, err := liveShells(opts, catalog, logf)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
+	warnedReplacements := map[string]bool{}
+	// mergeOverlay is pure: it takes the overlay it should apply, so the first
+	// surface and every later one come through the same function.
+	mergeOverlay := func(providers []modelconfig.Provider) (*modelconfig.Catalog, map[string]*llm.Client) {
+		merged := mergeLive(staticCatalog, providers, logf, warnedReplacements)
+		return merged, buildClients(merged)
+	}
+	var live *liveSurface
 	// The session store is handed to the runner as well: compaction and the
 	// manual /compact path open a session by id, with no handle in hand.
 	runner := agent.New(agent.Config{
@@ -258,6 +324,24 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		},
 		Logf: logf,
 	})
+	// The controller is built here, wired below, and only then told to probe: its
+	// callback closes over the runner, so the runner has to exist first. The routes
+	// arrive as the callback's argument rather than through a shared variable,
+	// which is what makes a probe that finishes before this line still correct.
+	live = startLiveOverlay(opts, shells, overridesPath, logf)
+	if live != nil {
+		live.install(func(providers []modelconfig.Provider) {
+			merged, mergedClients := mergeOverlay(providers)
+			runner.ReplaceSurface(agent.NewSurface(merged, mergedClients))
+		})
+		if merged, mergedClients := mergeOverlay(live.controller.Routes()); merged != nil {
+			catalog, clients = merged, mergedClients
+			runner.ReplaceSurface(agent.NewSurface(catalog, clients))
+		}
+		// Installed after the callback so a wait that returns immediately still
+		// finds the surface it was waiting for already in place.
+		runner.SetAwaitCatalog(live.awaitReady)
+	}
 	// The summarizer needs the runner it belongs to, so it is installed after
 	// construction and before the runner serves anything. Installing it here rather
 	// than inside the literal is what lets a compaction write a real summary instead
@@ -309,6 +393,12 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 				APIKey:    opts.APIKey,
 			}, logf)
 		},
+		RefreshLive: func(ctx context.Context) error {
+			if live == nil {
+				return nil
+			}
+			return live.refresh(ctx)
+		},
 		Logf: logf,
 	})
 	serviceRef = service
@@ -347,6 +437,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	go runScheduleLoop(loopCtx, runner, store, scheduleService, logf)
 	cleanup := func() {
 		stopLoop()
+		if live != nil {
+			live.stop()
+		}
 		runner.Close()
 		_ = store.Close()
 	}
@@ -483,12 +576,24 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 		}
 	}
 
+	clients := buildClients(catalog)
+	return catalog, clients, nil
+}
+
+// buildClients builds one client per route.
+//
+// One client per route, not per provider: the compat flags belong to the model,
+// so a provider with one quirk-free model and one that always names its finish
+// reason cannot share a client. A catalog and the clients built for it are
+// always produced together — a refresh that swapped one without the other would
+// resolve a new model against a map that never heard of it.
+func buildClients(catalog *modelconfig.Catalog) map[string]*llm.Client {
+	if catalog == nil {
+		return nil
+	}
 	clients := make(map[string]*llm.Client, catalog.RouteCount())
 	for _, provider := range catalog.Providers {
 		for _, model := range provider.Models {
-			// One client per route, not per provider: the compat flags belong to the
-			// model, so a provider with one quirk-free model and one that always
-			// names its finish reason cannot share a client.
 			clients[modelRouteKey(provider.ID, model.ID)] = llm.New(llm.Config{
 				BaseURL:  provider.BaseURL,
 				APIKey:   provider.APIKey,
@@ -500,7 +605,7 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 			})
 		}
 	}
-	return catalog, clients, nil
+	return clients
 }
 
 func modelRouteKey(provider, model string) string { return provider + "\x00" + model }

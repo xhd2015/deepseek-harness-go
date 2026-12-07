@@ -1945,7 +1945,15 @@ func encodeAnthropicRequest(req Request) []byte {
 		}
 		body["tools"] = tools
 	}
+	// A cap this small cannot hold a thinking budget: the answer alone would have
+	// no room. Asking for thinking anyway sends `max_tokens: 1` beside
+	// `budget_tokens: 1024`, and Anthropic requires the budget to be strictly
+	// below the cap, so the request is refused before it starts. Omitting the
+	// block runs the turn without thinking instead, which is what the cap says.
 	thinking := req.ReasoningEffort != "" && req.ReasoningEffort != "off" && req.ReasoningEffort != "none"
+	if thinking && maxTokens <= anthropicMinAnswerTokens {
+		thinking = false
+	}
 	if thinking {
 		budget := anthropicThinkingBudget(req.ReasoningEffort)
 		// Thinking and the answer share max_tokens. Fit the budget inside it

@@ -2,23 +2,30 @@ package modelconfig
 
 // This file generates the cordis patch that LoadPatch reads.
 //
-// Why a generator rather than runtime discovery: the proxy already publishes
-// every route it serves (GET /v1/models, with owned_by, protocol,
-// context_window, max_tokens and reasoning efforts), but the catalog dsh-go
-// serves comes from one YAML file. Writing that file by hand is how this
-// machine ended up declaring two of the proxy's seven providers — every other
-// route was unreachable and a stale selection looked like a backend bug.
+// Why a snapshot at all, now that the server discovers routes at runtime: the
+// proxy publishes every route it serves (GET /v1/models, with owned_by, protocol,
+// context_window, max_tokens and reasoning efforts), and a runtime probe answers
+// with all of them. What a probe cannot do is answer before it has run, or while
+// the gateway is down. The file covers exactly those two spans. Writing it by
+// hand is also how this machine ended up declaring two of the proxy's seven
+// providers — every other route was unreachable and a stale selection looked
+// like a backend bug.
+//
+// What this generator is, after the runtime listing landed: a snapshot. The
+// server discovers routes at runtime (modelconfig/live.go, host/live.go) and the
+// patch is the floor it serves before the first probe answers and whenever the
+// gateway is unreachable. `--check` therefore stays a CI gate on the snapshot's
+// agreeing with the listing, not a statement that the listing is the only truth.
 //
 // Two things the generator deliberately does NOT take from the listing:
 //
 //   - protocol. The listing says openai-responses for the opencode routes while
-//     the patch in use says openai-chat, so the advertised value is not what
-//     this deployment talks. Overrides decide, and the wire is proven by a real
+//     the snapshot in use says openai-chat, and sessions on it work. Overrides
+//     decide here; the runtime route follows the listing and is proven by a real
 //     prompt (see docs/models-sync.md).
-//   - context_window. A route can advertise 1000000 and still reject a 203k
-//     request; compaction sizes the window it is given, so copying the
-//     advertised number reintroduces over-window requests. Overrides decide,
-//     otherwise the value is capped.
+//   - context_window, in the sense of bounding it. The advertised value is
+//     copied verbatim, the way DSH's capacity() reads it, and an override is the
+//     only thing that may contradict the listing.
 //
 // The output is sorted and free of timestamps so two runs over the same input
 // produce identical bytes — `--check` can then be a CI gate instead of a diff
@@ -30,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -37,6 +45,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/xhd2015/deepseek-harness-go/llm"
 )
 
 // DefaultProxyURL is where llm-proxy serves its aggregate catalog.
@@ -76,10 +86,19 @@ type overrides struct {
 	Models map[string]override `yaml:"models"`
 	// Default is the agent-default-model entry; absent keeps the first provider
 	// and its first model, in sorted order.
-	Default *struct {
-		Provider string `yaml:"provider"`
-		Model    string `yaml:"model"`
-	} `yaml:"agentDefault"`
+	Default *defaultOverride `yaml:"agentDefault"`
+}
+
+// defaultOverride is the agent-default-model half of the hand-written file.
+type defaultOverride struct {
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	// ReasoningEffort is the level a new session starts on, DSH's
+	// `agent-default-model` field of the same name. It was missing here, so a
+	// deployment whose DSH profile names `high` started every dsh-go session on
+	// the model's own default instead — the same model, two harnesses, two
+	// different levels, and nothing on either side said so.
+	ReasoningEffort string `yaml:"reasoningEffort"`
 }
 
 // LoadOverrides reads the hand-written file. A missing file is not an error:
@@ -99,6 +118,37 @@ func LoadOverrides(path string) (overrides, error) {
 	return value, nil
 }
 
+// OverrideLayer is the hand-written override file in the shape the runtime
+// listing needs.
+//
+// It is the same file `models sync` reads (`cordis.overrides.yml`, beside the
+// patch). The generator applies it once, when it writes the snapshot; the
+// runtime has to apply it again on every probe, because a successful listing
+// replaces the whole provider it names — the snapshot's numbers go with it.
+type OverrideLayer struct {
+	BaseURL   string
+	APIKey    string
+	Providers map[string]override
+	Models    map[string]override
+}
+
+// LoadOverrideLayer reads the override file for the runtime listing.
+//
+// A missing file yields an empty layer rather than an error: an operator who
+// never wrote one gets the listing and the built-in defaults.
+func LoadOverrideLayer(path string) (OverrideLayer, error) {
+	value, err := LoadOverrides(path)
+	if err != nil {
+		return OverrideLayer{}, err
+	}
+	return OverrideLayer{
+		BaseURL:   strings.TrimSpace(value.BaseURL),
+		APIKey:    strings.TrimSpace(value.APIKey),
+		Providers: value.Providers,
+		Models:    value.Models,
+	}, nil
+}
+
 type remoteReasoning struct {
 	DefaultEffort string   `json:"default_effort"`
 	Disabled      bool     `json:"disabled"`
@@ -113,14 +163,27 @@ type remoteModel struct {
 	ContextWindow int             `json:"context_window"`
 	MaxTokens     int             `json:"max_tokens"`
 	Reasoning     remoteReasoning `json:"reasoning"`
+	// InputModalities is what the endpoint accepts. It was read by the patch
+	// loader and by the runtime listing but never written by this generator, so a
+	// hand-edited modality survived until the next `models sync` erased it — and a
+	// text-only route kept being offered images it cannot take.
+	InputModalities []string `json:"input_modalities"`
 }
 
 // FetchModels reads the proxy's aggregate listing.
-func FetchModels(ctx context.Context, baseURL string, client *http.Client) ([]remoteModel, error) {
+//
+// `agentRunner` narrows the answer to one client's variants, the same query the
+// runtime probe sends (modelconfig/live.go). Passing it here keeps the snapshot
+// describing the same route set the server will serve; without it the snapshot
+// carries `-from-codex` and `-from-grok` variants this client never selects.
+func FetchModels(ctx context.Context, baseURL, agentRunner string, client *http.Client) ([]remoteModel, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 20 * time.Second}
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/v1/models"
+	if runner := strings.TrimSpace(agentRunner); runner != "" {
+		endpoint += "?agent-runner=" + url.QueryEscape(runner)
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -263,9 +326,15 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		if displayName == "" {
 			displayName = providerID
 		}
-		api := strings.TrimSpace(providerOverride.API)
+		api, apiNote := providerProtocol(list, providerOverride)
 		if api == "" {
-			api = "openai-chat"
+			// A group whose rows disagree has no single wire. DSH drops it rather
+			// than serving half its models somewhere they cannot answer
+			// (packages/llm/llm-pi-ai/src/live-catalog.ts: `if (protocols.size > 1)
+			// continue`), and a snapshot that invented one would be a list of
+			// routes that fail at the first request instead of a shorter list.
+			fmt.Fprintf(&out, "      # %s is not generated: %s\n", routeID, apiNote)
+			continue
 		}
 		reasoning := strings.TrimSpace(providerOverride.Reasoning)
 		if reasoning == "" {
@@ -276,6 +345,9 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		fmt.Fprintf(&out, "        displayName: %s\n", yamlScalar(displayName))
 		if providerOverride.Reason != "" {
 			fmt.Fprintf(&out, "        # %s\n", providerOverride.Reason)
+		}
+		if apiNote != "" {
+			fmt.Fprintf(&out, "        # %s\n", apiNote)
 		}
 		fmt.Fprintf(&out, "        api: %s\n", api)
 		fmt.Fprintf(&out, "        baseURL: %s\n", yamlScalar(baseURL))
@@ -313,6 +385,17 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 			if maxTokens > 0 {
 				fmt.Fprintf(&out, "            maxTokens: %d\n", maxTokens)
 			}
+			// Written whenever the listing states it, so a route that accepts only
+			// text stops being offered images. A listing that says nothing leaves
+			// the line out, which the loader reads as "undeclared" and treats as
+			// capable — the same split DSH draws between its static default
+			// (`['text']`) and a live row's `['text','image']`.
+			if modalities := model.Modalities(); len(modalities) > 0 {
+				out.WriteString("            inputModalities:\n")
+				for _, modality := range modalities {
+					fmt.Fprintf(&out, "              - %s\n", yamlScalar(modality))
+				}
+			}
 			efforts := sortedEfforts(model.Reasoning.Efforts)
 			if len(efforts) > 0 {
 				out.WriteString("            reasoningEfforts:\n")
@@ -325,10 +408,41 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 
 	defaultProvider, defaultModel := resolveDefault(opts.Overrides, providers, byProvider, shell)
 	if defaultProvider != "" && defaultModel != "" {
-		fmt.Fprintf(&out, "- id: agent-default-model\n  config:\n    provider: %s\n    model: %s\n",
+		fmt.Fprintf(&out, "- id: agent-default-model\n  config:\n    provider: %s\n    model: %s",
 			yamlScalar(defaultProvider), yamlScalar(defaultModel))
+		if effort := defaultReasoningEffort(opts.Overrides, byProvider, defaultProvider, defaultModel, shell); effort != "" {
+			fmt.Fprintf(&out, "\n    reasoningEffort: %s", yamlScalar(effort))
+		}
+		out.WriteString("\n")
 	}
 	return []byte(out.String()), nil
+}
+
+// defaultReasoningEffort is the level a new session starts on.
+//
+// An explicit `agentDefault.reasoningEffort` wins. Absent one, the model's
+// majority effort is written out, which is the same level the route would apply
+// anyway — writing it makes the choice visible in the snapshot instead of living
+// only in the generator's head, and it is what lets a reader compare the two
+// harnesses' defaults without running either.
+func defaultReasoningEffort(value overrides, byProvider map[string][]remoteModel, providerID, modelID, shell string) string {
+	if value.Default != nil {
+		if effort := normalizeEffort(value.Default.ReasoningEffort); effort != "" {
+			return effort
+		}
+	}
+	owner := strings.TrimPrefix(providerID, shell+"-")
+	for _, model := range byProvider[owner] {
+		if model.ID != modelID {
+			continue
+		}
+		for _, effort := range sortedEfforts(model.Reasoning.Efforts) {
+			if effort == strings.ToLower(strings.TrimSpace(model.Reasoning.DefaultEffort)) {
+				return effort
+			}
+		}
+	}
+	return ""
 }
 
 // windowFor decides the declared window and the comment that explains it.
@@ -359,6 +473,95 @@ func windowFor(model remoteModel, modelOverride override) (int, string) {
 		return advertised, fmt.Sprintf("advertised: %d; applied: %d", advertised, advertised)
 	}
 	return 0, "advertised: none; no window declared, compaction uses the catalog default"
+}
+
+// providerProtocol decides the wire one generated route declares.
+//
+// The order is DSH's, and it is the reverse of what this generator used to do:
+//
+//	an override, then the listing, then openai-responses.
+//
+// The old order put `openai-chat` ahead of the listing, which meant every route
+// the listing described correctly still needed a hand-written override to avoid
+// being generated on the wrong wire. Five of this deployment's seven providers
+// carried one for exactly that reason, and an empty override file generated seven
+// routes where five answered 404. Reading the listing first makes those overrides
+// redundant instead of load-bearing.
+//
+// An override still wins: DSH's live synthesis has no way to contradict a listing
+// (its shell spec and ModelOverride both lack `api`), but the routes this
+// deployment has proven on another wire are a measurement, not a translation, and
+// the snapshot has to be able to record one.
+//
+// `openai-responses` is the fallback because that is DSH's
+// (`?? 'openai-responses'` in live-catalog.ts): a gateway that left protocols
+// unlabelled is the Responses-speaking one, and defaulting to chat would be a
+// guess in the other direction.
+//
+// The second return carries a comment line: which value won, and why it is not
+// the listing's. A reviewer asking "did the listing move or did someone pin this"
+// finds the answer in the file instead of in a commit.
+func providerProtocol(list []remoteModel, providerOverride override) (string, string) {
+	advertised, mixed := listingProtocol(list)
+	advertisedText := "none"
+	if mixed {
+		advertisedText = "mixed"
+	} else if advertised != "" {
+		advertisedText = advertised
+	}
+	// A group whose rows disagree has no single wire. DSH drops it rather than
+	// serving half its models somewhere they cannot answer; an override does not
+	// rescue it either, because the models it would misroute are the ones that
+	// named the other protocol.
+	if mixed && strings.TrimSpace(providerOverride.API) == "" {
+		return "", "rows advertise more than one protocol, so this route has no single wire"
+	}
+	if override := strings.TrimSpace(providerOverride.API); override != "" {
+		normalized := normalizeProtocol(override)
+		if normalized == "" {
+			// A hand-written value the encoder cannot speak is a configuration
+			// mistake; writing it through would produce a route that nothing can
+			// call.
+			return "", fmt.Sprintf("api %q is not a protocol this build speaks", override)
+		}
+		if normalized != advertised {
+			return normalized, fmt.Sprintf("advertised: %s; applied: %s (override)", advertisedText, normalized)
+		}
+		return normalized, fmt.Sprintf("advertised: %s; applied: %s", advertisedText, normalized)
+	}
+	if advertised != "" {
+		return advertised, ""
+	}
+	return llm.ProtocolOpenAIResponses, "advertised: none; applied: openai-responses (DSH's fallback)"
+}
+
+// listingProtocol is the one wire a provider's rows agree on, or empty when they
+// disagree.
+//
+// A row that names no protocol has no opinion and does not count as disagreement,
+// which is DSH's rule: it filters the set to the rows that do name one. An
+// unsupported wire is reported and treated as no opinion, because the alternative
+// is generating a route that cannot answer.
+func listingProtocol(list []remoteModel) (string, bool) {
+	protocol := ""
+	for _, model := range list {
+		raw := strings.TrimSpace(model.Protocol)
+		if raw == "" {
+			continue
+		}
+		current := normalizeProtocol(raw)
+		if current == "" {
+			continue
+		}
+		if protocol == "" {
+			protocol = current
+			continue
+		}
+		if current != protocol {
+			return "", true
+		}
+	}
+	return protocol, false
 }
 
 // majorityDefaultEffort picks the effort most of a provider's models start on.
@@ -460,8 +663,11 @@ type SyncOptions struct {
 	// DryRun prints the generated patch without writing it.
 	DryRun bool
 	// Shell prefixes every generated route id. Empty means DefaultShell.
-	Shell  string
-	Client *http.Client
+	Shell string
+	// AgentRunner narrows the listing to one client's variants, the query the
+	// runtime probe sends. Empty lists every variant.
+	AgentRunner string
+	Client      *http.Client
 }
 
 // SyncResult reports what a run produced.
@@ -484,7 +690,7 @@ func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if err != nil {
 		return SyncResult{}, err
 	}
-	models, err := FetchModels(ctx, opts.SourceURL, opts.Client)
+	models, err := FetchModels(ctx, opts.SourceURL, opts.AgentRunner, opts.Client)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -552,4 +758,31 @@ func resolveShell(value string) string {
 		return shell
 	}
 	return DefaultShell
+}
+
+// Modalities is the declared set of input modalities, filtered to what the
+// encoder can actually send.
+//
+// The filter mirrors the runtime listing's: a gateway that names a modality this
+// build cannot carry (audio, video) must not make the route claim it. An empty
+// result means the listing said nothing usable, and the model keeps the loader's
+// "undeclared" treatment rather than an invented list.
+func (m remoteModel) Modalities() []string {
+	out := make([]string, 0, len(m.InputModalities))
+	seen := make(map[string]bool, len(m.InputModalities))
+	for _, raw := range m.InputModalities {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "text":
+			if !seen["text"] {
+				seen["text"] = true
+				out = append(out, "text")
+			}
+		case "image":
+			if !seen["image"] {
+				seen["image"] = true
+				out = append(out, "image")
+			}
+		}
+	}
+	return out
 }

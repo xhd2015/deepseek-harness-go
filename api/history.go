@@ -106,9 +106,27 @@ func (s *Service) status(args json.RawMessage) (any, error) {
 	return map[string]any{"running": running}, nil
 }
 
-// refreshModelCatalog answers models/refreshModelCatalog. dsh-go resolves its
-// routes from a patch file at startup, so a refresh re-reads that file.
+// refreshModelCatalog answers models/refreshModelCatalog.
+//
+// DSH's version re-probes every provider listing before describing the catalog
+// (packages/api/settings-controller/src/models.ts), so a model published a minute
+// ago appears without restarting. dsh-go does the same when a runtime listing is
+// configured: the probe runs first and the static patch is not re-read. A host
+// with no live shell keeps the older behaviour, re-reading the file it was
+// started with, because that file is then the only source.
+//
+// A probe that fails is not a failed refresh: it keeps the previous overlay and
+// the static layer, and the answer still describes what the server serves.
 func (s *Service) refreshModelCatalog(json.RawMessage) (any, error) {
+	if s.cfg.RefreshLive != nil {
+		if err := s.cfg.RefreshLive(context.Background()); err != nil {
+			return nil, &mux.Failure{
+				Code:    CodeCatalogUnchanged,
+				Message: fmt.Sprintf("cannot refresh the model listing: %v", err),
+			}
+		}
+		return s.modelCatalog(nil)
+	}
 	if s.cfg.Runner != nil && s.cfg.ReloadModels != nil {
 		if path := s.cfg.Runner.ModelsPath(); path != "" {
 			catalog, clients, err := s.cfg.ReloadModels(path)

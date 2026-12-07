@@ -113,7 +113,18 @@ func (s *Service) defaultSelection() session.ModelSelection {
 	return sessionSelection(s.catalog().Default)
 }
 
+// catalog is the route catalog this service answers from.
+//
+// It reads the runner's current snapshot first, because a runtime listing
+// replaces whole providers after boot: a service that kept the pointer it was
+// built with would keep describing routes the gateway no longer serves and keep
+// hiding the ones it started serving.
 func (s *Service) catalog() *modelconfig.Catalog {
+	if s.cfg.Runner != nil {
+		if current := s.cfg.Runner.Catalog(); current != nil {
+			return current
+		}
+	}
 	if s.cfg.Catalog != nil {
 		return s.cfg.Catalog
 	}

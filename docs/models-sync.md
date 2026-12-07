@@ -1,8 +1,25 @@
-# Model routes: generate, don't hand-write
+# Model routes: listed at runtime, snapshotted offline
 
-`dsh-go models sync` regenerates the cordis patch that defines every model route
-from the listing llm-proxy publishes. This file records the two decisions that
-are not obvious from the code.
+A dsh-go deployment has two model sources, and they have different jobs:
+
+- **Runtime listing (authoritative).** The server probes `GET {origin}/v1/models`
+  at startup and every hour after a success — DSH's
+  `DEFAULT_MODELS_MAX_AGE_MS`, which this build used to halve to thirty minutes
+  for no benefit. It is the way DSH's `--model-listing-dynamic` behaves. A host
+  that names no flag gets
+  `llm-proxy=http://127.0.0.1:8890,groupByProviders=true,agent-runner=dsh`
+  (`host.Options.ApplyDefaults`), which is the deployment this file is about.
+  `--model-listing-dynamic off` serves the static patch only.
+- **Static snapshot (the floor).** `dsh-go models sync` writes the patch from the
+  same listing. It is what the server serves before the first probe answers, what
+  it keeps serving when the gateway is unreachable, and what a host with no
+  gateway runs on.
+
+They are merged the way DSH merges its own hand-declared providers: every patch
+provider stays served, a successful listing replaces the providers whose ids it
+names, a failed probe keeps the previous overlay, and an empty listing clears its
+own overlay. There is no third "fall back to the file" step, because the file was
+never withdrawn.
 
 ## Why a generator
 
@@ -27,34 +44,94 @@ byte-identical and `--check` is a gate rather than a diff nobody reads.
 `capacity()` in `packages/llm/llm-pi-ai/src/live-catalog.ts` returns the first
 positive number and does not bound it, so a route that advertises a megatoken is
 recorded as a megatoken. A model that advertises nothing gets no `contextWindow`
-line instead of an invented one; compaction then falls back to the catalog default
-window. An override is the only thing that may contradict the listing, and it is
-for a measurement (see the opencode entry: 30000, after a 203k request was
-rejected there).
+line; it is then sized by its route's default and finally by
+`modelconfig.DefaultLiveContextWindow` (1,000,000), which is DSH's
+`DEFAULT_CONTEXT_WINDOW`. It is never sized by another model's window — borrowing
+the catalog default's number is what made 65 routes compact against the 30,000 one
+unrelated route had asked for.
 
-**`protocol`.** The listing says `openai-responses` for the opencode routes while
-the patch in use says `openai-chat`, and sessions on it work. Changing the wire is
-a separate decision from regenerating a list, so overrides own it.
+An override is the only thing that may contradict the listing, and it is for a
+measurement. No window is overridden on this machine: the one that was is gone,
+and why it went is the cautionary half of this document. It pinned
+`llm-proxy-opencode/deepseek-v4.1-flash` to 30,000 after a 203k request was
+rejected on 2026-11-24 — on the bare `opencode` provider, not on this route. The
+route now answers 400,033 prompt tokens, so the pin was costing a 33x compaction
+frequency (trigger 24,000 instead of 800,000) against a megatoken of real
+capacity.
+
+The runtime applies that file on every probe (`host/live.go`), so the number
+survives a successful listing. Without that re-read, a successful probe would
+replace the whole provider and take the measured window with it.
+
+**`protocol`.** The listing says `openai-responses` for the opencode and grok
+routes, and both wires answer on them — a two-step tool loop completed on each.
+The patch in use says `openai-chat`, which is the wire with the usage history, so
+those two carry an override and the other five do not. Deleting those two lines is
+a supported choice and is what makes this file behave exactly as DSH does.
 
 ## Overrides
 
-Hand-written, beside the generated patch, never overwritten:
+Hand-written, beside the patch, never written by any command:
 
 ```yaml
 # cordis.overrides.yml
-cap: 128000
+baseURL: http://127.0.0.1:8890
+apiKey: local-proxy
 providers:
   commandcode:
     api: anthropic-messages
     displayName: Command Code (llm-proxy)
 models:
-  opencode/deepseek-v4.1-flash:
-    contextWindow: 30000
-    reason: "203k rejected; keep the value compaction was tuned to"
+  llm-proxy-compass-api/claude-opus-5-5:
+    contextWindow: 200000
+    reason: "the gateway answers 400 past 200k; the listing claims 1000000"
 agentDefault:
   provider: opencode
   model: deepseek-v4.1-flash
+  reasoningEffort: high
 ```
+
+`agentDefault` accepts `provider`, `model` and `reasoningEffort`. All three are
+generator-only: they decide what `agent-default-model` says in the patch, and the
+runtime reads that entry, not this file. Until 2026-12-07 `reasoningEffort` was
+missing here, so a deployment that named `high` generated a patch that named
+none and every session started on the model's own default instead.
+
+`models` keys are looked up in three spellings, most specific first, so both the
+generator's key and DSH's exist without a migration:
+
+1. `{shell}-{owned_by}/{model id}` — what `models sync` writes, and what the files
+   on this machine contain;
+2. `{owned_by}/{model id}`;
+3. `{model id}` — DSH's `modelOverrides[row.id]`.
+
+`providers` keys are `owned_by`. The wire a generated route declares is decided in
+this order, which is DSH's:
+
+1. an explicit `api:` here;
+2. the listing's `protocol`;
+3. `openai-responses` — DSH's fallback (`?? 'openai-responses'` in
+   `live-catalog.ts`), for a gateway that labels nothing.
+
+This used to be "override, else `openai-chat`", and the difference matters: with
+that order a route the listing already described correctly still needed a
+hand-written entry to avoid being generated on the wrong wire. Five of this
+deployment's seven `api:` lines existed for no other reason, and an empty
+`providers:` block generated seven chat routes where five answered 404
+(`unknown model`, and on `ais-openai` an upstream 404 with an empty body).
+
+Two spellings of Chat Completions are accepted, because the two harnesses use
+different names for the same wire: `openai-chat` here, `openai-completions` in
+DSH's `PROTOCOLS` table. Reading only one of them would treat a listing written in
+the other's vocabulary as "no opinion" and fall through to `openai-responses`.
+`google-generative-ai` is named rather than silently rerouted: this build has no
+encoder for it, so a route advertising it is reported instead of served on a wire
+it does not answer.
+
+A group whose rows advertise more than one protocol is not generated at all, and
+the patch says so on a comment line. DSH drops such a group for the same reason —
+one route speaks one protocol — and generating it anyway would produce routes that
+fail at the first request instead of a shorter list.
 
 ## Naming
 
@@ -82,12 +159,14 @@ bare-name patch, 490 under the prefixed one. The ten that still do not are real
 gaps, not naming: `stub`/`opencode-go` providers that never existed here, and two
 model ids the gateway no longer lists.
 
-### baseURL is not part of the naming rule
+### baseURL follows the protocol at runtime
 
-DSH gives an `anthropic-messages` route the bare origin, because its client
-appends `/v1/messages` itself. dsh-go appends only the path (`llm/stream.go`:
-`BaseURL + "/messages"`), so the generated `baseURL` keeps the `/v1` for every
-protocol. Copying the DSH shape here would request `origin/messages`.
+dsh-go appends only the path (`llm/stream.go`: `BaseURL + "/messages"`), so it
+needs the `/v1` in `baseURL` for every protocol. A runtime route therefore uses
+`{origin}/v1` for chat and responses and the bare `{origin}` for
+`anthropic-messages`, matching what DSH synthesizes. The generated patch keeps
+`{origin}/v1` for every protocol because that is what the routes on this machine
+were proven against.
 
 ## Proving a new protocol
 

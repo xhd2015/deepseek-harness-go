@@ -95,6 +95,20 @@ type Provider struct {
 	BaseURL  string  `json:"baseURL"`
 	APIKey   string  `json:"-"`
 	Models   []Model `json:"models"`
+	// DefaultContextWindow and DefaultMaxTokens size a model on this route that
+	// declares neither. DSH keeps them per route (`defaultContextWindow` /
+	// `defaultMaxTokens` on a provider profile); zero defers to the catalog.
+	DefaultContextWindow int `json:"defaultContextWindow,omitempty"`
+	DefaultMaxTokens     int `json:"defaultMaxTokens,omitempty"`
+	// The runtime-listing knobs, DSH's provider profile fields of the same names.
+	// A route that sets ModelListingMode to "dynamic" is discovered at runtime
+	// instead of read from this file; `models sync` never writes it.
+	ModelListingMode string `json:"modelListingMode,omitempty"`
+	GroupByProviders bool   `json:"groupByProviders,omitempty"`
+	APIKeyEnv        string `json:"apiKeyEnv,omitempty"`
+	AgentRunner      string `json:"agentRunner,omitempty"`
+	ModelsTimeoutMs  int    `json:"modelsTimeoutMs,omitempty"`
+	ModelsMaxAgeMs   int    `json:"modelsMaxAgeMs,omitempty"`
 }
 
 // Failure reports a provider that could not be loaded.
@@ -109,6 +123,14 @@ type Catalog struct {
 	Default   Selection  `json:"default"`
 	Providers []Provider `json:"providers"`
 	Failures  []Failure  `json:"failures"`
+	// DefaultContextWindow and DefaultMaxTokens are the route-level fallbacks a
+	// model inherits when it declares neither. DSH resolves these per model
+	// (`packages/llm/llm-pi-ai/src/catalog.ts`: entry, then installed catalog,
+	// then the route's default), never by borrowing the default model's number —
+	// borrowing it is what made 65 undeclared routes compact against a 30,000
+	// window that one unrelated route had asked for.
+	DefaultContextWindow int `json:"defaultContextWindow,omitempty"`
+	DefaultMaxTokens     int `json:"defaultMaxTokens,omitempty"`
 }
 
 // Route is a resolved provider/model pair ready for a client call.
@@ -121,6 +143,13 @@ type Route struct {
 	APIKey        string
 	ContextWindow int
 	MaxTokens     int
+	// ContextWindowInherited says the window came from the route's default rather
+	// than from this model's own declaration. A budget recorded against an
+	// assumed capacity is a different claim from one recorded against a declared
+	// one, and a compaction that later fails should say which it used.
+	ContextWindowInherited bool
+	// MaxTokensInherited says the output cap came from the route's default.
+	MaxTokensInherited bool
 	// InputModalities is what the resolved route declared it accepts. Empty means
 	// undeclared, which callers treat as capable.
 	InputModalities []string
@@ -176,6 +205,15 @@ func LoadPatch(path string) (*Catalog, error) {
 	if len(catalog.Providers) == 0 {
 		return nil, nil
 	}
+	// A patch-routed catalog inherits DSH's route defaults; a model that
+	// declares nothing is sized by its route, and a route that declares nothing
+	// by these. The legacy Single() keeps its own 128,000 on purpose.
+	if catalog.DefaultContextWindow <= 0 {
+		catalog.DefaultContextWindow = DefaultLiveContextWindow
+	}
+	if catalog.DefaultMaxTokens <= 0 {
+		catalog.DefaultMaxTokens = DefaultLiveMaxTokens
+	}
 	catalog.normalize()
 	return catalog, nil
 }
@@ -196,13 +234,23 @@ type llmPluginPatch struct {
 }
 
 type providerPatch struct {
-	DisplayName string       `yaml:"displayName"`
-	APIKeyEnv   string       `yaml:"apiKeyEnv"`
-	APIKey      string       `yaml:"apiKey"`
-	API         string       `yaml:"api"`
-	BaseURL     string       `yaml:"baseURL"`
-	Reasoning   string       `yaml:"reasoning"`
-	Models      []modelPatch `yaml:"models"`
+	DisplayName string `yaml:"displayName"`
+	APIKeyEnv   string `yaml:"apiKeyEnv"`
+	APIKey      string `yaml:"apiKey"`
+	API         string `yaml:"api"`
+	BaseURL     string `yaml:"baseURL"`
+	Reasoning   string `yaml:"reasoning"`
+	// DefaultContextWindow and DefaultMaxTokens size a model on this route that
+	// declares neither, DSH's route-level defaults.
+	DefaultContextWindow int `yaml:"defaultContextWindow"`
+	DefaultMaxTokens     int `yaml:"defaultMaxTokens"`
+	// The runtime-listing knobs, DSH's provider profile fields of the same names.
+	ModelListingMode string       `yaml:"modelListingMode"`
+	GroupByProviders bool         `yaml:"groupByProviders"`
+	AgentRunner      string       `yaml:"agentRunner"`
+	ModelsTimeoutMs  int          `yaml:"modelsTimeoutMs"`
+	ModelsMaxAgeMs   int          `yaml:"modelsMaxAgeMs"`
+	Models           []modelPatch `yaml:"models"`
 }
 
 type modelPatch struct {
@@ -251,6 +299,32 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 		if err := providers.Content[index+1].Decode(&patch); err != nil {
 			return fmt.Errorf("provider %s: %w", id, err)
 		}
+		// A dynamic route is discovered at runtime, so the protocol this file
+		// would have named is not a fact about it yet: the listing answers that.
+		// Only an explicit `api:` still overrides the wire.
+		if strings.EqualFold(strings.TrimSpace(patch.ModelListingMode), "dynamic") {
+			if strings.TrimSpace(patch.BaseURL) == "" {
+				return fmt.Errorf("provider %s sets modelListingMode: dynamic without a baseURL", id)
+			}
+			if len(patch.Models) > 0 {
+				return fmt.Errorf("provider %s sets modelListingMode: dynamic beside a models list", id)
+			}
+			c.Providers = append(c.Providers, Provider{
+				ID:                   id,
+				Name:                 firstNonEmpty(patch.DisplayName, id),
+				APIKey:               resolveAPIKey(patch),
+				BaseURL:              strings.TrimRight(strings.TrimSpace(patch.BaseURL), "/"),
+				DefaultContextWindow: patch.DefaultContextWindow,
+				DefaultMaxTokens:     patch.DefaultMaxTokens,
+				ModelListingMode:     "dynamic",
+				GroupByProviders:     patch.GroupByProviders,
+				APIKeyEnv:            strings.TrimSpace(patch.APIKeyEnv),
+				AgentRunner:          strings.TrimSpace(patch.AgentRunner),
+				ModelsTimeoutMs:      patch.ModelsTimeoutMs,
+				ModelsMaxAgeMs:       patch.ModelsMaxAgeMs,
+			})
+			continue
+		}
 		protocol := normalizeProtocol(patch.API)
 		if protocol == "" {
 			c.Failures = append(c.Failures, Failure{
@@ -266,6 +340,11 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 			Protocol: protocol,
 			BaseURL:  strings.TrimRight(strings.TrimSpace(patch.BaseURL), "/"),
 			APIKey:   resolveAPIKey(patch),
+			// The route's own defaults travel with the provider so a model that
+			// declares nothing is sized by its route, not by whichever model the
+			// catalog happens to make default.
+			DefaultContextWindow: patch.DefaultContextWindow,
+			DefaultMaxTokens:     patch.DefaultMaxTokens,
 		}
 		if provider.BaseURL == "" {
 			provider.BaseURL = llm.DefaultBaseURL
@@ -470,25 +549,70 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 	if err := model.ImageBudget.Validate(); err != nil {
 		return Route{}, fmt.Errorf("%s/%s: %w", providerID, modelID, err)
 	}
+	window, windowInherited := c.contextWindowFor(provider, model)
+	maxTokens, maxTokensInherited := c.maxTokensFor(provider, model)
 	return Route{
 		Selection: Selection{
 			Provider:        provider.ID,
 			Model:           model.ID,
 			ReasoningEffort: effort,
 		},
-		ProviderName:  provider.Name,
-		ModelName:     model.Name,
-		Protocol:      provider.Protocol,
-		BaseURL:       provider.BaseURL,
-		APIKey:        provider.APIKey,
-		ContextWindow: model.ContextWindow,
-		MaxTokens:     model.MaxTokens,
+		ProviderName:           provider.Name,
+		ModelName:              model.Name,
+		Protocol:               provider.Protocol,
+		BaseURL:                provider.BaseURL,
+		APIKey:                 provider.APIKey,
+		ContextWindow:          window,
+		MaxTokens:              maxTokens,
+		ContextWindowInherited: windowInherited,
+		MaxTokensInherited:     maxTokensInherited,
 
 		InputModalities: model.InputModalities,
 		Efforts:         model.Efforts,
 		ImageBudget:     model.ImageBudget,
 		RetryPolicy:     model.retryPolicy(),
 	}, nil
+}
+
+// contextWindowFor sizes one model, DSH's resolution order: the model's own
+// declaration, then its route's default, then the catalog's.
+//
+// The order deliberately has no "the catalog default model's window" step.
+// Borrowing that number is how sixty-five routes with no declaration inherited
+// a 30,000 window that one unrelated route had asked for, and compacted against
+// it until a four-turn session had compacted four times.
+//
+// The second return reports whether the number was inherited, so a budget that
+// later proves wrong can say which claim it made.
+func (c *Catalog) contextWindowFor(provider *Provider, model *Model) (int, bool) {
+	if model.ContextWindow > 0 {
+		return model.ContextWindow, false
+	}
+	if provider.DefaultContextWindow > 0 {
+		return provider.DefaultContextWindow, true
+	}
+	if c != nil && c.DefaultContextWindow > 0 {
+		return c.DefaultContextWindow, true
+	}
+	return 0, false
+}
+
+// maxTokensFor sizes one model's output cap, by the same order.
+//
+// Zero means the route declared no cap, which the OpenAI protocols take as "no
+// max_tokens field" and which is different from a cap of one token: a request
+// clamped to one token is a request every provider rejects or truncates.
+func (c *Catalog) maxTokensFor(provider *Provider, model *Model) (int, bool) {
+	if model.MaxTokens > 0 {
+		return model.MaxTokens, false
+	}
+	if provider.DefaultMaxTokens > 0 {
+		return provider.DefaultMaxTokens, true
+	}
+	if c != nil && c.DefaultMaxTokens > 0 {
+		return c.DefaultMaxTokens, true
+	}
+	return 0, false
 }
 
 // Single builds a catalog for the legacy single-route configuration.
@@ -538,8 +662,38 @@ func resolveAPIKey(patch providerPatch) string {
 	return strings.TrimSpace(patch.APIKey)
 }
 
+// protocolAliases folds the wire names another harness uses into the ones this
+// encoder speaks.
+//
+// DSH spells Chat Completions `openai-completions`
+// (packages/llm/llm-pi-ai/src/provider.ts PROTOCOLS) while this encoder has always
+// called it `openai-chat`. Reading only the second spelling would treat a listing
+// that adopted DSH's as "no opinion" — `groupProtocol` skips an unrecognized value
+// — and the route would silently fall through to `openai-responses`, which is a
+// protocol switch nobody asked for and nothing reports.
+var protocolAliases = map[string]string{
+	"openai-completions": llm.ProtocolOpenAIChat,
+	// A gateway may name the shape rather than the endpoint; both describe the
+	// same chat-completions wire.
+	"openai-chat-completions": llm.ProtocolOpenAIChat,
+	"chat-completions":        llm.ProtocolOpenAIChat,
+}
+
+// unsupportedProtocols names the wires a listing may advertise that this encoder
+// cannot speak. Naming them is what turns a silent protocol fallback into a
+// diagnostic: DSH also implements `google-generative-ai`, and a gateway serving
+// those routes would otherwise be served through a wire it does not answer.
+var unsupportedProtocols = map[string]string{
+	"google-generative-ai": "Google Generative AI",
+	"google-gemini":        "Google Generative AI",
+}
+
 func normalizeProtocol(value string) string {
-	switch strings.TrimSpace(value) {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if alias, ok := protocolAliases[trimmed]; ok {
+		return alias
+	}
+	switch trimmed {
 	case llm.ProtocolOpenAIChat:
 		return llm.ProtocolOpenAIChat
 	case llm.ProtocolAnthropicMessages:
@@ -549,6 +703,19 @@ func normalizeProtocol(value string) string {
 	default:
 		return ""
 	}
+}
+
+// UnsupportedProtocolReason reports why a listing's protocol cannot be served.
+//
+// An empty result means the value is either supported or absent; a non-empty one
+// is the sentence a warning carries, so a route that a gateway advertises on a
+// wire this build does not implement is named instead of silently rerouted.
+func UnsupportedProtocolReason(value string) string {
+	name, ok := unsupportedProtocols[strings.ToLower(strings.TrimSpace(value))]
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%s is not implemented by this build's encoder", name)
 }
 
 func normalizeEffort(value string) string {
@@ -648,13 +815,33 @@ func mappingValue(node *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-// DefaultContextWindow is the capacity assumed when a catalog entry declares none.
-//
-// Assuming a capacity is what keeps automatic compaction working for a catalog
-// that predates the field: with no window at all there is no pressure to measure,
-// and a long session would simply start failing instead of being compacted.
-// Declaring the real window in the catalog always wins.
+// DefaultContextWindow is the capacity the legacy single-route configuration
+// assumes. It is deliberately not the catalog-wide default: `Single()` predates
+// the patch, and raising its window would change the compaction threshold of
+// every deployment that still runs with no patch at all.
 const DefaultContextWindow = 128000
+
+// DefaultLiveContextWindow is the capacity a patch-routed model inherits when
+// neither it nor its route declares one, DSH's `DEFAULT_CONTEXT_WINDOW`
+// (packages/llm/llm-pi-ai/src/config.ts:82).
+//
+// The two defaults differ because the deployments differ: the gateway catalog
+// describes megatoken routes, and assuming 128,000 for one of them compacts a
+// session at an eighth of the capacity the provider granted. Assuming a
+// capacity at all is what keeps automatic compaction working, since a window of
+// zero measures no pressure and a long session would start failing instead of
+// being compacted.
+const DefaultLiveContextWindow = 1_000_000
+
+// DefaultLiveMaxTokens is the output capability a patch-routed model inherits
+// when neither it nor its route declares one, DSH's `DEFAULT_MAX_TOKENS`
+// (packages/llm/llm-pi-ai/src/config.ts:85).
+//
+// A model with no cap sends no cap: the OpenAI protocols then apply the
+// provider's own ceiling. The Anthropic Messages protocol requires the field,
+// so its encoder keeps `anthropicDefaultMaxTokens` as its last resort rather
+// than inventing one here.
+const DefaultLiveMaxTokens = 128_000
 
 // AcceptsImage reports whether this model declared the image modality.
 //
@@ -680,3 +867,7 @@ func declaresModality(modalities []string, want string) bool {
 	}
 	return false
 }
+
+// Normalize re-points the default at a route the catalog can still serve. It is
+// exported because a live overlay can replace the provider a saved default named.
+func (c *Catalog) Normalize() { c.normalize() }

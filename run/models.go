@@ -23,13 +23,24 @@ Options:
       --out FILE         patch to write (default <data-dir>/profiles/web/cordis.patch.yml)
       --overrides FILE   hand-written overrides (default cordis.overrides.yml beside --out)
       --shell NAME       route prefix for generated provider ids (default llm-proxy)
+      --agent-runner NAME
+                         narrow the listing to one client's variants, the query
+                         the runtime probe sends (default dsh; "all" lists every
+                         variant, which is what an unfiltered gateway serves)
       --check            exit 1 when the file on disk is out of date; write nothing
       --dry-run          print the patch; write nothing
   -h, --help             show help
 
-contextWindow is not copied from the listing: a route can advertise far more
-than it accepts, and compaction sizes itself against this number. Overrides
-decide; otherwise the advertised value is capped (see --overrides).
+The snapshot is not the runtime truth: the server also probes GET /v1/models at
+startup and every 30 minutes, and applies cordis.overrides.yml on top of each
+probe. This command writes the floor it serves before the first probe answers and
+while the gateway is unreachable. --check therefore stays a CI gate on the
+snapshot and the listing agreeing.
+
+contextWindow is copied from the listing verbatim, the way DSH reads it. A route
+that advertises nothing is sized by the route default and then by
+modelconfig.DefaultLiveContextWindow (1000000). An override in --overrides may
+contradict the listing; it is for a measurement.
 `
 
 // runModels handles `dsh-go models sync`.
@@ -58,6 +69,7 @@ func syncModels(args []string, opts Options) {
 		outPath       string
 		overridesPath string
 		shell         string
+		agentRunner   string
 		check         bool
 		dryRun        bool
 	)
@@ -66,6 +78,7 @@ func syncModels(args []string, opts Options) {
 		String("--out", &outPath).
 		String("--overrides", &overridesPath).
 		String("--shell", &shell).
+		String("--agent-runner", &agentRunner).
 		Bool("--check", &check).
 		Bool("--dry-run", &dryRun).
 		Help("-h,--help", modelsHelp).
@@ -93,6 +106,15 @@ func syncModels(args []string, opts Options) {
 		}
 		outPath = filepath.Join(dir, "profiles", "web", "cordis.patch.yml")
 	}
+	// The probe defaults to this client's variants, so the snapshot describes the
+	// same route set the server will serve. "all" is the escape hatch for a
+	// gateway whose variants are all reachable from this deployment.
+	switch strings.ToLower(strings.TrimSpace(agentRunner)) {
+	case "":
+		agentRunner = modelconfig.DefaultLiveAgentRunner
+	case "all", "*":
+		agentRunner = ""
+	}
 	if strings.TrimSpace(overridesPath) == "" {
 		overridesPath = filepath.Join(filepath.Dir(outPath), modelconfig.DefaultOverridesName)
 	}
@@ -102,6 +124,7 @@ func syncModels(args []string, opts Options) {
 		OutPath:       outPath,
 		OverridesPath: overridesPath,
 		Shell:         shell,
+		AgentRunner:   agentRunner,
 		Check:         check,
 		DryRun:        dryRun,
 	})

@@ -180,3 +180,43 @@ func TestOpenAIProtocolsIgnoreModelMaxTokens(t *testing.T) {
 		t.Fatalf("responses max_output_tokens = %v, want 128", got)
 	}
 }
+
+// TestAnthropicOmitsThinkingWhenTheCapCannotHoldIt pins the request the old
+// clamp produced: a route that declared neither a window nor a cap was clamped to
+// one output token, and the encoder then sent `max_tokens: 1` beside a
+// 1024-token thinking budget. Anthropic requires the budget to be strictly below
+// the cap, so that body is refused before the model ever runs.
+//
+// The fix has two halves and this test covers both: the clamp no longer invents a
+// one-token cap, and the encoder refuses to ask for thinking it cannot fit.
+func TestAnthropicOmitsThinkingWhenTheCapCannotHoldIt(t *testing.T) {
+	for _, cap := range []int{1, 512, anthropicMinAnswerTokens} {
+		body := decodeEncoded(t, encodeAnthropicRequest(Request{
+			Model:           "m",
+			Messages:        []Message{{Role: "user", Content: "hi"}},
+			ModelMaxTokens:  cap,
+			ReasoningEffort: "high",
+		}))
+		if _, ok := body["thinking"]; ok {
+			t.Fatalf("cap %d: body carries a thinking block it cannot fit: %v", cap, body)
+		}
+		if got := body["max_tokens"]; got != float64(cap) {
+			t.Fatalf("cap %d: max_tokens = %v", cap, got)
+		}
+	}
+}
+
+// TestAnthropicKeepsThinkingAboveTheFloor is the other side of that boundary: one
+// token of room above the floor is still a budget Anthropic accepts, so thinking
+// must not be dropped there.
+func TestAnthropicKeepsThinkingAboveTheFloor(t *testing.T) {
+	body := decodeEncoded(t, encodeAnthropicRequest(Request{
+		Model:           "m",
+		Messages:        []Message{{Role: "user", Content: "hi"}},
+		MaxTokens:       anthropicMinAnswerTokens + 1,
+		ReasoningEffort: "high",
+	}))
+	if got := anthropicBudget(t, body); got != anthropicMinAnswerTokens {
+		t.Fatalf("budget_tokens = %d, want the %d floor", got, anthropicMinAnswerTokens)
+	}
+}

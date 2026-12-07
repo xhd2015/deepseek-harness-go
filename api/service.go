@@ -57,6 +57,11 @@ type Config struct {
 	Drafts *Drafts
 	// ReloadModels re-reads the model catalog for models/refreshModelCatalog.
 	ReloadModels func(path string) (*modelconfig.Catalog, map[string]*llm.Client, error)
+	// RefreshLive re-probes the runtime listing shells, ignoring max-age. A failed
+	// probe keeps both the previous overlay and the static layer, which is DSH's
+	// rule; there is no "fall back to the file" branch, because the file was never
+	// withdrawn.
+	RefreshLive func(ctx context.Context) error
 	// EventWait bounds how long a waterfall waits for the page to answer. Zero
 	// uses the default; a test shortens it rather than waiting five minutes.
 	EventWait time.Duration

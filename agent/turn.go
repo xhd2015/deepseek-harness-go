@@ -94,6 +94,13 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
 		return
 	}
+	// The turn is the path DSH's prepareCall guards: awaiting here is what keeps a
+	// request from routing against a snapshot the listing has already superseded.
+	// A wait that expires is reported and the turn continues — a gateway that never
+	// answers must leave a working server behind, not a hung one.
+	if err := r.awaitCatalog(ctx); err != nil {
+		r.logf("session %s: catalog not ready, routing against the installed surface: %v", sess.ID(), err)
+	}
 	route, client, err := r.resolve(r.currentSelection(sess))
 	if err != nil {
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})

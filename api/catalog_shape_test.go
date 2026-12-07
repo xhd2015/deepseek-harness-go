@@ -7,7 +7,7 @@ import (
 )
 
 // TestModelCatalogPassesAgentProValidation reproduces the checks agent-pro runs on
-// session/modelCatalog and session/refreshModelCatalog.
+// models/catalog and models/refreshModelCatalog.
 //
 // A shape that "looks right" is not enough: agent-pro rejects a catalog whose
 // default selection is incomplete, whose groups are absent, or that repeats a
@@ -15,7 +15,7 @@ import (
 // picker at all.
 func TestModelCatalogPassesAgentProValidation(t *testing.T) {
 	f := newFixture(t)
-	for _, method := range []string{"session/modelCatalog", "session/refreshModelCatalog"} {
+	for _, method := range []string{"models/catalog", "models/refreshModelCatalog"} {
 		value := f.invoke(t, method, map[string]any{}).mustSucceed(t)
 		var catalog struct {
 			Default           map[string]string `json:"default"`

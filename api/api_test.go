@@ -674,7 +674,7 @@ func TestModelCatalogAndSelection(t *testing.T) {
 	f := newFixture(t)
 	opened := f.createSession(t)
 
-	value := f.invoke(t, "session/modelCatalog", map[string]any{}).mustSucceed(t)
+	value := f.invoke(t, "models/catalog", map[string]any{}).mustSucceed(t)
 	var catalog struct {
 		Default struct {
 			Provider string `json:"provider"`

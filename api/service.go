@@ -55,12 +55,12 @@ type Config struct {
 	DSHHome string
 	// Drafts is the durable composer draft store; nil uses an in-memory one.
 	Drafts *Drafts
-	// ReloadModels re-reads the model catalog for session/refreshModelCatalog.
+	// ReloadModels re-reads the model catalog for models/refreshModelCatalog.
 	ReloadModels func(path string) (*modelconfig.Catalog, map[string]*llm.Client, error)
 	// EventWait bounds how long a waterfall waits for the page to answer. Zero
 	// uses the default; a test shortens it rather than waiting five minutes.
 	EventWait time.Duration
-	// SaveDefaultModel persists session/selectDefaultModel.
+	// SaveDefaultModel persists models/selectDefaultModel.
 	SaveDefaultModel func(selection modelconfig.Selection) error
 	// SetDefaultModel applies a new deployment default for sessions created
 	// after this call.
@@ -217,7 +217,11 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.page(args)
 	case "session/projections":
 		return s.projections(args)
-	case "session/modelCatalog":
+	// The model catalog lives in the models namespace since DSH 0.2.3-alpha.4
+	// (docs/upgrade-guide/v0.2.3-alpha.3/models-remote/guide.md). The session/*
+	// names stay as a bridge while the embedded frontend is the alpha.3 capture
+	// (assets/dist/manifest.json), which still calls them.
+	case "models/catalog", "session/modelCatalog":
 		return s.modelCatalog(args)
 	case "session/selectModel":
 		return s.selectModel(args)
@@ -233,10 +237,12 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.createWorkspace(args)
 	case "session/status":
 		return s.status(args)
-	case "session/refreshModelCatalog":
+	case "models/refreshModelCatalog", "session/refreshModelCatalog":
 		return s.refreshModelCatalog(args)
-	case "session/selectDefaultModel":
+	case "models/selectDefaultModel", "session/selectDefaultModel":
 		return s.selectDefaultModel(args)
+	case "models/initializeDefaultModel", "session/initializeDefaultModel":
+		return s.initializeDefaultModel(args)
 	case "session/inject":
 		return s.inject(args)
 	case "session/edit":

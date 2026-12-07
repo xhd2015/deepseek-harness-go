@@ -7,7 +7,7 @@ import (
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
-// modelCatalog answers session/modelCatalog with every route dsh-go can serve.
+// modelCatalog answers models/catalog with every route dsh-go can serve.
 // The web client uses it to label and populate the composer model picker, so
 // it must answer rather than report "unimplemented".
 func (s *Service) modelCatalog(json.RawMessage) (any, error) {

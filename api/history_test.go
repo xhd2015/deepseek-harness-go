@@ -455,7 +455,7 @@ func TestCreateWithModelSelection(t *testing.T) {
 	}}).mustFail(t, CodeBadRequest)
 }
 
-// TestDefaultModelStoresWithoutTouchingSessions proves session/selectDefaultModel
+// TestDefaultModelStoresWithoutTouchingSessions proves models/selectDefaultModel
 // answers a deployment-wide question with no session identity.
 func TestDefaultModelStoresWithoutTouchingSessions(t *testing.T) {
 	f := newFixture(t)
@@ -466,7 +466,7 @@ func TestDefaultModelStoresWithoutTouchingSessions(t *testing.T) {
 			Model    string `json:"model"`
 		} `json:"selected"`
 	}
-	decode(t, f.invoke(t, "session/selectDefaultModel", map[string]any{
+	decode(t, f.invoke(t, "models/selectDefaultModel", map[string]any{
 		"request": map[string]any{"provider": "fake-provider", "model": "fake-model"},
 	}).mustSucceed(t), &selected)
 	if selected.Selected.Provider != "fake-provider" {

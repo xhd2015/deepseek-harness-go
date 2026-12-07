@@ -4,8 +4,8 @@ github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aN
 github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 github.com/klauspost/compress v1.18.4 h1:RPhnKRAQ4Fh8zU2FY/6ZFDwTVTxgJ/EMydqSTzE9a2c=
 github.com/klauspost/compress v1.18.4/go.mod h1:R0h/fSBs8DE4ENlcrlib3PsXS61voFxhIs2DeRhCvJ4=
-github.com/xhd2015/dot-pkgs/go-pkgs v0.0.205 h1:2CSnCEQxv/r+27hr55WQKSI3gOasok3GtcqMbag6vM0=
-github.com/xhd2015/dot-pkgs/go-pkgs v0.0.205/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
+github.com/xhd2015/dot-pkgs/go-pkgs v0.0.216 h1:6wTZZwVwD3Wo2wJ7tMGmGhUxEOgFm6h/whL1/hZMY8w=
+github.com/xhd2015/dot-pkgs/go-pkgs v0.0.216/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
 golang.org/x/image v0.28.0 h1:gdem5JW1OLS4FbkWgLO+7ZeFzYtL3xClb97GaUzYMFE=
 golang.org/x/image v0.28.0/go.mod h1:GUJYXtnGKEUgggyzh+Vxt+AviiCcyiwpsl8iQ8MvwGY=
 golang.org/x/net v0.54.0 h1:2zJIZAxAHV/OHCDTCOHAYehQzLfSXuf/5SoL/Dv6w/w=

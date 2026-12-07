@@ -109,7 +109,7 @@ func TestRetainedTailIsMeasuredInTokens(t *testing.T) {
 	}
 	// 100 nodes at ~1000 tokens each; a 5000-token budget keeps only a handful,
 	// where the old len/5 fraction would have kept 20.
-	keepFrom := retainedFrom(candidates, events, 5000)
+	keepFrom := retainedFrom(candidates, events, 5000, true)
 	kept := len(candidates) - keepFrom
 	if kept >= 20 {
 		t.Fatalf("kept %d nodes for a 5000-token budget; the fraction is still in charge", kept)
@@ -132,7 +132,7 @@ func TestOversizedNodeStillKeepsTheMinimum(t *testing.T) {
 		events = append(events, session.Event{Seq: int64(i), Data: make([]byte, size)})
 		candidates = append(candidates, int64(i))
 	}
-	keepFrom := retainedFrom(candidates, events, 1000)
+	keepFrom := retainedFrom(candidates, events, 1000, true)
 	kept := len(candidates) - keepFrom
 	if kept < compactionMinMessages {
 		t.Fatalf("kept %d nodes; an oversized message must not empty the tail", kept)

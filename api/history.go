@@ -106,7 +106,7 @@ func (s *Service) status(args json.RawMessage) (any, error) {
 	return map[string]any{"running": running}, nil
 }
 
-// refreshModelCatalog answers session/refreshModelCatalog. dsh-go resolves its
+// refreshModelCatalog answers models/refreshModelCatalog. dsh-go resolves its
 // routes from a patch file at startup, so a refresh re-reads that file.
 func (s *Service) refreshModelCatalog(json.RawMessage) (any, error) {
 	if s.cfg.Runner != nil && s.cfg.ReloadModels != nil {
@@ -127,7 +127,7 @@ func (s *Service) refreshModelCatalog(json.RawMessage) (any, error) {
 	return s.modelCatalog(nil)
 }
 
-// selectDefaultModel answers session/selectDefaultModel: it stores the model a
+// selectDefaultModel answers models/selectDefaultModel: it stores the model a
 // new session starts on without touching any existing session.
 func (s *Service) selectDefaultModel(args json.RawMessage) (any, error) {
 	var request struct {
@@ -400,6 +400,11 @@ func (s *Service) edit(args json.RawMessage) (any, error) {
 		RequestID string       `json:"requestId"`
 		SessionID string       `json:"sessionId"`
 		Edits     []editChange `json:"edits"`
+		// Wake asks an idle Agent to act on the edited history. `false` is the
+		// withdrawal shape: the caller changes history without asking the model to
+		// answer the remainder, which is why it is not the default
+		// (session-controller/src/commands.ts: editBatch, { wake }).
+		Wake *bool `json:"wake"`
 	}
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
@@ -454,7 +459,10 @@ func (s *Service) edit(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, fail(CodeInternal, err.Error())
 	}
-	started := s.actOnHistory(opened, request.RequestID)
+	started := false
+	if request.Wake == nil || *request.Wake {
+		started = s.actOnHistory(opened, request.RequestID)
+	}
 	result := map[string]any{"seq": event.Seq, "started": started}
 	s.receipts.put("edit\x00"+request.RequestID, result)
 	return result, nil

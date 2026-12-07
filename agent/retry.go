@@ -101,6 +101,10 @@ func (r *Runner) streamWithRetry(
 				} else if pruned.Pruned > 0 {
 					r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
 				}
+				// Keep enough recent tail that the summarizer request still fits the
+				// routed window: a zero tail re-summarizes the previous checkpoint and
+				// frees nothing (compaction-basic/src/index.ts, context-overflow).
+				budget.RetainTokens = r.summarizerRetain(sess, budget)
 				if compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, ""); compactErr != nil {
 					r.logf("session %s: overflow compaction: %v", sess.ID(), compactErr)
 				} else if compacted {

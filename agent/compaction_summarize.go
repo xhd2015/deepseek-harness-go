@@ -39,27 +39,23 @@ const (
 // replayed conversation, exactly as DSH words it (compaction-basic/src/
 // summarizer.ts: COMPACTION_INSTRUCTION). Keeping it last is what makes the call a
 // prefix of the conversation, so a provider's warm cache still applies.
-const compactionInstruction = "You are now acting as a compaction engine for this AI coding assistant. " +
-	"Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work " +
-	"with no loss of essential context.\n\n" +
-	"Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose " +
-	"paragraphs. Write \"(none)\" for an empty section — never drop a section.\n\n" +
-	"## Primary Request and Intent\n- [the user's original and evolving goals; quote verbatim where the exact wording matters]\n\n" +
-	"## Key Technical Concepts\n- [technologies, frameworks, patterns, and conventions in play]\n\n" +
-	"## Files and Code\n- [exact path: why it matters, key changes or snippets]\n\n" +
-	"## Errors and Fixes\n- [error: how it was resolved, plus any related user feedback]\n\n" +
-	"## Pending Jobs\n- [explicitly requested work not yet completed]\n\n" +
-	"## Current Work\n- [precisely what was in progress at this checkpoint]\n\n" +
-	"## Next Step\n- [the single next action, directly in line with the most recent request, or \"(none)\"]\n\n" +
-	"## Critical Context\n- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]\n\n" +
-	"Rules:\n- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, " +
-	"numeric values, function signatures, and syntax fragments.\n" +
-	"- Capture user feedback and explicit instructions faithfully, especially corrections.\n" +
-	"- Do NOT mention this summarization request or that the context was compacted.\n" +
-	"- Output only the checkpoint text: do not call any tool or take any other action.\n" +
-	"- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy " +
-	"it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single " +
-	"consolidated summary under the same structure."
+//
+// DSH replaced the eight-section template with this short brief in 0.2.3-alpha.4
+// (c845a21250, 85bd14a72c). The trailing blank line is part of the directive:
+// DSH joins the array with "\n" and ends it with an empty entry.
+const compactionInstruction = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+Include:
+- Current progress and key decisions made
+- Important context, constraints, or user preferences
+- What remains to be done (clear next steps)
+- Any critical data, examples, or references needed to continue
+
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+
+- Output only the checkpoint text: do not call any tool.
+- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
+`
 
 // The framing a checkpoint carries into the conversation, DSH's
 // CHECKPOINT_PREAMBLE and summary tags (compaction-basic/src/summarizer.ts).

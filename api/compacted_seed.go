@@ -49,7 +49,7 @@ func buildCompactedSeed(events []session.Event, surface []session.Event) []sessi
 	for _, event := range events {
 		bySeq[event.Seq] = event
 	}
-	turns := groupSeedTurns(surface, bySeq)
+	turns := groupSeedTurns(surface, bySeq, foldSeedEdits(events))
 	checkpoint := -1
 	for index, turn := range turns {
 		if len(turn.nodes) == 0 {
@@ -151,16 +151,97 @@ func buildCompactedSeed(events []session.Event, surface []session.Event) []sessi
 	return seed
 }
 
+// seedEdit is one committed message/edit decision for a surface node.
+type seedEdit struct {
+	deleted bool
+	text    string
+}
+
+// foldSeedEdits reads every committed message/edit into the decision it applies.
+//
+// The seed materializes the surface, so it must materialize what the surface says
+// now: a withdrawn node contributes nothing and a rewritten one carries its new
+// text. Reading the raw event would resurrect a withdrawal -- and undo a manual
+// edit -- in the new Session, which is the one thing a reset must not do
+// (DSH's session-controller/src/compacted-seed.ts: foldEdits).
+func foldSeedEdits(events []session.Event) map[int64]seedEdit {
+	edits := map[int64]seedEdit{}
+	for _, event := range events {
+		if event.Type != session.EventMessageEdit {
+			continue
+		}
+		var data struct {
+			Edits []struct {
+				Seq     int64  `json:"seq"`
+				Text    string `json:"text"`
+				Deleted bool   `json:"deleted"`
+			} `json:"edits"`
+		}
+		if json.Unmarshal(event.Data, &data) != nil {
+			continue
+		}
+		for _, change := range data.Edits {
+			if change.Seq < 0 {
+				continue
+			}
+			if change.Deleted {
+				edits[change.Seq] = seedEdit{deleted: true}
+				continue
+			}
+			edits[change.Seq] = seedEdit{text: change.Text}
+		}
+	}
+	return edits
+}
+
+// withEditedText replaces a surface node's model-facing content with the edit's
+// text, keeping every field that pairs or identifies the node (ids, toolCallId,
+// isError) for the same reason DSH's projection keeps them.
+func withEditedText(event session.Event, text string) session.Event {
+	content := []any{map[string]any{"type": "text", "text": text}}
+	var payload map[string]any
+	if json.Unmarshal(event.Data, &payload) != nil {
+		return event
+	}
+	switch event.Type {
+	case session.EventUserMessage:
+		payload["content"] = content
+	case session.EventSystemMessage, "developer/message", session.EventAssistantMessage, session.EventToolResult:
+		message, ok := payload["message"].(map[string]any)
+		if !ok {
+			return event
+		}
+		message["content"] = content
+		payload["message"] = message
+	default:
+		return event
+	}
+	encoded, err := session.EncodeData(payload)
+	if err != nil {
+		return event
+	}
+	event.Data = encoded
+	return event
+}
+
 // groupSeedTurns groups surface events into turns.
 //
 // Only conversation counts: runtime context (time, environment) is not a turn, and
-// a compaction checkpoint is the summary itself, so it starts one.
-func groupSeedTurns(surface []session.Event, bySeq map[int64]session.Event) []seedRound {
+// a compaction checkpoint is the summary itself, so it starts one. A committed
+// edit is folded in here, while the surface node is read, so a withdrawn message
+// never becomes a turn and a rewritten one is copied in its new form.
+func groupSeedTurns(surface []session.Event, bySeq map[int64]session.Event, edits map[int64]seedEdit) []seedRound {
 	turns := make([]seedRound, 0, 16)
 	for _, node := range surface {
 		event, ok := bySeq[node.Seq]
 		if !ok {
 			continue
+		}
+		if edit, edited := edits[node.Seq]; edited {
+			if edit.deleted {
+				continue
+			}
+			event = withEditedText(event, edit.text)
 		}
 		switch event.Type {
 		case session.EventUserMessage:

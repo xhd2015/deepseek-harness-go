@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -452,6 +453,71 @@ func (r *Runner) compactionResultCheck(opened *session.Session, budget *session.
 	return nil
 }
 
+// summarizerRetainTokens sizes the retained tail so the summarization request
+// itself still fits the routed window.
+//
+// The pressure path keeps a fixed share of the window, but a forced compaction
+// (overflow recovery, `/compact`) exists to make the session fit now: what stays
+// has to be the part the summarizer call can still send, and never so much that
+// nothing is left to compact. DSH prices it as
+// `min(total - window + 8% safety, surface - first compactable node)`
+// (compaction-basic/src/region.ts: retainTokensForSummarizer).
+func summarizerRetainTokens(totalTokens, contextWindow, surfaceTokens, firstCompactableTokens int64) int64 {
+	if contextWindow <= 0 {
+		return 0
+	}
+	safety := int64(math.Floor(float64(contextWindow) * 0.08))
+	if safety < 1 {
+		safety = 1
+	}
+	computed := totalTokens - contextWindow + safety
+	if computed < 0 {
+		computed = 0
+	}
+	first := firstCompactableTokens
+	if first < 1 {
+		first = 1
+	}
+	limit := surfaceTokens - first
+	if limit < 0 {
+		limit = 0
+	}
+	if computed < limit {
+		return computed
+	}
+	return limit
+}
+
+// summarizerRetain is summarizerRetainTokens for one session: the current
+// pressure, the conversation it would send, and the first node a compaction may
+// replace.
+//
+// The fit is a *lower* bound on the tail in DSH, because its summarizer replays
+// the selected range and that range has to fit the window. dsh-go's summarizer
+// caps its own input (compactionSummaryInputChars), so the bound is already met
+// there; what the tail still decides is how much recent history survives. Keeping
+// more than the pressure share would retain more than the window itself on a
+// session far over it, and the result check would then report
+// `compaction/ineffective` -- a forced compaction that freed nothing usable. So
+// the forced paths take the smaller of the two budgets DSH defines: the
+// summarizer fit, and the pressure share.
+func (r *Runner) summarizerRetain(opened *session.Session, budget *session.CompactionBudget) int64 {
+	pressure, _, _ := r.pressureTokens(opened)
+	first := int64(0)
+	for _, event := range opened.Surface() {
+		if !session.SurfaceType(event.Type) || event.Type == session.EventSystemMessage {
+			continue
+		}
+		first = eventTokens(event)
+		break
+	}
+	fit := summarizerRetainTokens(pressure, budget.ContextWindowTokens, r.surfaceTokens(opened), first)
+	if fit > budget.RetainTokens {
+		return budget.RetainTokens
+	}
+	return fit
+}
+
 // surfaceTokens is the size of the conversation part of the next request.
 func (r *Runner) surfaceTokens(opened *session.Session) int64 {
 	// Measure the conversation that would be sent, not the rows that recorded it.
@@ -537,6 +603,10 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 	if budget == nil {
 		return false, fmt.Errorf("compaction needs a known context window; this session's model declares none")
 	}
+	// A manual compaction is a forced one: its tail is the smaller of the
+	// summarizer fit and the pressure share, the two budgets DSH defines for these
+	// paths (compaction-basic/src/index.ts: retainFromProjectedWindow).
+	budget.RetainTokens = r.summarizerRetain(opened, budget)
 	return r.compactSurface(context.Background(), opened, budget, nil, sourceCommandID)
 }
 
@@ -585,7 +655,17 @@ func compactableRange(opened *session.Session, budget *session.CompactionBudget)
 	if budget != nil {
 		retainTokens = budget.RetainTokens
 	}
-	keepFrom := retainedFrom(candidates, opened.Events(), retainTokens)
+	keepFrom := retainedFrom(candidates, opened.Events(), retainTokens, budget != nil)
+	if keepFrom > compactionMinMessages {
+		// Never split a tool-call from its result: DSH walks the cut back until the
+		// pairing balances (compaction-basic/src/region.ts:194-205). A cut in the
+		// middle of a pair hands the model an orphaned call or result, and the
+		// provider refuses the next request for it.
+		cuts := balancedCuts(opened.Events(), nodes)
+		for keepFrom > compactionMinMessages && !cuts[keepFrom] {
+			keepFrom--
+		}
+	}
 	if keepFrom <= compactionMinMessages {
 		return nil
 	}
@@ -618,8 +698,8 @@ func compactableSeqs(events []session.Event, span session.SeqRange) []int64 {
 // exceeds the budget. Compacting everything would leave the model with no recent
 // context and the next run would have nothing left to replace; an oversized single
 // message is a problem for that message (see oversizedSummary), not for the tail.
-func retainedFrom(candidates []int64, events []session.Event, retainTokens int64) int {
-	if retainTokens <= 0 {
+func retainedFrom(candidates []int64, events []session.Event, retainTokens int64, known bool) int {
+	if !known {
 		// No budget means a window this code cannot size. The old fraction keeps
 		// compaction working for a catalog that declares no capacity at all.
 		retain := len(events) / 5

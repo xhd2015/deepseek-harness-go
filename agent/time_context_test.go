@@ -14,7 +14,7 @@ import (
 // from the message the model saw before this step's input, and there is none.
 func TestTimeContextFirstReadingMatchesDSH(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	message, ok, err := (timeContextInjector{runner: runner}).produce(injectInput{sess: opened, turn: 1, step: 1})
+	message, ok, err := produceOnly(t, timeContextInjector{runner: runner}, injectInput{sess: opened, turn: 1, step: 1})
 	if err != nil || !ok {
 		t.Fatalf("first reading: ok=%v err=%v", ok, err)
 	}
@@ -47,13 +47,13 @@ func TestTimeContextLaterStepMeasuresFromThePreviousReading(t *testing.T) {
 		t.Fatalf("turn start: %v", err)
 	}
 	producer := timeContextInjector{runner: runner}
-	first, ok, _ := producer.produce(injectInput{sess: opened, turn: 1, step: 1})
+	first, ok, _ := produceOnly(t, producer, injectInput{sess: opened, turn: 1, step: 1})
 	if !ok {
 		t.Fatal("no first reading")
 	}
 	appendInjectedOrFail(t, opened, first)
 	runner.cfg.TimeContext.RefreshInterval = durationPointer(0)
-	later, ok, _ := producer.produce(injectInput{sess: opened, turn: 1, step: 2})
+	later, ok, _ := produceOnly(t, producer, injectInput{sess: opened, turn: 1, step: 2})
 	if !ok {
 		t.Fatal("a second step produced no reading")
 	}
@@ -70,16 +70,16 @@ func TestTimeContextLaterStepMeasuresFromThePreviousReading(t *testing.T) {
 func TestTimeContextThrottle(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	producer := timeContextInjector{runner: runner}
-	first, ok, _ := producer.produce(injectInput{sess: opened, turn: 1, step: 1})
+	first, ok, _ := produceOnly(t, producer, injectInput{sess: opened, turn: 1, step: 1})
 	if !ok {
 		t.Fatal("no first reading")
 	}
 	appendInjectedOrFail(t, opened, first)
-	if _, ok, _ := producer.produce(injectInput{sess: opened, turn: 1, step: 2}); ok {
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened, turn: 1, step: 2}); ok {
 		t.Fatal("a reading inside the refresh interval was published")
 	}
 	runner.cfg.TimeContext.RefreshInterval = durationPointer(0)
-	if _, ok, _ := producer.produce(injectInput{sess: opened, turn: 1, step: 2}); !ok {
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened, turn: 1, step: 2}); !ok {
 		t.Fatal("an interval of zero did not read the clock")
 	}
 }

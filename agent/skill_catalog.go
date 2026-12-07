@@ -44,7 +44,7 @@ type skillCatalogInjector struct{ runner *Runner }
 
 func (skillCatalogInjector) name() string { return skillCatalogEventType }
 
-func (i skillCatalogInjector) produce(in injectInput) (injected, bool, error) {
+func (i skillCatalogInjector) produce(in injectInput) ([]injected, error) {
 	entries := skillCatalogEntriesFor(i.runner.skillsFor(in.sess))
 	// dsh-go resolves skills synchronously and completely, so discovery is never
 	// partial. The flag stays in the shape because a reader and DSH both key on
@@ -53,11 +53,11 @@ func (i skillCatalogInjector) produce(in injectInput) (injected, bool, error) {
 	digest := skillCatalogDigest(entries, incomplete)
 	history := skillCatalogHistory(in.sess)
 	if history.visible && history.visibleDigest == digest {
-		return injected{}, false, nil
+		return nil, nil
 	}
 	if !history.published && len(entries) == 0 && !incomplete {
 		// Nothing to say, and no earlier list that needs replacing.
-		return injected{}, false, nil
+		return nil, nil
 	}
 	text := renderSkillCatalog(entries, incomplete, history.published)
 	source := map[string]any{
@@ -71,7 +71,7 @@ func (i skillCatalogInjector) produce(in injectInput) (injected, bool, error) {
 	if incomplete {
 		source["incomplete"] = true
 	}
-	return injected{text: text, source: source}, true, nil
+	return one(injected{text: text, source: source}, true), nil
 }
 
 // skillCatalogHistory reports whether a catalog was ever published and, when the

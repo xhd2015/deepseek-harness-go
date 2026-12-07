@@ -13,7 +13,6 @@ package agent
 import (
 	"encoding/json"
 	"regexp"
-	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -30,14 +29,13 @@ type skillInvocationInjector struct{ runner *Runner }
 
 func (skillInvocationInjector) name() string { return skillInvocationKind }
 
-func (i skillInvocationInjector) produce(in injectInput) (injected, bool, error) {
+func (i skillInvocationInjector) produce(in injectInput) ([]injected, error) {
 	names := invokedSkillNames(in.sess, in.stepStartSeq)
 	if len(names) == 0 {
-		return injected{}, false, nil
+		return nil, nil
 	}
 	skills := i.runner.skillsFor(in.sess)
-	var text strings.Builder
-	injectedAny := false
+	messages := make([]injected, 0, len(names))
 	for _, name := range names {
 		skill, ok := FindSkill(skills, name)
 		if !ok {
@@ -45,25 +43,19 @@ func (i skillInvocationInjector) produce(in injectInput) (injected, bool, error)
 			// boundary recognises.
 			continue
 		}
-		if text.Len() > 0 {
-			text.WriteString("\n\n")
-		}
-		text.WriteString(RenderSkillContent(skill))
-		injectedAny = true
+		// One message per gesture, each naming its own skill: DSH's listener
+		// appends one sourced message per invoked name, and a reader shows the
+		// name beside the row it belongs to.
+		messages = append(messages, injected{
+			text: RenderSkillContent(skill),
+			source: map[string]any{
+				"kind": skillInvocationKind,
+				"name": name,
+				"form": "instructions",
+			},
+		})
 	}
-	if !injectedAny {
-		return injected{}, false, nil
-	}
-	// One message per step, named for the last skill the person invoked: the
-	// source's `name` is what a reader shows beside the row.
-	return injected{
-		text: text.String(),
-		source: map[string]any{
-			"kind": skillInvocationKind,
-			"name": names[0],
-			"form": "instructions",
-		},
-	}, true, nil
+	return messages, nil
 }
 
 // invokedSkillNames reads the `/name` gestures from this step's direct user input.

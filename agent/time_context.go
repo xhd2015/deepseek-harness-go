@@ -55,12 +55,12 @@ type timeContextInjector struct{ runner *Runner }
 
 func (timeContextInjector) name() string { return timeContextKind }
 
-func (i timeContextInjector) produce(in injectInput) (injected, bool, error) {
+func (i timeContextInjector) produce(in injectInput) ([]injected, error) {
 	now := time.Now()
 	state := timeContextStateOf(in.sess, in.stepStartSeq)
 	if refresh := i.runner.cfg.TimeContext.refresh(); refresh > 0 && !state.lastInjection.IsZero() {
 		if now.Sub(state.lastInjection) < refresh {
-			return injected{}, false, nil
+			return nil, nil
 		}
 	}
 	zone, browserLine := i.runner.browserZone(state)
@@ -76,14 +76,14 @@ func (i timeContextInjector) produce(in injectInput) (injected, bool, error) {
 	}
 	text := fmt.Sprintf("Time sampled while preparing turn %d, step %d: %s\n%s\nElapsed since the preceding %s: %s.",
 		in.turn, in.step, formatClock(now, zone), browserLine, baseline, elapsed)
-	return injected{
+	return one(injected{
 		text: "<system-reminder>\n" + text + "\n</system-reminder>",
 		source: map[string]any{
 			"kind":     timeContextKind,
 			"form":     timeContextForm,
 			"sections": []runtimeSection{{Name: timeContextKind, Text: text}},
 		},
-	}, true, nil
+	}, true), nil
 }
 
 // browserZone resolves the display zone and the policy sentence for it.

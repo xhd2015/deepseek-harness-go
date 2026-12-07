@@ -62,19 +62,19 @@ type runtimeContextInjector struct{ runner *Runner }
 
 func (runtimeContextInjector) name() string { return runtimeContextKind }
 
-func (i runtimeContextInjector) produce(in injectInput) (injected, bool, error) {
+func (i runtimeContextInjector) produce(in injectInput) ([]injected, error) {
 	text, sections, ok := i.runner.runtimeContextPayload(in.sess)
 	if !ok {
-		return injected{}, false, nil
+		return nil, nil
 	}
-	return injected{
+	return []injected{{
 		text: text,
 		source: map[string]any{
 			"kind":     runtimeContextKind,
 			"form":     runtimeContextForm,
 			"sections": sections,
 		},
-	}, true, nil
+	}}, nil
 }
 
 // runtimeSectionsFor builds the snapshot for a session.

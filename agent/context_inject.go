@@ -30,6 +30,11 @@ type injectInput struct {
 	step int64
 	// route is the selection this step will send, already resolved.
 	route modelconfig.Route
+	// previousHeader is the request envelope the session carried before this
+	// step, or nil when nothing was sent yet. It is captured before this step
+	// writes its own header, because a producer that reports a change has to
+	// compare against what the model saw, not against what is being sent now.
+	previousHeader map[string]any
 	// stepStartSeq is the seq of this step's step/start event. A producer that
 	// measures from "the preceding model-visible message" must stop there: the
 	// messages this step sends are already committed, and DSH measures from what
@@ -43,13 +48,24 @@ type injected struct {
 	source map[string]any
 }
 
-// contextInjector produces at most one message for one step. A producer keeps
-// no in-memory state: everything it needs to decide whether to send is either
-// in the session log or in the runner's configuration, so a resumed process
+// contextInjector produces the messages one step adds. A producer keeps no
+// in-memory state: everything it needs to decide whether to send is either in
+// the session log or in the runner's configuration, so a resumed process
 // reaches the same decision.
+//
+// Most producers send at most one message; the ones that mirror a per-item
+// listener (a user-invoked skill, one message each) send several.
 type contextInjector interface {
 	name() string
-	produce(in injectInput) (injected, bool, error)
+	produce(in injectInput) ([]injected, error)
+}
+
+// one wraps a single message for the pipeline.
+func one(message injected, ok bool) []injected {
+	if !ok {
+		return nil
+	}
+	return []injected{message}
 }
 
 // contextInjectors is the ordered pipeline.
@@ -78,15 +94,14 @@ func (r *Runner) contextInjectors() []contextInjector {
 // to prevent.
 func (r *Runner) injectContext(in injectInput) error {
 	for _, producer := range r.contextInjectors() {
-		message, ok, err := producer.produce(in)
+		messages, err := producer.produce(in)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			continue
-		}
-		if err := appendInjected(in.sess, message); err != nil {
-			return err
+		for _, message := range messages {
+			if err := appendInjected(in.sess, message); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

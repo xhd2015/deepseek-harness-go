@@ -79,17 +79,17 @@ func TestSkillCatalogPublishedOnceThenOnChange(t *testing.T) {
 	runner.cfg.Skills = []SkillDefinition{{SkillSummary: SkillSummary{Name: "brainstorm", Description: "plan first"}}}
 	producer := skillCatalogInjector{runner: runner}
 
-	first, ok, err := producer.produce(injectInput{sess: opened})
+	first, ok, err := produceOnly(t, producer, injectInput{sess: opened})
 	if err != nil || !ok {
 		t.Fatalf("first catalog: ok=%v err=%v", ok, err)
 	}
 	appendInjectedOrFail(t, opened, first)
-	if _, ok, _ := producer.produce(injectInput{sess: opened}); ok {
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened}); ok {
 		t.Fatal("an unchanged catalog was produced twice")
 	}
 
 	runner.cfg.Skills = append(runner.cfg.Skills, SkillDefinition{SkillSummary: SkillSummary{Name: "review", Description: "review code"}})
-	second, ok, err := producer.produce(injectInput{sess: opened})
+	second, ok, err := produceOnly(t, producer, injectInput{sess: opened})
 	if err != nil || !ok {
 		t.Fatalf("changed catalog: ok=%v err=%v", ok, err)
 	}
@@ -110,7 +110,7 @@ func TestSkillCatalogRepublishedAfterShadowing(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	runner.cfg.Skills = []SkillDefinition{{SkillSummary: SkillSummary{Name: "brainstorm", Description: "plan first"}}}
 	producer := skillCatalogInjector{runner: runner}
-	first, ok, _ := producer.produce(injectInput{sess: opened})
+	first, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("no first catalog")
 	}
@@ -118,7 +118,7 @@ func TestSkillCatalogRepublishedAfterShadowing(t *testing.T) {
 	if err := opened.CompactPrune(session.SeqRange{Start: event.Seq, End: event.Seq}, []int64{event.Seq}, 10, "pruned"); err != nil {
 		t.Fatalf("CompactPrune: %v", err)
 	}
-	again, ok, err := producer.produce(injectInput{sess: opened})
+	again, ok, err := produceOnly(t, producer, injectInput{sess: opened})
 	if err != nil || !ok {
 		t.Fatalf("shadowed catalog: ok=%v err=%v", ok, err)
 	}
@@ -139,7 +139,7 @@ func TestSkillCatalogRepublishedAfterShadowing(t *testing.T) {
 // nothing to say.
 func TestSkillCatalogEmptyFirstIsSilent(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	if _, ok, _ := (skillCatalogInjector{runner: runner}).produce(injectInput{sess: opened}); ok {
+	if _, ok, _ := produceOnly(t, skillCatalogInjector{runner: runner}, injectInput{sess: opened}); ok {
 		t.Fatal("an empty first catalog was published")
 	}
 }
@@ -150,13 +150,13 @@ func TestSkillCatalogEmptyAfterPublicationSaysSo(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	runner.cfg.Skills = []SkillDefinition{{SkillSummary: SkillSummary{Name: "brainstorm", Description: "plan first"}}}
 	producer := skillCatalogInjector{runner: runner}
-	first, ok, _ := producer.produce(injectInput{sess: opened})
+	first, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("no first catalog")
 	}
 	appendInjectedOrFail(t, opened, first)
 	runner.cfg.Skills = nil
-	empty, ok, _ := producer.produce(injectInput{sess: opened})
+	empty, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("an emptied catalog published nothing")
 	}
@@ -187,7 +187,7 @@ func TestSkillCatalogDescriptionBoundsAndEscapes(t *testing.T) {
 func TestSkillCatalogSourceShape(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	runner.cfg.Skills = []SkillDefinition{{SkillSummary: SkillSummary{Name: "brainstorm", Description: "plan first"}}}
-	message, ok, _ := (skillCatalogInjector{runner: runner}).produce(injectInput{sess: opened})
+	message, ok, _ := produceOnly(t, skillCatalogInjector{runner: runner}, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("no catalog")
 	}

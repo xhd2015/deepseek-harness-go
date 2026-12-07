@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"net/http/httptest"
 	"testing"
 
+	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -11,15 +13,11 @@ import (
 // the last request header says so, in the wording DSH uses.
 func TestModelSelectionNoticeOnRouteChange(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	if _, err := opened.Append(session.EventRequestHeader, map[string]any{
-		"header": map[string]any{"config": map[string]any{"provider": "ais-openai", "model": "deepseek-v4.1-flash"}},
-		"reason": "initial",
-	}); err != nil {
-		t.Fatalf("header: %v", err)
-	}
-	message, ok, err := (modelSelectionInjector{runner: runner}).produce(injectInput{
-		sess:  opened,
-		route: modelconfig.Route{Selection: modelconfig.Selection{Provider: "ais-openai", Model: "deepseek-v4.1-flash-1017"}},
+	previous := map[string]any{"config": map[string]any{"provider": "ais-openai", "model": "deepseek-v4.1-flash"}}
+	message, ok, err := produceOnly(t, modelSelectionInjector{runner: runner}, injectInput{
+		sess:           opened,
+		route:          modelconfig.Route{Selection: modelconfig.Selection{Provider: "ais-openai", Model: "deepseek-v4.1-flash-1017"}},
+		previousHeader: previous,
 	})
 	if err != nil || !ok {
 		t.Fatalf("notice: ok=%v err=%v", ok, err)
@@ -40,15 +38,11 @@ func TestModelSelectionNoticeOnRouteChange(t *testing.T) {
 // routes are named in full so the reader is not told only half the story.
 func TestModelSelectionQualifiesAProviderChange(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	if _, err := opened.Append(session.EventRequestHeader, map[string]any{
-		"header": map[string]any{"config": map[string]any{"provider": "llm-proxy-grok", "model": "grok-4.6"}},
-		"reason": "initial",
-	}); err != nil {
-		t.Fatalf("header: %v", err)
-	}
-	message, ok, _ := (modelSelectionInjector{runner: runner}).produce(injectInput{
-		sess:  opened,
-		route: modelconfig.Route{Selection: modelconfig.Selection{Provider: "ais-openai", Model: "deepseek-v4.1-flash"}},
+	previous := map[string]any{"config": map[string]any{"provider": "llm-proxy-grok", "model": "grok-4.6"}}
+	message, ok, _ := produceOnly(t, modelSelectionInjector{runner: runner}, injectInput{
+		sess:           opened,
+		route:          modelconfig.Route{Selection: modelconfig.Selection{Provider: "ais-openai", Model: "deepseek-v4.1-flash"}},
+		previousHeader: previous,
 	})
 	if !ok {
 		t.Fatal("no notice")
@@ -64,16 +58,12 @@ func TestModelSelectionQualifiesAProviderChange(t *testing.T) {
 func TestModelSelectionSilentWhenUnchanged(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	producer := modelSelectionInjector{runner: runner}
-	if _, ok, _ := producer.produce(injectInput{sess: opened, route: modelconfig.Route{Selection: modelconfig.Selection{Provider: "p", Model: "m"}}}); ok {
+	route := modelconfig.Route{Selection: modelconfig.Selection{Provider: "p", Model: "m"}}
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened, route: route}); ok {
 		t.Fatal("the first request produced a notice")
 	}
-	if _, err := opened.Append(session.EventRequestHeader, map[string]any{
-		"header": map[string]any{"config": map[string]any{"provider": "p", "model": "m"}},
-		"reason": "initial",
-	}); err != nil {
-		t.Fatalf("header: %v", err)
-	}
-	if _, ok, _ := producer.produce(injectInput{sess: opened, route: modelconfig.Route{Selection: modelconfig.Selection{Provider: "p", Model: "m"}}}); ok {
+	previous := map[string]any{"config": map[string]any{"provider": "p", "model": "m"}}
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened, route: route, previousHeader: previous}); ok {
 		t.Fatal("an unchanged route produced a notice")
 	}
 }
@@ -94,4 +84,66 @@ func TestBoundContextSummary(t *testing.T) {
 	if got[len(got)-len("…"):] != "…" {
 		t.Fatalf("bounded summary = %q", got)
 	}
+}
+
+// TestModelSelectionFiresInARealTurn runs two turns across a model switch.
+//
+// This is the case the unit test above cannot see: the step writes its own
+// request header before the pipeline runs, so a producer that read the log would
+// compare the new route with itself and never report anything.
+func TestModelSelectionFiresInARealTurn(t *testing.T) {
+	fake := &fakeModel{answer: "ok"}
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened, err := store.Create(t.TempDir(), "std-no-subagent")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	client := llm.New(llm.Config{BaseURL: server.URL, Model: "m1", APIKey: "k"})
+	runner := New(Config{
+		Catalog: &modelconfig.Catalog{
+			Default: modelconfig.Selection{Provider: "p", Model: "m1"},
+			Providers: []modelconfig.Provider{{
+				ID: "p", Name: "p", Protocol: "openai-chat", BaseURL: server.URL,
+				Models: []modelconfig.Model{{ID: "m1", Name: "m1"}, {ID: "m2", Name: "m2"}},
+			}},
+		},
+		Clients:              map[string]*llm.Client{"p\x00m1": client, "p\x00m2": client},
+		Provider:             "p",
+		Model:                "m1",
+		DisableTitleProvider: true,
+	})
+	t.Cleanup(runner.Close)
+
+	runTurn(t, runner, opened, "one")
+	if _, err := opened.Append(session.EventModelSelection, map[string]any{"provider": "p", "model": "m2"}); err != nil {
+		t.Fatalf("select model: %v", err)
+	}
+	runTurn(t, runner, opened, "two")
+
+	var notices []string
+	for _, event := range opened.Events() {
+		if event.Type == session.EventUserMessage && sourceKindOf(event) == modelSelectionKind {
+			notices = append(notices, sourceSummaryOf(event))
+		}
+	}
+	if len(notices) != 1 {
+		t.Fatalf("model-selection notices = %v, want one", notices)
+	}
+	if notices[0] != "m1 → m2" {
+		t.Fatalf("notice summary = %q", notices[0])
+	}
+}
+
+// sourceSummaryOf reads a durable message's source summary.
+func sourceSummaryOf(event session.Event) string {
+	source := storedSourceOf(event)
+	summary, _ := source["summary"].(string)
+	return summary
 }

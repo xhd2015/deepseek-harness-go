@@ -206,6 +206,10 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		}
 		// The request header records the route and the assembled tool schemas a
 		// committed request actually used; consumers fold it into lastUsed.
+		// The header this step is about to write replaces the one the model has
+		// seen. Capture the old one first: a producer that reports a change must
+		// compare against what was sent, not against what is being sent now.
+		previousHeader, _ := lastRequestHeader(sess.Events())
 		if err := r.logRequestHeader(sess, route, turn, step); err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
@@ -236,7 +240,8 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// in its `agent/pre-step` waterfall; the pipeline in context_inject.go
 		// writes their order down instead of reconstructing it from registration.
 		if err := r.injectContext(injectInput{
-			sess: sess, turn: int64(turn), step: int64(step), route: route, stepStartSeq: stepStart.Seq,
+			sess: sess, turn: int64(turn), step: int64(step), route: route,
+			stepStartSeq: stepStart.Seq, previousHeader: previousHeader,
 		}); err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
@@ -671,6 +676,19 @@ func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route
 		"config": config,
 		"tools":  r.tools.toolsFor(presetIDOf(sess)),
 	}
+	// Normalize to the shape the log stores before comparing or writing it. An
+	// in-memory []llm.ToolDef and the []any a reader decodes are not the same
+	// value: comparing them made every step look changed and reported the whole
+	// tool list as removed.
+	encoded, err := json.Marshal(header)
+	if err != nil {
+		return err
+	}
+	var normalized map[string]any
+	if err := json.Unmarshal(encoded, &normalized); err != nil {
+		return err
+	}
+	header = normalized
 	previous, hasPrevious := lastRequestHeader(sess.Events())
 	if hasPrevious && sameRequestHeader(previous, header) {
 		return nil

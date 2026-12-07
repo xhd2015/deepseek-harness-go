@@ -78,18 +78,18 @@ type instructionsInjector struct{ runner *Runner }
 
 func (instructionsInjector) name() string { return instructionsKind }
 
-func (i instructionsInjector) produce(in injectInput) (injected, bool, error) {
+func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 	runner := i.runner
 	cwd := ""
 	if in.sess != nil {
 		cwd = in.sess.Cwd()
 	}
 	if cwd == "" {
-		return injected{}, false, nil
+		return nil, nil
 	}
 	chain, err := runner.instructionChain(cwd)
 	if err != nil {
-		return injected{}, false, err
+		return nil, err
 	}
 	state := instructionStateOf(in.sess)
 	identity := instructionBaselineIdentity(runner.cfg.DSHHome, cwd)
@@ -102,9 +102,11 @@ func (i instructionsInjector) produce(in injectInput) (injected, bool, error) {
 	// instructions the model can no longer read.
 	baselineVisible := baseline.found && baseline.onSurface
 	if !baselineVisible || state.baselineIdentity != identity {
-		return runner.instructionBaseline(chain, state, identity)
+		message, ok, err := runner.instructionBaseline(chain, state, identity)
+		return one(message, ok), err
 	}
-	return runner.instructionDelta(chain, state)
+	message, ok, err := runner.instructionDelta(chain, state)
+	return one(message, ok), err
 }
 
 // instructionState is what the log says the model has already been told.

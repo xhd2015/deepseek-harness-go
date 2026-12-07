@@ -53,7 +53,7 @@ func TestInstructionBaselineMatchesDSH(t *testing.T) {
 	writeInstructionFile(t, dir, "AGENTS.md", "# Rules\n\nBe brief.\n")
 	runner, opened := newInstructionFixture(t, dir)
 
-	message, ok, err := (instructionsInjector{runner: runner}).produce(injectInput{sess: opened})
+	message, ok, err := produceOnly(t, instructionsInjector{runner: runner}, injectInput{sess: opened})
 	if err != nil || !ok {
 		t.Fatalf("baseline: ok=%v err=%v", ok, err)
 	}
@@ -98,7 +98,7 @@ func TestInstructionDeltaUsesTheFourTexts(t *testing.T) {
 	}
 	runner, opened := newInstructionFixture(t, nested)
 	producer := instructionsInjector{runner: runner}
-	baseline, ok, _ := producer.produce(injectInput{sess: opened})
+	baseline, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("no baseline")
 	}
@@ -106,7 +106,7 @@ func TestInstructionDeltaUsesTheFourTexts(t *testing.T) {
 
 	// set: a file in the working directory the chain now covers.
 	writeInstructionFile(t, dir, "packages/app/AGENTS.md", "# App\n")
-	set, ok, err := producer.produce(injectInput{sess: opened})
+	set, ok, err := produceOnly(t, producer, injectInput{sess: opened})
 	if err != nil || !ok {
 		t.Fatalf("set: ok=%v err=%v", ok, err)
 	}
@@ -124,7 +124,7 @@ func TestInstructionDeltaUsesTheFourTexts(t *testing.T) {
 
 	// replace: the file the model already read changed.
 	writeInstructionFile(t, dir, "packages/app/AGENTS.md", "# App v2\n")
-	replace, ok, _ := producer.produce(injectInput{sess: opened})
+	replace, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("replace produced nothing")
 	}
@@ -144,7 +144,7 @@ func TestInstructionDeltaUsesTheFourTexts(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "packages/app/AGENTS.md")); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	remove, ok, _ := producer.produce(injectInput{sess: opened})
+	remove, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("remove produced nothing")
 	}
@@ -166,18 +166,18 @@ func TestInstructionBaselineRepublishedAfterShadowing(t *testing.T) {
 	writeInstructionFile(t, dir, "AGENTS.md", "# Root\n")
 	runner, opened := newInstructionFixture(t, dir)
 	producer := instructionsInjector{runner: runner}
-	baseline, ok, _ := producer.produce(injectInput{sess: opened})
+	baseline, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("no baseline")
 	}
 	event := appendInjectedOrFail(t, opened, baseline)
-	if _, ok, _ := producer.produce(injectInput{sess: opened}); ok {
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened}); ok {
 		t.Fatal("an unchanged chain produced a message")
 	}
 	if err := opened.CompactPrune(session.SeqRange{Start: event.Seq, End: event.Seq}, []int64{event.Seq}, 10, "pruned"); err != nil {
 		t.Fatalf("CompactPrune: %v", err)
 	}
-	again, ok, _ := producer.produce(injectInput{sess: opened})
+	again, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
 	if !ok {
 		t.Fatal("a shadowed baseline was not republished")
 	}
@@ -247,7 +247,7 @@ func TestSkillInvocationInjectsTheBody(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	message, ok, err := (skillInvocationInjector{runner: runner}).produce(injectInput{sess: opened, stepStartSeq: stepStart.Seq})
+	message, ok, err := produceOnly(t, skillInvocationInjector{runner: runner}, injectInput{sess: opened, stepStartSeq: stepStart.Seq})
 	if err != nil || !ok {
 		t.Fatalf("invocation: ok=%v err=%v", ok, err)
 	}
@@ -274,7 +274,39 @@ func TestSkillInvocationIgnoresUnknownNames(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	if _, ok, _ := (skillInvocationInjector{runner: runner}).produce(injectInput{sess: opened, stepStartSeq: stepStart.Seq}); ok {
+	if _, ok, _ := produceOnly(t, skillInvocationInjector{runner: runner}, injectInput{sess: opened, stepStartSeq: stepStart.Seq}); ok {
 		t.Fatal("an unknown skill was injected")
+	}
+}
+
+// TestSkillInvocationEmitsOneMessagePerGesture: DSH's listener appends one
+// sourced message per invoked name, each naming its own skill, so a prompt that
+// invokes two skills produces two rows rather than one combined one.
+func TestSkillInvocationEmitsOneMessagePerGesture(t *testing.T) {
+	runner, opened, _ := newTitleFixture(t, "Name")
+	runner.cfg.Skills = []SkillDefinition{
+		{SkillSummary: SkillSummary{Name: "alpha", Description: "first"}, Content: "# Alpha", ResourceBase: "/skills/alpha"},
+		{SkillSummary: SkillSummary{Name: "beta", Description: "second"}, Content: "# Beta", ResourceBase: "/skills/beta"},
+	}
+	stepStart, _ := opened.Append(session.EventStepStart, map[string]any{"turn": 1, "step": 1})
+	if _, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+		"role": "user", "id": session.NewID(),
+		"content": []any{map[string]any{"type": "text", "text": "use /alpha and /beta"}},
+		"source":  map[string]any{"kind": "user"},
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	messages, err := (skillInvocationInjector{runner: runner}).produce(injectInput{sess: opened, stepStartSeq: stepStart.Seq})
+	if err != nil {
+		t.Fatalf("produce: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(messages))
+	}
+	if messages[0].source["name"] != "alpha" || messages[1].source["name"] != "beta" {
+		t.Fatalf("names = %v, %v", messages[0].source["name"], messages[1].source["name"])
+	}
+	if !strings.Contains(messages[0].text, `<skill_content name="alpha">`) || !strings.Contains(messages[1].text, `<skill_content name="beta">`) {
+		t.Fatalf("bodies were mixed: %q / %q", messages[0].text, messages[1].text)
 	}
 }

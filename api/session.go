@@ -325,9 +325,14 @@ func (s *Service) pause(args json.RawMessage) (any, error) {
 	return map[string]any{"paused": s.cfg.Runner.Pause(request.SessionID)}, nil
 }
 
-// resume answers session/resume: a paused session opens a new turn on the history it
-// already has, with no message injected.
-func (s *Service) resume(args json.RawMessage) (any, error) {
+// unpause answers session/unpause: a paused session opens a new turn on the
+// history it already has, with no message injected.
+//
+// The name is the contract. `resume` in this codebase means "open a stored
+// session", which is a different step that may also have to load it; naming this
+// transition after it made a phone's Continue button a coin flip depending on
+// which server answered.
+func (s *Service) unpause(args json.RawMessage) (any, error) {
 	var request struct {
 		SessionID string `json:"sessionId"`
 	}

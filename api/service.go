@@ -211,8 +211,15 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.breakdown(args)
 	case "session/pause":
 		return s.pause(args)
-	case "session/resume":
-		return s.resume(args)
+	// Continuing a paused turn is `unpause`, not `resume`. The two read alike and
+	// are different transitions: this one opens a new turn on the history the
+	// session already has, while a session that is not loaded has to be reopened
+	// first. The project's own orchestrator spec reserves the word for the second
+	// meaning, and a client that followed that spec sent `session/unpause` to a
+	// server answering `session/resume`, so Continue looked broken on dsh-go and
+	// worked on DSH.
+	case "session/unpause":
+		return s.unpause(args)
 	case "session/page":
 		return s.page(args)
 	case "session/projections":

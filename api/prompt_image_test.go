@@ -65,7 +65,9 @@ func TestPromptImageIsStoredAsAnAttachment(t *testing.T) {
 	waitForTurnEnd(t, sess, 10*time.Second)
 	var blocks []map[string]any
 	for _, event := range sess.Events() {
-		if event.Type != session.EventUserMessage {
+		// Injected context is a user-role message too; the prompt is the one the
+		// person sent.
+		if event.Type != session.EventUserMessage || sourceKindOf(event) != "user" {
 			continue
 		}
 		// The user event puts content at the top level (agent.startTurn); only

@@ -202,3 +202,51 @@ func TestCompatAndRetryPolicyAreReadFromTheCatalog(t *testing.T) {
 		t.Fatalf("retryPolicy = %+v", route.RetryPolicy)
 	}
 }
+
+// TestLoadPatchReadsTheClockRow: the time-context configuration is read from the
+// same two places DSH reads it, and an interval of zero survives as zero.
+func TestLoadPatchReadsTheClockRow(t *testing.T) {
+	base := `- id: llm-pi-ai
+  config:
+    providers:
+      proxy:
+        api: openai-chat
+        baseURL: http://127.0.0.1:8890/v1
+        models:
+          - id: m
+`
+	topLevel := base + `- id: time-context
+  config:
+    refreshIntervalMs: 0
+    timeZone: Europe/Berlin
+`
+	catalog, err := LoadPatch(writePatch(t, topLevel))
+	if err != nil {
+		t.Fatalf("load patch: %v", err)
+	}
+	if catalog.TimeContext == nil || catalog.TimeContext.RefreshIntervalMs == nil || *catalog.TimeContext.RefreshIntervalMs != 0 {
+		t.Fatalf("time context = %#v, want an explicit zero interval", catalog.TimeContext)
+	}
+	if catalog.TimeContext.TimeZone != "Europe/Berlin" {
+		t.Fatalf("time zone = %q", catalog.TimeContext.TimeZone)
+	}
+
+	// A shipped preset nests the row in its plugin list; a profile that edits the
+	// preset configures the same plugin there.
+	nested := base + `- id: preset-standard
+  config:
+    id: standard
+    plugins:
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+        config:
+          refreshIntervalMs: 600000
+`
+	catalog, err = LoadPatch(writePatch(t, nested))
+	if err != nil {
+		t.Fatalf("load nested patch: %v", err)
+	}
+	if catalog.TimeContext == nil || catalog.TimeContext.RefreshIntervalMs == nil || *catalog.TimeContext.RefreshIntervalMs != 600000 {
+		t.Fatalf("nested time context = %#v", catalog.TimeContext)
+	}
+}

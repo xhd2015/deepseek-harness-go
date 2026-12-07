@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -101,6 +102,19 @@ type Options struct {
 	// MaxFileBytes bounds one media response on /api/file. Zero uses the
 	// Harness image limit, which is also the attachment limit.
 	MaxFileBytes int64
+	// HarnessSource is the implementation checkout this deployment runs, named
+	// in the runtime context the model reads. Empty omits the section: a Go
+	// binary's module path is not a filesystem location, so only the launcher
+	// that built this process knows which tree it came from.
+	HarnessSource string
+	// WebSurfaceURL is the Web GUI this deployment serves, named in the same
+	// runtime context. Empty omits it for the same reason: the GUI a person sees
+	// may be another process in front of this backend.
+	WebSurfaceURL string
+	// DisableHarnessContext drops both deployment sections, the way DSH's
+	// `DSH_WEB_OPEN=1` disables its harness-dev-context row
+	// (packages/bundle/web-app/cordis.patch.yml:241).
+	DisableHarnessContext bool
 
 	Stdout io.Writer
 	Stderr io.Writer
@@ -298,6 +312,15 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		ReasoningEffort: catalog.Default.ReasoningEffort,
 		ToolRoot:        opts.ToolRoot,
 		DSHHome:         opts.DataDir,
+		// The two deployment facts the runtime context names. Both come from the
+		// launcher; nothing here derives them, because a guessed checkout or URL
+		// would point the model at something that may not exist.
+		HarnessSource:         opts.HarnessSource,
+		WebSurfaceURL:         opts.WebSurfaceURL,
+		DisableHarnessContext: opts.DisableHarnessContext || os.Getenv("DSH_WEB_OPEN") == "1",
+		// The clock reads the same profile row DSH's time-context plugin reads;
+		// without one it keeps DSH's defaults.
+		TimeContext: timeContextConfig(catalog.TimeContext),
 		ModelsPath:      opts.Models,
 		Store:           store,
 		// The window here is only the fallback for a session that never selected a
@@ -657,4 +680,21 @@ func loadSkillsFor(opts Options, logf func(format string, args ...any)) []agent.
 		logf("skills: %v", err)
 	}
 	return skills
+}
+
+// timeContextConfig maps the profile's clock row onto the runner's configuration.
+//
+// Nil keeps DSH's defaults: one reading every ten minutes, in the process zone.
+// `refreshIntervalMs: 0` is meaningful — it reads the clock at every step — so the
+// pointer is preserved rather than collapsed into a zero value.
+func timeContextConfig(patch *modelconfig.TimeContextPatch) agent.TimeContextConfig {
+	if patch == nil {
+		return agent.TimeContextConfig{}
+	}
+	config := agent.TimeContextConfig{TimeZone: patch.TimeZone}
+	if patch.RefreshIntervalMs != nil {
+		interval := time.Duration(*patch.RefreshIntervalMs) * time.Millisecond
+		config.RefreshInterval = &interval
+	}
+	return config
 }

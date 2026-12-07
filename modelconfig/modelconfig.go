@@ -131,7 +131,23 @@ type Catalog struct {
 	// window that one unrelated route had asked for.
 	DefaultContextWindow int `json:"defaultContextWindow,omitempty"`
 	DefaultMaxTokens     int `json:"defaultMaxTokens,omitempty"`
+	// TimeContext is the clock row's configuration, when the profile declares one.
+	// It is read from the same place DSH reads it: a top-level `time-context` row,
+	// or the same row nested in an agent preset's `config.plugins` list, which is
+	// where the shipped presets put it.
+	TimeContext *TimeContextPatch `json:"timeContext,omitempty"`
 }
+
+// TimeContextPatch is DSH's `@deepseek-ai/dsh-time-context` row configuration.
+type TimeContextPatch struct {
+	// RefreshIntervalMs is the minimum gap between readings. Nil keeps DSH's
+	// default of 600000; zero reads the clock at every step.
+	RefreshIntervalMs *int   `yaml:"refreshIntervalMs" json:"refreshIntervalMs,omitempty"`
+	TimeZone          string `yaml:"timeZone" json:"timeZone,omitempty"`
+}
+
+// timeContextRowID is the plugin row id the clock's configuration lives under.
+const timeContextRowID = "time-context"
 
 // Route is a resolved provider/model pair ready for a client call.
 type Route struct {
@@ -190,6 +206,12 @@ func LoadPatch(path string) (*Catalog, error) {
 			if err := catalog.parseLLMPlugin(config); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", path, err)
 			}
+		case timeContextRowID:
+			var value TimeContextPatch
+			if err := config.Decode(&value); err != nil {
+				return nil, fmt.Errorf("parse %s time-context: %w", path, err)
+			}
+			catalog.TimeContext = &value
 		case "agent-default-model":
 			var value defaultModelPatch
 			if err := config.Decode(&value); err != nil {
@@ -200,6 +222,30 @@ func LoadPatch(path string) (*Catalog, error) {
 				Model:           strings.TrimSpace(value.Model),
 				ReasoningEffort: normalizeEffort(value.ReasoningEffort),
 			}
+		}
+	}
+	// A shipped preset nests the clock row in its own plugin list; a profile that
+	// edits the preset must keep configuring the same plugin.
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.ID, "preset-") || catalog.TimeContext != nil {
+			continue
+		}
+		var preset struct {
+			Plugins []patchEntry `yaml:"plugins"`
+		}
+		if err := entry.Config.Decode(&preset); err != nil {
+			continue
+		}
+		for _, plugin := range preset.Plugins {
+			if plugin.ID != timeContextRowID {
+				continue
+			}
+			var value TimeContextPatch
+			if err := plugin.Config.Decode(&value); err != nil {
+				return nil, fmt.Errorf("parse %s preset time-context: %w", path, err)
+			}
+			catalog.TimeContext = &value
+			break
 		}
 	}
 	if len(catalog.Providers) == 0 {

@@ -103,6 +103,24 @@ type Config struct {
 	// DSHHome is the harness home exported to bash children as DSH_HOME.
 	// Empty omits the variable.
 	DSHHome string
+	// HarnessSource is the implementation checkout this deployment runs, named
+	// in the runtime context. It is a deployment fact the launcher supplies: a
+	// Go binary's module path is not a filesystem location, so deriving one
+	// here would point the model at a directory that may not exist. Empty omits
+	// the section.
+	HarnessSource string
+	// WebSurfaceURL is the Web GUI this deployment serves, named in the runtime
+	// context. Empty omits the section for the same reason: the GUI a person
+	// sees may be another process in front of this backend, and only the
+	// launcher knows which.
+	WebSurfaceURL string
+	// DisableHarnessContext drops both deployment sections, the way DSH's
+	// `DSH_WEB_OPEN=1` disables its harness-dev-context row
+	// (packages/bundle/web-app/cordis.patch.yml:241).
+	DisableHarnessContext bool
+	// TimeContext configures the per-step clock reading. Zero values keep DSH's
+	// defaults: one reading every ten minutes in the process zone.
+	TimeContext TimeContextConfig
 	// ModelsPath is the patch file the catalog was loaded from. Empty means the
 	// catalog came from the single-route fallback.
 	ModelsPath string
@@ -766,7 +784,7 @@ func (r *Runner) wakeIdle(sess *session.Session) {
 			Source: map[string]any{
 				"kind":    "tool-jobs",
 				"form":    "notice",
-				"summary": text,
+				"summary": boundContextSummary(text),
 			},
 		}) {
 			r.mu.Lock()
@@ -786,7 +804,7 @@ func (r *Runner) appendPendingNotices(sess *session.Session) {
 	text := strings.Join(notices, "\n\n")
 	if _, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
 		"content": []any{map[string]any{"type": "text", "text": text}},
-		"source":  map[string]any{"kind": "tool-jobs", "form": "notice", "summary": text},
+		"source":  map[string]any{"kind": "tool-jobs", "form": "notice", "summary": boundContextSummary(text)},
 		"role":    "user",
 		"id":      session.NewID(),
 	}); err != nil {

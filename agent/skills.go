@@ -164,6 +164,96 @@ func skillPathOf(root string, entry os.DirEntry) (string, bool) {
 	return "", false
 }
 
+// parseSkillFrontmatter reads the frontmatter keys a skill declares.
+//
+// A description is usually written as a YAML block scalar (`description: >-`
+// followed by indented lines), which a plain `key: value` split reads as the
+// literal text ">-". The block forms are folded the way YAML defines them —
+// `>` joins lines with spaces, `|` keeps the newlines, and the `-`/`+` chomping
+// indicators only change the trailing newline — so the catalog carries the
+// sentence the author wrote rather than the indicator.
+func parseSkillFrontmatter(lines []string) map[string]string {
+	values := make(map[string]string, len(lines))
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		key, raw, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		raw = strings.TrimSpace(raw)
+		indicator, block := yamlBlockIndicator(raw)
+		if !block {
+			values[key] = strings.Trim(raw, `"'`)
+			continue
+		}
+		var body []string
+		for index+1 < len(lines) {
+			next := lines[index+1]
+			if strings.TrimSpace(next) != "" && !isIndentedLine(next) {
+				break
+			}
+			body = append(body, next)
+			index++
+		}
+		values[key] = foldYAMLBlock(body, indicator)
+	}
+	return values
+}
+
+// yamlBlockIndicator reports whether a frontmatter value opens a block scalar
+// and which one: `|` keeps newlines, `>` folds them.
+func yamlBlockIndicator(raw string) (string, bool) {
+	switch raw {
+	case "|", "|-", "|+":
+		return "|", true
+	case ">", ">-", ">+":
+		return ">", true
+	}
+	return "", false
+}
+
+// isIndentedLine reports whether a line belongs to a block scalar rather than
+// starting a new key.
+func isIndentedLine(line string) bool {
+	return strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+}
+
+// foldYAMLBlock renders a block scalar body.
+func foldYAMLBlock(lines []string, indicator string) string {
+	// Strip the common indentation first: the block's own indentation is
+	// structure, not content.
+	indent := -1
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		leading := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent < 0 || leading < indent {
+			indent = leading
+		}
+	}
+	if indent < 0 {
+		return ""
+	}
+	trimmed := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if len(line) >= indent {
+			trimmed = append(trimmed, line[indent:])
+			continue
+		}
+		trimmed = append(trimmed, "")
+	}
+	separator := "\n"
+	if indicator == ">" {
+		separator = " "
+	}
+	return strings.TrimSpace(strings.Join(trimmed, separator))
+}
+
 // readSkill parses one skill file: YAML frontmatter then the body.
 func readSkill(path string) (SkillDefinition, error) {
 	file, err := os.Open(path)
@@ -213,13 +303,7 @@ func readSkill(path string) (SkillDefinition, error) {
 		Content:      strings.Join(body, "\n"),
 		ResourceBase: filepath.Dir(path),
 	}
-	for _, line := range frontmatter {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.Trim(strings.TrimSpace(value), `"'`)
+	for key, value := range parseSkillFrontmatter(frontmatter) {
 		switch key {
 		case "name":
 			skill.Name = value

@@ -66,7 +66,9 @@ func TestQueuedPromptKeepsItsMessageID(t *testing.T) {
 		} `json:"content"`
 	}
 	for _, event := range opened.Events() {
-		if event.Type != session.EventUserMessage {
+		// Injected context is a user-role message too; this test is about the
+		// prompts a person queued.
+		if event.Type != session.EventUserMessage || sourceKindOf(event) != "user" {
 			continue
 		}
 		var stored struct {
@@ -207,7 +209,7 @@ func TestBacklogRunsBeforeANewPrompt(t *testing.T) {
 	var texts []string
 	var ids []string
 	for _, event := range opened.Events() {
-		if event.Type != session.EventUserMessage {
+		if event.Type != session.EventUserMessage || sourceKindOf(event) != "user" {
 			continue
 		}
 		var stored struct {

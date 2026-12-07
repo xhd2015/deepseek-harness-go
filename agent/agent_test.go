@@ -146,6 +146,12 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 		// The three parts of the frame this request sent, priced where the route,
 		// system prompt and tool schema were all in hand.
 		session.EventRequestFrame,
+		// The runtime snapshot and the clock reading: durable user-role messages
+		// carrying the facts the model needs and cannot read from the conversation.
+		// DSH appends the same rows from its pre-step waterfall, in this order,
+		// before the request is built.
+		session.EventUserMessage,
+		session.EventUserMessage,
 		session.EventAssistantMessage,
 		session.EventStepEnd,
 		session.EventTurnEnd,
@@ -246,8 +252,15 @@ func TestRunRecordsTheFullTurn(t *testing.T) {
 	if requests != 1 {
 		t.Fatalf("model calls = %d", requests)
 	}
-	if len(prompt) != 2 || prompt[0].Role != "system" || prompt[1].Content != "hi there\nsecond line" {
+	// The prompt, then the context the pipeline appended for this step.
+	if len(prompt) != 4 || prompt[0].Role != "system" || prompt[1].Content != "hi there\nsecond line" {
 		t.Fatalf("prompt = %+v", prompt)
+	}
+	if prompt[2].Role != "user" || !strings.Contains(prompt[2].Content, "Current working directory:") {
+		t.Fatalf("prompt[2] = %+v", prompt[2])
+	}
+	if prompt[3].Role != "user" || !strings.Contains(prompt[3].Content, "Time sampled while preparing turn 1, step 1:") {
+		t.Fatalf("prompt[3] = %+v", prompt[3])
 	}
 }
 
@@ -285,17 +298,29 @@ func TestSecondTurnReusesPreambleAndCarriesHistory(t *testing.T) {
 		t.Fatalf("turns = %v", turns)
 	}
 	_, prompt := fake.snapshot()
-	if len(prompt) != 4 {
+	// The snapshot and the clock reading sit between the prompt that opened turn 1
+	// and its answer. Turn 2 repeats neither: the snapshot reports nothing new and
+	// the clock is still inside its refresh interval.
+	if len(prompt) != 6 {
 		t.Fatalf("second prompt has %d messages: %+v", len(prompt), prompt)
 	}
 	if prompt[1].Role != "user" || prompt[1].Content != "one" {
 		t.Fatalf("prompt[1] = %+v", prompt[1])
 	}
-	if prompt[2].Role != "assistant" || prompt[2].Content != "first answer" {
+	if prompt[2].Role != "user" || !strings.Contains(prompt[2].Content, "Current working directory:") {
 		t.Fatalf("prompt[2] = %+v", prompt[2])
 	}
-	if prompt[3].Role != "user" || prompt[3].Content != "two" {
+	if prompt[3].Role != "user" || !strings.Contains(prompt[3].Content, "Time sampled while preparing turn 1, step 1:") {
 		t.Fatalf("prompt[3] = %+v", prompt[3])
+	}
+	if prompt[3].Role != "user" || !strings.Contains(prompt[3].Content, "Time sampled while preparing turn 1, step 1:") {
+		t.Fatalf("prompt[3] = %+v", prompt[3])
+	}
+	if prompt[4].Role != "assistant" || prompt[4].Content != "first answer" {
+		t.Fatalf("prompt[4] = %+v", prompt[4])
+	}
+	if prompt[5].Role != "user" || prompt[5].Content != "two" {
+		t.Fatalf("prompt[5] = %+v", prompt[5])
 	}
 }
 

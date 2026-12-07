@@ -174,7 +174,8 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// step/start is a step-level node instead, and the transcript folds it into
 		// the turn's process — which is collapsed — so the "Compacted …" card is
 		// hidden even though both events are in the log and served by the page API.
-		if _, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": step}); err != nil {
+		stepStart, err := sess.Append(session.EventStepStart, map[string]any{"turn": turn, "step": step})
+		if err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
@@ -205,7 +206,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		}
 		// The request header records the route and the assembled tool schemas a
 		// committed request actually used; consumers fold it into lastUsed.
-		if err := r.logRequestHeader(sess, route); err != nil {
+		if err := r.logRequestHeader(sess, route, turn, step); err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
 		}
@@ -229,23 +230,16 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		} else if dropped > 0 {
 			r.logf("session %s: offloaded %d images to fit the request budget", sess.ID(), dropped)
 		}
-		// The runtime snapshot is refreshed per step, the way DSH's projection runs
-		// inside step(): a section that changed since the last snapshot replaces it,
-		// and an unchanged one writes nothing.
-		if text, sections, ok := r.runtimeContextPayload(sess); ok {
-			source := map[string]any{"kind": runtimeContextKind, "form": runtimeContextForm}
-			if sections != nil {
-				source["sections"] = sections
-			}
-			if _, err := sess.AppendSurface(session.EventUserMessage, map[string]any{
-				"role":    "user",
-				"id":      session.NewID(),
-				"content": []any{map[string]any{"type": "text", "text": text}},
-				"source":  source,
-			}); err != nil {
-				r.finishStepError(sess, turn, step, err)
-				return
-			}
+		// Context producers run here, after the route and the request envelope are
+		// on record and before the request is built: what the log says the model
+		// received must already be what it received. DSH runs the same producers
+		// in its `agent/pre-step` waterfall; the pipeline in context_inject.go
+		// writes their order down instead of reconstructing it from registration.
+		if err := r.injectContext(injectInput{
+			sess: sess, turn: int64(turn), step: int64(step), route: route, stepStartSeq: stepStart.Seq,
+		}); err != nil {
+			r.finishStepError(sess, turn, step, err)
+			return
 		}
 		// Before the request is built: the prompt the model is about to receive must
 		// already be the one the log says it received. Only a changed section writes
@@ -661,7 +655,7 @@ func (r *Runner) followupThinkingCap(ctx context.Context, sess *session.Session)
 // and a reader folding `request/header` would see a change on every step. The
 // first write of a session is `initial`; a session that already carries one and
 // then changes route or tools gets `change`.
-func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route) error {
+func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route, turn, step int) error {
 	config := map[string]any{
 		"provider":        route.Provider,
 		"model":           route.Model,
@@ -685,8 +679,13 @@ func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route
 	if !hasPrevious {
 		reason = "initial"
 	}
-	_, err := sess.Append(session.EventRequestHeader, map[string]any{"header": header, "reason": reason})
-	return err
+	if _, err := sess.Append(session.EventRequestHeader, map[string]any{"header": header, "reason": reason}); err != nil {
+		return err
+	}
+	// A changed tool list is also a durable developer message, so a reader can see
+	// when the agent gained or lost a tool instead of inferring it from a header
+	// diff. DSH writes the same row at request derivation.
+	return r.appendToolRegistryChange(sess, previous, header, turn, step)
 }
 
 // requestContext is the route and window in force for one request, the row a

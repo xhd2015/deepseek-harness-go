@@ -108,6 +108,12 @@ Options:
                            (default https://api.deepseek.com/v1)
       --tool-root DIR      fallback workspace when a session has no cwd
                            (default: process working directory)
+      --harness-source DIR the implementation checkout this deployment runs,
+                           named in the model's runtime context (default: omit
+                           the line; a launcher that knows its tree passes it)
+      --web-surface URL    the Web GUI this deployment serves, named in the
+                           same runtime context (default: omit the line)
+      --no-harness-context drop both deployment lines, like DSH_WEB_OPEN=1
       --model-listing-dynamic ID=URL
                            discover providers and models from GET {url}/v1/models
                            at runtime (repeatable; optional ,groupByProviders=true|false,
@@ -199,6 +205,9 @@ func Main(args []string) {
 		String("--models", &opts.Models).
 		String("--base-url", &opts.BaseURL).
 		String("--tool-root", &opts.ToolRoot).
+		String("--harness-source", &opts.HarnessSource).
+		String("--web-surface", &opts.WebSurfaceURL).
+		Bool("--no-harness-context", &opts.DisableHarnessContext).
 		StringSlice("--model-listing-dynamic", &opts.ModelListingDynamic).
 		Bool("-v,--version", &showVersion).
 		Help("-h,--help", serveHelp).

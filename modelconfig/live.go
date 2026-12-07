@@ -251,13 +251,28 @@ func ListingOrigin(baseURL string) string {
 	return trimmed
 }
 
-// RequestBaseURLForProtocol is DSH's rule: anthropic-messages posts to the bare
-// origin and appends `/messages`, every other protocol posts under `/v1`.
+// RequestBaseURLForProtocol is the prefix a request is built on: every protocol
+// posts under `/v1`.
+//
+// This deliberately differs from DSH's function of the same name, which returns
+// the bare origin for anthropic-messages
+// (packages/llm/llm-pi-ai/src/live-catalog.ts:113). DSH can afford that because
+// the Anthropic SDK it drives appends the whole `/v1/messages`
+// (@anthropic-ai/sdk resources/messages/messages.js: `post('/v1/messages')`).
+// This encoder appends only `/messages` (llm/stream.go:71), so copying DSH's
+// baseURL without copying the SDK's path convention produced
+// `http://gateway/messages` — a path the gateway does not route, answered with
+// Go's bare `404 page not found`.
+//
+// The failure was invisible from the gateway's logs: an unrouted path never
+// reaches it, so the proxy log showed only the traffic that worked while every
+// anthropic turn failed. It also only appeared after the runtime listing replaced
+// the static patch, because the generated snapshot already writes
+// `baseURL: .../v1` for those same routes — which is why they worked before.
+//
+// Do not "restore parity" here without also changing llm/stream.go's path table.
 func RequestBaseURLForProtocol(origin, protocol string) string {
-	if protocol == llm.ProtocolAnthropicMessages {
-		return origin
-	}
-	return origin + "/v1"
+	return strings.TrimRight(origin, "/") + "/v1"
 }
 
 // LiveListingURL is the endpoint one probe reads.

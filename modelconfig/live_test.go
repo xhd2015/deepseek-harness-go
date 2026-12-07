@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xhd2015/deepseek-harness-go/llm"
 )
 
 func liveServer(t *testing.T, rows []map[string]any) *httptest.Server {
@@ -71,12 +73,15 @@ func TestLiveGroupedRouteIds(t *testing.T) {
 	if providers[0].ID != "llm-proxy-alpha" || providers[1].ID != "llm-proxy-beta" {
 		t.Fatalf("route ids = %q, %q", providers[0].ID, providers[1].ID)
 	}
-	// anthropic posts to the bare origin, the rest under /v1.
-	if providers[0].BaseURL != "http://gw:8890" {
-		t.Fatalf("anthropic baseURL = %q", providers[0].BaseURL)
-	}
-	if providers[1].BaseURL != "http://gw:8890/v1" {
-		t.Fatalf("chat baseURL = %q", providers[1].BaseURL)
+	// Every protocol posts under /v1. This assertion used to read "anthropic posts
+	// to the bare origin", copied from DSH — where the Anthropic SDK supplies the
+	// `/v1` half of the path. Here the encoder supplies only `/messages`, so the
+	// old expectation described `http://gw:8890/messages`, a path no gateway
+	// routes. Asserting it made the test the place the bug was enshrined.
+	for index, want := range []string{"http://gw:8890/v1", "http://gw:8890/v1"} {
+		if got := providers[index].BaseURL; got != want {
+			t.Fatalf("%s baseURL = %q, want %q", providers[index].Protocol, got, want)
+		}
 	}
 }
 
@@ -362,5 +367,59 @@ func TestParseLiveSpecs(t *testing.T) {
 	}
 	if _, err := ParseLiveSpecs([]string{"gw=http://a", "gw=http://b"}); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("duplicate ids: err = %v", err)
+	}
+}
+
+// TestRequestBaseURLKeepsV1ForEveryProtocol pins the prefix every request is
+// built on.
+//
+// It exists because the bug it guards was invisible to every test that already
+// existed: those asserted a route's baseURL, and a wrong baseURL still looks like
+// a valid string. What was never asserted is the URL a request actually reaches,
+// which is the only thing the gateway answers.
+//
+// The specific failure: anthropic routes got the bare origin, and llm/stream.go
+// appends `/messages`, so the request went to `http://gateway/messages` — a path
+// the gateway does not route — while every other protocol reached `/v1/...` and
+// worked.
+func TestRequestBaseURLKeepsV1ForEveryProtocol(t *testing.T) {
+	origin := ListingOrigin("http://127.0.0.1:8890/v1")
+	for _, protocol := range []string{
+		llm.ProtocolAnthropicMessages, llm.ProtocolOpenAIResponses, llm.ProtocolOpenAIChat,
+	} {
+		base := RequestBaseURLForProtocol(origin, protocol)
+		if base != "http://127.0.0.1:8890/v1" {
+			t.Fatalf("%s baseURL = %q, want the /v1 prefix", protocol, base)
+		}
+	}
+}
+
+// TestLiveAnthropicRouteRequestsTheV1Path is the end-to-end form of the rule
+// above: the URL the encoder builds from a synthesized route's baseURL has to be
+// one the gateway routes.
+//
+// The path each protocol appends is mirrored from llm/stream.go:68-72 rather than
+// imported, so this stays a statement about the contract instead of a copy of the
+// implementation. `llm` owns that table and its own test asserts it.
+func TestLiveAnthropicRouteRequestsTheV1Path(t *testing.T) {
+	shell := LiveShell{LiveSpec: LiveSpec{
+		ID: "llm-proxy", BaseURL: "http://127.0.0.1:8890/v1", GroupByProviders: true,
+	}}
+	paths := map[string]string{
+		llm.ProtocolAnthropicMessages: "/messages",
+		llm.ProtocolOpenAIResponses:   "/responses",
+		llm.ProtocolOpenAIChat:        "/chat/completions",
+	}
+	for protocol, path := range paths {
+		rows := []LiveRow{{ID: "m", OwnedBy: "owner", Protocol: protocol}}
+		providers := SynthesizeProviders(shell, rows)
+		if len(providers) != 1 {
+			t.Fatalf("%s: synthesized %d providers", protocol, len(providers))
+		}
+		got := providers[0].BaseURL + path
+		want := "http://127.0.0.1:8890/v1" + path
+		if got != want {
+			t.Fatalf("%s requests %q, want %q", protocol, got, want)
+		}
 	}
 }

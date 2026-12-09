@@ -514,7 +514,27 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 			},
 		},
 	}
+	// A platform without bash must not offer the tool: the model would only learn
+	// to call something this build refuses. The executor still answers a caller
+	// that names it (a stale definition, a resumed transcript) with the reason.
+	if !shellToolsSupported() {
+		definitions = dropToolDefinition(definitions, "bash")
+	}
 	return append(definitions, e.scheduleTools()...)
+}
+
+// dropToolDefinition removes one tool from a definition list, keeping the order of
+// the rest. The slice is reused, so a call allocates nothing when nothing is
+// dropped.
+func dropToolDefinition(definitions []llm.ToolDef, name string) []llm.ToolDef {
+	out := definitions[:0]
+	for _, def := range definitions {
+		if def.Name == name {
+			continue
+		}
+		out = append(out, def)
+	}
+	return out
 }
 
 // scheduleDefinitions are appended only when the host installed a schedule

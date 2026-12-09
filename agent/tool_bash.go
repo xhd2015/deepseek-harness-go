@@ -14,6 +14,9 @@ import (
 )
 
 func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[string]any) (string, bool) {
+	if msg := shellToolUnavailable; msg != "" {
+		return msg, false
+	}
 	command, _ := stringArg(args, "command")
 	if strings.TrimSpace(command) == "" {
 		return "invalid command: expected a non-empty string", true

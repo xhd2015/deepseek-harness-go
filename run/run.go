@@ -15,6 +15,7 @@ import (
 	lessflags "github.com/xhd2015/less-flags"
 
 	"github.com/xhd2015/deepseek-harness-go/assets"
+	"github.com/xhd2015/deepseek-harness-go/config"
 	"github.com/xhd2015/deepseek-harness-go/host"
 	"github.com/xhd2015/deepseek-harness-go/server"
 	"github.com/xhd2015/deepseek-harness-go/version"
@@ -242,6 +243,14 @@ func Main(args []string) {
 		if len(subArgs) > 0 {
 			fmt.Fprintf(os.Stderr, "dsh-go: serve takes no arguments, got %q\n", subArgs)
 			os.Exit(2)
+		}
+		// A packed build carries its gateway, its catalog and the path to its
+		// install credential inside the binary; applying them here is what makes
+		// `dsh-go serve` on a packed machine work with no flags at all. A
+		// normal build leaves every value as it was.
+		if err := config.Apply(&opts); err != nil {
+			fmt.Fprintf(os.Stderr, "dsh-go: packed config: %v\n", err)
+			os.Exit(1)
 		}
 		serve(opts)
 	case "models":

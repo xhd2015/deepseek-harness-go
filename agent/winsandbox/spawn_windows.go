@@ -473,21 +473,21 @@ func nativeCreateProcess(options SpawnOptions, token windows.Token) (createdProc
 	}
 	commandLine, err := utf16FromString(quoteCommandLine(options.Argv))
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode command line: %w", err)
 	}
 	envBlock, err := environmentBlock(childEnvironment(options))
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode environment (%d entries): %w", len(options.Env), err)
 	}
 	dir, err := utf16FromString(options.Dir)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode directory %q: %w", options.Dir, err)
 	}
 	// stdio handles must be inheritable for STARTF_USESTDHANDLES to carry them, so
 	// they are marked temporarily and restored afterwards.
 	restore, stdio, err := inheritableStdio(options)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("inheritable stdio: %w", err)
 	}
 	defer restore()
 
@@ -731,7 +731,7 @@ func createSuspendedUnconfined(options SpawnOptions) (createdProcess, error) {
 	}
 	restore, stdio, err := inheritableStdio(options)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("inheritable stdio: %w", err)
 	}
 	defer restore()
 

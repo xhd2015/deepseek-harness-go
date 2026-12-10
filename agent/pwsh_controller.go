@@ -442,6 +442,9 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 	go func() {
 		options, err := p.platform.prepare(ctx, p, p.workdir)
 		if err != nil {
+			// The stage, because the three ways a launch can fail here produce different fixes and
+			// the same "invalid argument" text. Without it the message named no step at all.
+			err = fmt.Errorf("prepare: %w", err)
 			started <- pwshStartResult{started: false, err: err}
 			execution := p.withoutProcess(err, ctx)
 			execution.timeoutMs = timeoutMs
@@ -450,6 +453,7 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 		}
 		stdout, stderr, captureErr := p.attachCapture()
 		if captureErr != nil {
+			captureErr = fmt.Errorf("capture: %w", captureErr)
 			started <- pwshStartResult{started: false, err: captureErr}
 			execution := p.withoutProcess(captureErr, ctx)
 			execution.timeoutMs = timeoutMs
@@ -459,6 +463,7 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 		options.Stdout = stdout
 		options.Stderr = stderr
 		if startErr := p.start(ctx, options); startErr != nil {
+			startErr = fmt.Errorf("spawn: %w", startErr)
 			started <- pwshStartResult{started: false, err: startErr}
 			execution := p.withoutProcess(startErr, ctx)
 			execution.timeoutMs = timeoutMs

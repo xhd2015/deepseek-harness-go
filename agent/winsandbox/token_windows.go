@@ -45,8 +45,11 @@ func logonSid(token windows.Token) (*windows.SID, error) {
 	if err != nil {
 		return nil, fmt.Errorf("GetTokenGroups: %w", err)
 	}
-	for index := 0; index < int(groups.GroupCount); index++ {
-		entry := groups.Groups[index]
+	// AllGroups, not Groups[i]. Tokengroups.Groups is a [1]SidAndAttributes used as the head of a
+	// VARIABLE-LENGTH struct: indexing it past 0 panics with "index out of range [1] with length 1"
+	// on any token that carries more than one group, which is every real Windows logon. It went
+	// unnoticed because a single-group token happens to fit.
+	for _, entry := range groups.AllGroups() {
 		// SE_GROUP_LOGON_ID has bit 31 set, so the comparison is on the unsigned value.
 		if uint32(entry.Attributes)&uint32(seGroupLogonId) != uint32(seGroupLogonId) {
 			continue

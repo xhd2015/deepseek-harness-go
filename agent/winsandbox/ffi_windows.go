@@ -28,6 +28,7 @@ package winsandbox
 import (
 	"fmt"
 	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -162,17 +163,19 @@ func probeWriteRestrictedToken() error {
 		{"logon+world+workspace", []*windows.SID{logon, world, workspaceSid}},
 		{"logon+world+workspace+temp", []*windows.SID{logon, world, workspaceSid, tempSid}},
 	}
-	var lastErr error
+	// EVERY failure is reported, not just the last: when all of them fail, the smallest one says the
+	// most — if "logon+world" is already refused, the capabilities were never the problem.
+	var failures []string
 	for _, attempt := range attempts {
 		restricted, err := restrictedToken(token, attempt.sids)
 		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", attempt.label, err)
+			failures = append(failures, fmt.Sprintf("%s: %v", attempt.label, err))
 			continue
 		}
 		restricted.Close()
 		return nil
 	}
-	return lastErr
+	return fmt.Errorf("%s", strings.Join(failures, " | "))
 }
 
 // probeJobObject creates a job and sets kill-on-close on it.

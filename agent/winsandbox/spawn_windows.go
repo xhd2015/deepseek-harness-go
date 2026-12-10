@@ -510,7 +510,14 @@ func nativeCreateProcess(options SpawnOptions, token windows.Token) (createdProc
 		&startup,
 		&info,
 	); err != nil {
-		return createdProcess{}, fmt.Errorf("CreateProcessAsUser: %w", err)
+		// The parameters, not just the call. ERROR_INVALID_PARAMETER names neither the argument nor
+		// the reason, and every one of these is a candidate: an empty working directory, an
+		// environment block Windows will not accept, or a stdio handle the restricted token cannot
+		// inherit. The values make the report answerable without another Windows round trip.
+		return createdProcess{}, fmt.Errorf(
+			"CreateProcessAsUser: %w (dir=%q envEntries=%d envBlockWords=%d stdio=[%v %v %v] commandLineWords=%d)",
+			err, options.Dir, len(options.Env), utf16Length(envBlock),
+			startup.StdInput, startup.StdOutput, startup.StdErr, utf16Length(commandLine))
 	}
 	return createdProcess{
 		pid:     int(info.ProcessId),
@@ -739,4 +746,16 @@ func createSuspendedUnconfined(options SpawnOptions) (createdProcess, error) {
 		return createdProcess{}, fmt.Errorf("CreateProcess: %w", err)
 	}
 	return createdProcess{pid: int(info.ProcessId), process: info.Process, thread: info.Thread}, nil
+}
+
+// utf16Length counts the words of a NUL-terminated UTF-16 string.
+func utf16Length(text *uint16) int {
+	if text == nil {
+		return 0
+	}
+	length := 0
+	for pointer := unsafe.Pointer(text); *(*uint16)(pointer) != 0; pointer = unsafe.Add(pointer, 2) {
+		length++
+	}
+	return length
 }

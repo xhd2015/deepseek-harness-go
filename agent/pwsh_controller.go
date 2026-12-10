@@ -237,7 +237,10 @@ func (p *pwshController) attachCapture() (stdout, stderr *os.File, err error) {
 	}
 	p.output, err = openChildStreamsTee(p.inv.SessionDir, bashMaxOutputBytes, stdoutTee, stderrTee)
 	if err != nil {
-		return nil, nil, err
+		// The directory, because it is the one input this call is given: a packed install can reach
+		// here with no session directory at all, and "invalid argument" from a path operation reads
+		// like a bug in the capture rather than a missing input.
+		return nil, nil, fmt.Errorf("open child streams (sessionDir=%q): %w", p.inv.SessionDir, err)
 	}
 	stdout, stderr = p.output.WriteEnds()
 	return stdout, stderr, nil

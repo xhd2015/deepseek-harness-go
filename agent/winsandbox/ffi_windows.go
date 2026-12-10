@@ -151,5 +151,21 @@ func probeIntegrityLevel() error {
 		return err
 	}
 	defer duplicate.Close()
-	return lowerToLowIntegrity(duplicate)
+	if err := lowerToLowIntegrity(duplicate); err != nil {
+		return err
+	}
+	// Reading the label back is the half that proves the boundary, not just the write. The kernel
+	// accepts any well-formed SID; only the read-back says the token is actually Low.
+	label, err := integrityLabelOf(duplicate)
+	if err != nil {
+		return err
+	}
+	expected, err := lowIntegritySid()
+	if err != nil {
+		return err
+	}
+	if label.String() != expected.String() {
+		return fmt.Errorf("the token's label reads %s, want %s", label, expected)
+	}
+	return nil
 }

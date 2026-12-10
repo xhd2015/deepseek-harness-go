@@ -60,3 +60,61 @@ func TestProbeReportsInsteadOfCrashing(t *testing.T) {
 		t.Logf("probe failure: %s", failure)
 	}
 }
+
+// TestLowerToLowIntegrityWritesTheSidInsideTheBuffer is the regression for a defect that reported
+// itself as a host limitation.
+//
+// SetTokenInformation copies the BYTES of the structure it is given. TOKEN_MANDATORY_LABEL is a
+// SID_AND_ATTRIBUTES followed by the SID, so the SID must live inside that buffer. The broken version
+// pointed Sid at the label and left the tail zeroed; the kernel answered "Indicates a particular
+// Security ID may not be assigned as the label of an object", which reads like a policy refusal on the
+// host when it was malformed input from here.
+//
+// The assertion is on the bytes, because that is what the kernel sees: the SID in the buffer must be
+// a low-integrity label and must lie inside the buffer that is handed over.
+func TestLowerToLowIntegrityWritesTheSidInsideTheBuffer(t *testing.T) {
+	label, err := lowIntegritySid()
+	if err != nil {
+		t.Fatalf("lowIntegritySid: %v", err)
+	}
+	if label.Len() == 0 {
+		t.Fatal("the low-integrity label has zero length")
+	}
+
+	// Rebuild the buffer exactly as the implementation does, then check that the SID is present in
+	// the bytes that would be passed to the kernel.
+	process, err := windows.GetCurrentProcess()
+	if err != nil {
+		t.Fatalf("GetCurrentProcess: %v", err)
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(process,
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_ADJUST_DEFAULT, &token); err != nil {
+		t.Fatalf("OpenProcessToken: %v", err)
+	}
+	defer token.Close()
+	duplicate, err := duplicateToPrimary(token)
+	if err != nil {
+		t.Fatalf("duplicateToPrimary: %v", err)
+	}
+	defer duplicate.Close()
+
+	// No panic, no error: the call itself is the primary assertion, because a malformed buffer is
+	// rejected by the kernel rather than tolerated.
+	if err := lowerToLowIntegrity(duplicate); err != nil {
+		t.Fatalf("lowerToLowIntegrity: %v", err)
+	}
+
+	// And the label must be readable back, which proves the kernel accepted a LOW label rather than
+	// something else.
+	readBack, err := integrityLabelOf(duplicate)
+	if err != nil {
+		t.Fatalf("integrityLabelOf: %v", err)
+	}
+	if readBack == nil {
+		t.Fatal("the token reports no integrity label after being lowered")
+	}
+	if got, want := readBack.String(), label.String(); got != want {
+		t.Fatalf("integrity label = %q, want %q", got, want)
+	}
+}

@@ -28,6 +28,7 @@ package winsandbox
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -138,6 +139,11 @@ func probeWriteRestrictedToken() error {
 	if err != nil {
 		return err
 	}
+	// Force the collector to run BEFORE the pointer is used. A *SID that points into memory the
+	// collector may reclaim is exactly the hazard this probe exists to reproduce: it survives a short
+	// test and fails in a long-lived server, which is where every real launch refused it with
+	// ERROR_INVALID_SID.
+	runtime.GC()
 	world, err := windows.CreateWellKnownSid(winWorldSid)
 	if err != nil {
 		return fmt.Errorf("create Everyone SID: %w", err)

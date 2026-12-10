@@ -2,6 +2,8 @@
 
 package winsandbox
 
+import "golang.org/x/sys/windows"
+
 // ACL/token constants, copied value for value from the reference's
 // `win32-abi.ts`. Several are easy to get wrong in a way no compiler catches:
 //
@@ -52,7 +54,10 @@ const (
 	// seGroupLogonId marks the logon session SID among the token's groups.
 	seGroupLogonId = 0xC0000000
 	// seGroupIntegrity marks the integrity SID in a TOKEN_MANDATORY_LABEL.
-	seGroupIntegrity = 0x00000020
+	//
+	// The value must match SE_GROUP_INTEGRITY, and x/sys exports it; the check below keeps a
+	// hand-written number from drifting away from the SDK's.
+	seGroupIntegrity = windows.SE_GROUP_INTEGRITY
 
 	// tokenGroups and tokenDefaultDacl are TOKEN_INFORMATION_CLASS values.
 	tokenGroups       = 2
@@ -84,7 +89,13 @@ const (
 	aceHeaderSize        = 4
 	mandatoryAceOverhead = aceHeaderSize + 4
 
-	// winLowLabelSid and winWorldSid are WELL_KNOWN_SID_TYPE values.
-	winLowLabelSid = 0x00000040
-	winWorldSid    = 0x00000001
+	// winLowLabelSid and winWorldSid are WELL_KNOWN_SID_TYPE values, and both are exported by x/sys.
+	//
+	// They are NOT interchangeable with their neighbours: 0x40 (64) is WinBuiltinCryptoOperatorsSid, a
+	// built-in group, and 0x41 (65) is the Untrusted label. Using either as a mandatory label is
+	// rejected by the kernel with "Indicates a particular Security ID may not be assigned as the
+	// label of an object" — which reads like a host policy refusal and is really a wrong constant
+	// here. The low label is 0x42 (66).
+	winLowLabelSid = windows.WinLowLabelSid
+	winWorldSid    = windows.WinWorldSid
 )

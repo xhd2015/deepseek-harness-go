@@ -118,3 +118,25 @@ func TestLowerToLowIntegrityWritesTheSidInsideTheBuffer(t *testing.T) {
 		t.Fatalf("integrity label = %q, want %q", got, want)
 	}
 }
+
+// TestLowLabelSidIsTheLowIntegrityLabel pins the constant that caused a false "host refuses" report.
+//
+// WELL_KNOWN_SID_TYPE is a dense enumeration where four adjacent values are all plausible-looking
+// labels: 64 is a built-in group, 65 is Untrusted, 66 is Low, 67 is Medium. A hand-written 0x40
+// therefore compiles, runs, and is rejected by the kernel with "Indicates a particular Security ID may
+// not be assigned as the label of an object" — an error that names the SID type, not the typo.
+//
+// The assertion is on the SID's rendered form, because S-1-16-4096 is the identity the kernel checks.
+func TestLowLabelSidIsTheLowIntegrityLabel(t *testing.T) {
+	sid, err := lowIntegritySid()
+	if err != nil {
+		t.Fatalf("lowIntegritySid: %v", err)
+	}
+	if got, want := sid.String(), "S-1-16-4096"; got != want {
+		t.Fatalf("the low-integrity label is %q, want %q", got, want)
+	}
+	// And the SDK value it came from must be the Low label, not a neighbour.
+	if windows.WinLowLabelSid != 66 {
+		t.Fatalf("windows.WinLowLabelSid = %d, want 66", windows.WinLowLabelSid)
+	}
+}

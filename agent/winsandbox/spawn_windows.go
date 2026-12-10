@@ -139,16 +139,18 @@ func spawn(step spawner, options SpawnOptions) (*Child, error) {
 	job, err := step.createJob()
 	if err != nil {
 		_ = token.Close()
-		return nil, err
+		return nil, fmt.Errorf("create job: %w", err)
 	}
 	created, err := step.createProcess(options, token)
 	if err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepCreate, false, false), job, created, token)
-		return nil, errors.Join(err, cleanupErr)
+		// Each step is named: ERROR_INVALID_PARAMETER is returned by several of them and names none,
+		// so a report saying only "invalid argument" cannot be acted on.
+		return nil, errors.Join(fmt.Errorf("create process: %w", err), cleanupErr)
 	}
 	if err := step.assign(job, created.process); err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepAssign, true, false), job, created, token)
-		return nil, errors.Join(err, cleanupErr)
+		return nil, errors.Join(fmt.Errorf("assign to job: %w", err), cleanupErr)
 	}
 	// The last gate before a single instruction runs. A cancellation that arrived during
 	// preparation — which for a confined launch includes the ACL work — lands here.
@@ -160,13 +162,15 @@ func spawn(step spawner, options SpawnOptions) (*Child, error) {
 	if options.BeforeResume != nil {
 		if gateErr := options.BeforeResume(); gateErr != nil {
 			cleanupErr := abandonInJob(created, job, token)
-			return nil, errors.Join(gateErr, cleanupErr)
+			return nil, errors.Join(fmt.Errorf("before resume: %w", gateErr), cleanupErr)
 		}
 	}
 	previous, err := step.resume(created.thread)
 	if err == nil && !resumeSucceeded(previous) {
 		// The sentinel is a failure even when the call reported none.
 		err = fmt.Errorf("ResumeThread failed with %#x", previous)
+	} else if err != nil {
+		err = fmt.Errorf("resume thread: %w", err)
 	}
 	if err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepResume, true, true), job, created, token)

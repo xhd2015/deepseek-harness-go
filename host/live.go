@@ -62,7 +62,12 @@ func liveShells(opts Options, static *modelconfig.Catalog, logf func(string, ...
 				BaseURL:          provider.BaseURL,
 				GroupByProviders: provider.GroupByProviders,
 				APIKeyEnv:        provider.APIKeyEnv,
-				AgentRunner:      provider.AgentRunner,
+				// The routes this gateway lists are synthesised from this spec, so a missing field here
+				// leaves every turn presenting the protocol's default header instead of the one the
+				// profile declared — which is how a bearer gateway answered 401 to x-api-key long after
+				// the declaration was added.
+				AuthHeader:  provider.AuthHeader,
+				AgentRunner: provider.AgentRunner,
 			}
 			shell := newLiveShell(spec, overrideLayer)
 			shell.DisplayName = provider.Name

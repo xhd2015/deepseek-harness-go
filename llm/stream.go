@@ -78,13 +78,18 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	if c.cfg.Protocol == ProtocolAnthropicMessages {
-		if c.cfg.APIKey != "" {
+	// The header follows credentialHeaderFor, not the body format: a route that declares `bearer` must
+	// present a bearer token even when its body is Anthropic-shaped, or the gateway answers 401 to a
+	// credential it would have accepted in the other header.
+	if c.cfg.APIKey != "" {
+		if credentialHeaderFor(c.cfg) == AuthHeaderXAPIKey {
 			request.Header.Set("x-api-key", c.cfg.APIKey)
+		} else {
+			request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 		}
+	}
+	if c.cfg.Protocol == ProtocolAnthropicMessages {
 		request.Header.Set("anthropic-version", "2023-06-01")
-	} else if c.cfg.APIKey != "" {
-		request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 	for key, value := range c.cfg.Headers {
 		request.Header.Set(key, value)

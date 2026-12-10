@@ -64,7 +64,11 @@ type LiveSpec struct {
 	BaseURL          string
 	GroupByProviders bool
 	APIKeyEnv        string
-	AgentRunner      string
+	// AuthHeader is how the synthesised routes present their credential. The routes a gateway lists
+	// are its own; an Anthropic-shaped body sent back to an OpenAI-style gateway must still carry a
+	// bearer token, and only the profile knows that.
+	AuthHeader  string
+	AgentRunner string
 }
 
 // ParseLiveSpecs reads `id=url[,groupByProviders=true|false][,keyEnv=ENV][,agent-runner=NAME]`
@@ -561,6 +565,7 @@ func synthesizeProvider(shell LiveShell, routeID, owner, protocol string, rows [
 		Protocol:             protocol,
 		BaseURL:              RequestBaseURLForProtocol(ListingOrigin(shell.BaseURL), protocol),
 		APIKey:               liveCredential(shell),
+		AuthHeader:           shell.AuthHeader,
 		DefaultContextWindow: shell.DefaultContextWindow,
 		DefaultMaxTokens:     shell.DefaultMaxTokens,
 		Models:               make([]Model, 0, len(rows)),

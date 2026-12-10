@@ -638,6 +638,7 @@ func buildClients(catalog *modelconfig.Catalog, logf func(string, ...any)) map[s
 				// The provider name decides provider-specific attribution headers: an
 				// OpenCode route rejects a request that omits its session header.
 				Provider:             provider.ID,
+				AuthHeader:           provider.AuthHeader,
 				SupportsFinishReason: model.Compat.SupportsFinishReason,
 				Logf:                 logf,
 			})

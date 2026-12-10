@@ -31,6 +31,10 @@ func renderCatalog(cfg LLMProxyConfig) (string, error) {
 	b.WriteString("      " + yamlString(ProxyProviderID) + ":\n")
 	b.WriteString("        displayName: \"LLM Proxy\"\n")
 	b.WriteString("        apiKeyEnv: " + yamlString(ProxyKeyEnv()) + "\n")
+	// The gateway lists providers whose protocols vary (Anthropic, OpenAI, Codex...), but it
+	// authenticates all of them with one bearer token. Without this, an Anthropic-shaped body goes out
+	// with x-api-key and the gateway answers 401 to a credential it just accepted elsewhere.
+	b.WriteString("        authHeader: \"bearer\"\n")
 	b.WriteString("        baseURL: " + yamlString(baseURL) + "\n")
 	b.WriteString("        api: \"openai\"\n")
 	switch cfg.Listing.Mode {

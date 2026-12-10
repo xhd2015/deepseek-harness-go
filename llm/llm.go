@@ -45,6 +45,11 @@ type Config struct {
 	HTTPClient           *http.Client
 	// Headers are added to every request.
 	Headers map[string]string
+	// AuthHeader names how this route expects its credential, because the protocol and the gateway
+	// are different things: an Anthropic-shaped BODY sent to an OpenAI-style gateway wants
+	// `Authorization: Bearer`, not `x-api-key`. Empty keeps the protocol's own convention, which is
+	// what a direct provider needs.
+	AuthHeader string
 	// Logf reports a refused request with its URL and credential state. A packed client that cannot
 	// reach its gateway otherwise fails as one opaque line in the UI, with nothing to say whether the
 	// token was missing, the path was wrong, or the gateway refused it.
@@ -59,16 +64,41 @@ func (c *Client) logf(format string, args ...any) {
 	c.cfg.Logf(format, args...)
 }
 
+// Auth header spellings a route may declare.
+const (
+	// AuthHeaderBearer sends `Authorization: Bearer <key>`.
+	AuthHeaderBearer = "bearer"
+	// AuthHeaderXAPIKey sends `x-api-key: <key>`, the Anthropic convention.
+	AuthHeaderXAPIKey = "x-api-key"
+)
+
 // credentialState describes what this client would present, without printing the secret.
 func credentialState(cfg Config) string {
-	switch {
-	case strings.TrimSpace(cfg.APIKey) == "":
+	if strings.TrimSpace(cfg.APIKey) == "" {
 		return "none"
-	case cfg.Protocol == ProtocolAnthropicMessages:
-		return "x-api-key set"
-	default:
-		return "bearer set"
 	}
+	if credentialHeaderFor(cfg) == AuthHeaderXAPIKey {
+		return "x-api-key set"
+	}
+	return "bearer set"
+}
+
+// credentialHeaderFor decides how the credential is presented.
+//
+// A declared AuthHeader wins: the body format says nothing about how a gateway authenticates, and an
+// Anthropic-shaped body sent to an OpenAI-style proxy must still present a bearer token. Without a
+// declaration the protocol's own convention stands, so a direct provider keeps working.
+func credentialHeaderFor(cfg Config) string {
+	switch strings.TrimSpace(cfg.AuthHeader) {
+	case AuthHeaderBearer:
+		return AuthHeaderBearer
+	case AuthHeaderXAPIKey:
+		return AuthHeaderXAPIKey
+	}
+	if cfg.Protocol == ProtocolAnthropicMessages {
+		return AuthHeaderXAPIKey
+	}
+	return AuthHeaderBearer
 }
 
 // ToolDef is one model-facing tool definition.

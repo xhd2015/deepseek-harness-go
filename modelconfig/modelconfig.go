@@ -107,10 +107,10 @@ type Provider struct {
 	GroupByProviders bool   `json:"groupByProviders,omitempty"`
 	APIKeyEnv        string `json:"apiKeyEnv,omitempty"`
 	// AuthHeader is how the route presents its credential; empty means the protocol's own convention.
-	AuthHeader string `json:"authHeader,omitempty"`
-	AgentRunner      string `json:"agentRunner,omitempty"`
-	ModelsTimeoutMs  int    `json:"modelsTimeoutMs,omitempty"`
-	ModelsMaxAgeMs   int    `json:"modelsMaxAgeMs,omitempty"`
+	AuthHeader      string `json:"authHeader,omitempty"`
+	AgentRunner     string `json:"agentRunner,omitempty"`
+	ModelsTimeoutMs int    `json:"modelsTimeoutMs,omitempty"`
+	ModelsMaxAgeMs  int    `json:"modelsMaxAgeMs,omitempty"`
 }
 
 // Failure reports a provider that could not be loaded.
@@ -288,10 +288,10 @@ type providerPatch struct {
 	// Anthropic-shaped body but authenticates with a bearer token must declare it, or the request
 	// goes out with x-api-key and is refused.
 	AuthHeader string `yaml:"authHeader"`
-	APIKey      string `yaml:"apiKey"`
-	API         string `yaml:"api"`
-	BaseURL     string `yaml:"baseURL"`
-	Reasoning   string `yaml:"reasoning"`
+	APIKey     string `yaml:"apiKey"`
+	API        string `yaml:"api"`
+	BaseURL    string `yaml:"baseURL"`
+	Reasoning  string `yaml:"reasoning"`
 	// DefaultContextWindow and DefaultMaxTokens size a model on this route that
 	// declares neither, DSH's route-level defaults.
 	DefaultContextWindow int `yaml:"defaultContextWindow"`

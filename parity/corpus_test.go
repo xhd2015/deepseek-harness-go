@@ -19,6 +19,12 @@ const oracleRef = "08ba4181da9f44ad40a9778ca3f9ebb7dbc0b1cd"
 // TestEscalationCorpusMatchesTheReference is the parity gate: every case this build
 // decides must equal the answer the PINNED reference produced.
 func TestEscalationCorpusMatchesTheReference(t *testing.T) {
+	// The corpus lives in the CONSUMER checkout, which is not present when this module is tested on
+	// its own (a release check, or `go test ./...` in the dependency's own clone). Skipping there is
+	// correct: the test's subject is the consumer's case list, and a module-only run has none.
+	if _, statErr := os.Stat(corpusPath); statErr != nil {
+		t.Skipf("no consumer case list at %s; this module is being tested on its own", corpusPath)
+	}
 	corpus, err := LoadCorpus(corpusPath, oracleRef)
 	if err != nil {
 		t.Fatalf("load corpus: %v", err)

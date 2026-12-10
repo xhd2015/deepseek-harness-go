@@ -155,10 +155,15 @@ func probeWriteRestrictedToken() error {
 	// Each combination is tried in turn, so a refusal names WHICH SID it is about. The whole set is
 	// the launch's set; the smaller ones exist to locate the offending entry instead of reporting
 	// "four SIDs did not work" and leaving the reader to guess.
+	// One at a time first: a set that fails as a whole cannot say which member Windows rejected.
 	attempts := []struct {
 		label string
 		sids  []*windows.SID
 	}{
+		{"everyone alone", []*windows.SID{world}},
+		{"logon alone", []*windows.SID{logon}},
+		{"workspace alone", []*windows.SID{workspaceSid}},
+		{"temp alone", []*windows.SID{tempSid}},
 		{"logon+world", []*windows.SID{logon, world}},
 		{"logon+world+workspace", []*windows.SID{logon, world, workspaceSid}},
 		{"logon+world+workspace+temp", []*windows.SID{logon, world, workspaceSid, tempSid}},

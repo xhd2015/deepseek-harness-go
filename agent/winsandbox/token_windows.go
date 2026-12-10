@@ -44,8 +44,7 @@ import (
 // sidBufferPins keeps the storage behind every handed-out *windows.SID reachable.
 //
 // An unsafe pointer into a Go slice is not a reference the collector follows, and a *windows.SID is
-// exactly that. Pinning the buffer is what makes the SID's lifetime the process's rather than the
-// stack frame's; the blocks are a few dozen bytes and there is one per confined launch.
+// exactly that. The blocks are a few dozen bytes and there is one per confined launch.
 var sidBufferPins struct {
 	mu      sync.Mutex
 	buffers [][]byte
@@ -71,21 +70,24 @@ func logonSid(token windows.Token) (*windows.SID, error) {
 		if uint32(entry.Attributes)&uint32(seGroupLogonId) != uint32(seGroupLogonId) {
 			continue
 		}
-		source := (*windows.SID)(unsafe.Pointer(&entry.Sid))
+		// entry.Sid is ALREADY a *windows.SID: it points at the SID's own bytes.
+		//
+		// Taking its address (&entry.Sid, a **SID) and reading that as a SID made Len() read the
+		// pointer's own first two bytes as Revision and SubAuthorityCount. The result was the garbage
+		// this reported: a copy of 692 bytes, handed to CreateRestrictedToken as the logon SID, and
+		// refused with ERROR_INVALID_SID on every command while the empty-SID probe passed.
+		source := entry.Sid
+		if source == nil {
+			continue
+		}
 		length := source.Len()
 		if length == 0 {
 			continue
 		}
-		// The bytes must outlive this call, and a *windows.SID made from a local slice does not.
+		// A COPY, because the caller keeps this SID past the token's own storage.
 		//
-		// It did not in practice: a launch passed the pointer to CreateRestrictedToken, Windows read
-		// the memory behind it, and refused with ERROR_INVALID_SID — the diagnostic printed that SID
-		// as "{len=692,attr=0x0}", a 692-byte struct formatting instead of a 12-byte SID. Short-lived
-		// callers (the probe) used it before anything reclaimed the block and never saw it; a server
-		// failed every command.
-		//
-		// The fix is to make the buffer a value the CALLER holds: allocated here, returned alongside
-		// the SID, and referenced by the SID pointer for as long as the caller needs it.
+		// The copy is pinned as well: the returned value is a *windows.SID pointing into a Go slice,
+		// and an unsafe pointer is not a reference the collector follows.
 		buffer := make([]byte, length)
 		copyTarget := (*windows.SID)(unsafe.Pointer(&buffer[0]))
 		if err := windows.CopySid(uint32(length), copyTarget, source); err != nil {

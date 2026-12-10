@@ -3,6 +3,7 @@
 package winsandbox
 
 import (
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -138,5 +139,39 @@ func TestLowLabelSidIsTheLowIntegrityLabel(t *testing.T) {
 	// And the SDK value it came from must be the Low label, not a neighbour.
 	if windows.WinLowLabelSid != 66 {
 		t.Fatalf("windows.WinLowLabelSid = %d, want 66", windows.WinLowLabelSid)
+	}
+}
+
+// A SID handed to CreateRestrictedToken must be a SID, not a pointer read as one.
+//
+// Taking the address of SIDAndAttributes.Sid — already a *SID — produced a **SID, and Len() then read
+// that pointer's own bytes as Revision and SubAuthorityCount. The result reached Windows as a
+// 692-byte "SID", every confined command failed with ERROR_INVALID_SID, and the probe (which passed
+// no restricting SIDs at all) went on reporting the host healthy.
+//
+// The logon SID's shape is the assertion: a real one is 8 header bytes plus 4 per subauthority, which
+// is 20 for the S-1-5-5-x-y logon session, and a pointer read as a SID lands far outside that.
+func TestLogonSidIsARealSid(t *testing.T) {
+	token, err := currentProcessToken()
+	if err != nil {
+		t.Skipf("no process token on this host: %v", err)
+	}
+	defer token.Close()
+	sid, err := logonSid(token)
+	if err != nil {
+		t.Skipf("this token carries no logon SID: %v", err)
+	}
+	count := sid.SubAuthorityCount()
+	want := 8 + 4*int(count)
+	if int(sid.Len()) != want {
+		t.Fatalf("logon SID has length %d with %d subauthorities, want %d; a pointer read as a SID "+
+			"reports a length like that instead of a real one", sid.Len(), count, want)
+	}
+	if !sid.IsValid() {
+		t.Fatalf("logon SID %q is not valid", sid.String())
+	}
+	// S-1-5-5-x-y: the logon session authority.
+	if got := sid.String(); !strings.HasPrefix(got, "S-1-5-5-") {
+		t.Fatalf("logon SID is %q, want the logon-session authority S-1-5-5-", got)
 	}
 }

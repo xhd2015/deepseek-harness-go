@@ -485,44 +485,43 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 
 // resolveDeadline decides the outcome when the deadline wins, without blocking on preparation.
 func (p *pwshController) resolveDeadline(ctx context.Context, timeoutMs int, launched chan pwshLaunchResult, started chan pwshStartResult) (pwshExecution, error) {
-	// If the launch already reported a started process, this is the publish/promote decision.
-	select {
-	case outcome := <-started:
-		if outcome.started {
-			return p.resolveCancellation(ctx, timeoutMs)
-		}
-		// A process was never created: preparation failed or the gate refused.
-		result := <-launched
-		execution := result.execution
-		execution.timedOut = ctx.Err() == context.DeadlineExceeded
-		execution.timeoutMs = timeoutMs
-		return execution, result.err
-	default:
-	}
-
-	// Preparation is still running. CLAIM the verdict under mu: after this point the gate refuses to
-	// resume, so "no process ran" is true rather than merely true-so-far.
+	// ONE committed decision, taken under mu.
 	//
-	// Claiming is what removes the contradiction. Reading the state WITHOUT claiming was a read of a
-	// value the launch goroutine was about to change.
+	// The two facts are exclusive, and reading them separately was wrong twice over. `started` may
+	// already carry a verdict; consuming it and returning before this branch would bypass it, which
+	// is how the branch that reports a failed resume became unreachable while a test still passed.
 	p.mu.Lock()
-	if p.resumeCommitted {
-		// The launch won the commit, so the command is going to run. This path may NOT report
-		// "nothing ran"; it waits for the published state and resolves from there.
-		p.mu.Unlock()
+	committed := p.resumeCommitted
+	if !committed {
+		// Claim the verdict: after this the gate refuses to resume, so "no process ran" is true
+		// rather than merely true-so-far.
+		p.deadlineClaimed = true
+	}
+	p.mu.Unlock()
+
+	if committed {
+		// The launch won, so the command is going to run and this path may NOT report "nothing ran".
 		select {
 		case outcome := <-started:
-			_ = outcome
+			// The committed launch may still FAIL to resume, and that failure is the answer: calling
+			// resolveCancellation regardless would discard the real ResumeThread or cleanup error and
+			// report a generic cancellation, so the caller would never learn the sandbox broke.
+			if !outcome.started {
+				result := <-launched
+				result.execution.timeoutMs = timeoutMs
+				if result.err == nil {
+					return result.execution, fmt.Errorf(
+						"the committed launch failed without an error: %v", outcome.err)
+				}
+				return result.execution, result.err
+			}
 			return p.resolveCancellation(ctx, timeoutMs)
 		case result := <-launched:
-			// The launch finished first after all: a settled or failed run is its own answer.
 			result.execution.timeoutMs = timeoutMs
 			return result.execution, result.err
 		}
 	}
 	state := p.state
-	p.deadlineClaimed = true
-	p.mu.Unlock()
 
 	go func() {
 		// Draining is what releases the capture the launch goroutine may have created.
@@ -621,6 +620,10 @@ func (p *pwshController) resolveCancellation(ctx context.Context, timeoutMs int)
 	}
 	// Everything else is killed and waited for: a deadline before publication, a caller abort,
 	// or a published process whose output nobody can read.
+	//
+	// The reason a resolved launch failed is carried out EXPLICITLY. It used to leak out only
+	// through settleResult's side channel, which meant a caller could see an error it had no way to
+	// classify — and a resume failure, a cleanup failure and a broken sandbox all looked alike.
 	p.killAndWait()
 	execution := p.settleResult
 	execution.timedOut = ctx.Err() == context.DeadlineExceeded
@@ -632,6 +635,10 @@ func (p *pwshController) resolveCancellation(ctx context.Context, timeoutMs int)
 	// there was one.
 	if state == statePreparing || state == stateStarted {
 		execution.processPublished = false
+	}
+	// The settlement's own error is the reason, when it was a failure rather than a kill.
+	if p.settleErr != nil && execution.runnerFailed {
+		return execution, p.settleErr
 	}
 	return execution, nil
 }

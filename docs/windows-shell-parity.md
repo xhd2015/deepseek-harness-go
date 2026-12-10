@@ -191,15 +191,30 @@ and job lifecycle, tree kill, and the model-facing `pwsh` call against a real AC
 
 - PTY / persistent pwsh: out of scope. `sdk-minimal` and the Web `minimal` preset stay
   uncovered.
-- **The native both-sides driver: the Go side is complete, the TS side refuses on this host.**
-  `tests/windows/native-cases.yaml` is one case list and `tests/windows/nativeparity` is one
-  command that drives it through both products and compares per-case facts (ACL allowed/denied,
-  the outside file's unchanged bytes, approval response and the next call's mode, job
-  cursor/promotion/kill). The driver plus its 11 self-tests run here; `native-ts-entry.mjs`
-  exits 3 because `process.platform` is not `win32`, which the driver records as "the TS side did
-  not run" and turns into a FAILURE. The reference-side scenario wiring is also incomplete: it
-  needs a Cordis Context with the sandbox provider, policy service and job registry, and the entry
-  refuses to stub them rather than fake a product.
+- **The native both-sides driver: both entries exist, neither has produced a native case yet.**
+  `tests/windows/native-cases.yaml` is one case list; `tests/windows/nativeparity` is one command
+  with a real argv (`-ts-launcher`/`-ts-entry`/`-ts-root`/`-go-packed`/`-go-args`) that drives both
+  products and compares per-case facts: ACL allowed/denied, the outside file's unchanged bytes,
+  the approval response and the NEXT call's mode, and the job cursor/promotion/kill.
+
+  The driver, its 22 self-tests (1 positive, 10 comparison negatives, 5 identity, 6 parser) run
+  here. `native-ts-entry.mjs` builds the reference's own composition
+  (`LocalSandboxProvider` + `SandboxPolicyService` + `LocalSubprocessRuntime` +
+  `SandboxPwshExecutor`, resolved from that tree's sources so a clean checkout works) and exits 3 on
+  this host because `process.platform` is not `win32`.
+
+  Both entries now ANSWER, and both refuse to invent facts:
+
+  - The Go side is the packed binary's `parity-side` subcommand (`run/parity_side.go` +
+    `agent/native_parity_side.go`). On a host where the `pwsh` tool is not registered it reports an
+    ERROR per case, not `toolCalled: true` with empty output.
+  - The TypeScript entry builds the reference's own composition from that tree's sources and exits 3
+    off Windows.
+
+  **Not delivered:** no native case has produced a fact on both sides. The five ACL/approval cases
+  and the two job cases still report errors on this host, and the job cases declare an error in both
+  entries because neither composition mounts a jobs registry. The driver turns every one of those
+  into a failure, which is the correct outcome — but it is not a passing comparison.
 - **The native TypeScript suite has an entry point but has not run here.**
   `tests/windows/acl-e2e.config.ts` can target the reference's own `acl.e2e.ts`, which the
   pinned `vitest.config.ts` never collects (`include` matches only `*.spec.ts`). On this macOS

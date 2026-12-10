@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
@@ -151,5 +152,71 @@ func TestSystemPromptChangesReachTheRequestWithoutASecondRow(t *testing.T) {
 	if sent != lastSystemPrompt(t, opened.Events()) && systemMessageCount(opened.Events()) == 1 {
 		// The head records the first prompt; the request carries the live one.
 		_ = sent
+	}
+}
+
+// TestShellPromptSectionNamesTheAvailableTool pins the prompt/roster agreement: the
+// section names the shell this build offers, and states confinement only when it can
+// enforce it. A prompt promising bash on Windows teaches the model to call a tool that
+// does not exist.
+func TestShellPromptSectionNamesTheAvailableTool(t *testing.T) {
+	runner := &Runner{tools: NewToolExecutor(t.TempDir())}
+	section, ok := runner.shellSection()
+	availability := shellAvailabilityFor()
+	if availability.Kind == shellKindNone {
+		if ok {
+			t.Fatalf("a build with no shell tool produced a shell section")
+		}
+		return
+	}
+	if !ok {
+		t.Fatalf("a build offering %q produced no shell section", availability.Kind)
+	}
+	if !strings.Contains(section.Text, string(availability.Kind)) {
+		t.Fatalf("the section does not name %q: %s", availability.Kind, section.Text)
+	}
+	// The other dialect must not appear.
+	other := "bash"
+	if availability.Kind == shellKindBash {
+		other = "pwsh"
+	}
+	if strings.Contains(section.Text, "tools "+other) {
+		t.Fatalf("the section names the unavailable %q tool: %s", other, section.Text)
+	}
+	// The confinement sentence follows the real capability.
+	if availability.Confinement {
+		if !strings.Contains(section.Text, "file sandbox") {
+			t.Fatalf("a confining build does not mention the sandbox: %s", section.Text)
+		}
+	} else if strings.Contains(section.Text, "file sandbox") {
+		t.Fatalf("a build that cannot confine mentions the sandbox: %s", section.Text)
+	}
+}
+
+// TestCreatorPromptNamesTheAvailableShell pins the same rule for the Creator persona,
+// which used to hardcode "every bash result".
+func TestCreatorPromptNamesTheAvailableShell(t *testing.T) {
+	availability := shellAvailabilityFor()
+	prompt := creatorPromptFor(availability.Kind)
+	switch availability.Kind {
+	case shellKindBash:
+		if !strings.Contains(prompt, "every bash result") {
+			t.Fatalf("the Creator prompt does not name bash: %s", prompt)
+		}
+	case shellKindPwsh:
+		if !strings.Contains(prompt, "every pwsh result") {
+			t.Fatalf("the Creator prompt does not name pwsh: %s", prompt)
+		}
+		if strings.Contains(prompt, "every bash result") {
+			t.Fatalf("the Creator prompt still promises bash: %s", prompt)
+		}
+	case shellKindNone:
+		if strings.Contains(prompt, "every bash result") || strings.Contains(prompt, "every pwsh result") {
+			t.Fatalf("a build with no shell still promises one: %s", prompt)
+		}
+	}
+	// The persona text itself is unchanged.
+	if !strings.Contains(prompt, "You are an AI agent powered by DeepSeek Harness.") {
+		t.Fatalf("the persona text was lost: %s", prompt)
 	}
 }

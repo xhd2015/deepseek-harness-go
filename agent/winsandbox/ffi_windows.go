@@ -27,6 +27,7 @@ package winsandbox
 
 import (
 	"fmt"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -45,6 +46,7 @@ func Probe() ProbeResult {
 		probe func() error
 	}{
 		{"token round trip", probeTokenRoundTrip},
+		{"write-restricted token", probeWriteRestrictedToken},
 		{"job object", probeJobObject},
 		{"integrity level", probeIntegrityLevel},
 	} {
@@ -55,6 +57,8 @@ func Probe() ProbeResult {
 		switch step.name {
 		case "token round trip":
 			result.TokenRoundTrip = ok
+		case "write-restricted token":
+			result.WriteRestrictedToken = ok
 		case "job object":
 			result.JobObject = ok
 		case "integrity level":
@@ -103,6 +107,51 @@ func probeTokenRoundTrip() error {
 		return err
 	}
 	restricted, err := restrictedToken(token, nil)
+	if err != nil {
+		return err
+	}
+	return restricted.Close()
+}
+
+// probeWriteRestrictedToken builds the token a workspace-write launch ACTUALLY uses.
+//
+// The round-trip probe above passes nil restricting SIDs, and CreateRestrictedToken accepts that on
+// a host where it refuses the real thing. That gap is not theoretical: a Windows runner reported
+// "the confined shell is available on this host" and then failed every command with
+// "CreateRestrictedToken failed with Win32 error 1337 (restricting SIDs: 4)". The launch carries the
+// logon SID, Everyone, the workspace capability and the private-temp capability, so the probe has to
+// carry them too — otherwise it answers a question nobody asked.
+func probeWriteRestrictedToken() error {
+	process, err := windows.GetCurrentProcess()
+	if err != nil {
+		return err
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(process,
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ASSIGN_PRIMARY,
+		&token); err != nil {
+		return fmt.Errorf("OpenProcessToken: %w", err)
+	}
+	defer token.Close()
+	logon, err := logonSid(token)
+	if err != nil {
+		return err
+	}
+	world, err := windows.CreateWellKnownSid(winWorldSid)
+	if err != nil {
+		return fmt.Errorf("create Everyone SID: %w", err)
+	}
+	// Two capabilities derived the way a real launch derives them, from paths this probe owns.
+	root := os.TempDir()
+	workspaceSid, err := sidFromString(WorkspaceWriteSid(root))
+	if err != nil {
+		return err
+	}
+	tempSid, err := sidFromString(TempWriteSid(root))
+	if err != nil {
+		return err
+	}
+	restricted, err := restrictedToken(token, []*windows.SID{logon, world, workspaceSid, tempSid})
 	if err != nil {
 		return err
 	}

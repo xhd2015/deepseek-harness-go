@@ -109,6 +109,12 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+		// Which endpoint refused, and whether this client even presented a credential. A 401 alone
+		// cannot distinguish "the gateway rejected our token" from "the request went to the wrong
+		// path" or "we sent no credential at all", and those have different fixes.
+		c.logf("llm: %s %s -> %d (credential=%s) %s",
+			http.MethodPost, c.cfg.BaseURL+path, response.StatusCode,
+			credentialState(c.cfg), strings.TrimSpace(string(payload)))
 		// The code names the condition, not the transport: the retry policy is a
 		// set of failure codes (RATE_LIMIT, SERVER, TIMEOUT), so reporting every
 		// non-2xx as one "HTTP_ERROR" would leave the policy nothing to match and

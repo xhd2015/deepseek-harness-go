@@ -45,6 +45,30 @@ type Config struct {
 	HTTPClient           *http.Client
 	// Headers are added to every request.
 	Headers map[string]string
+	// Logf reports a refused request with its URL and credential state. A packed client that cannot
+	// reach its gateway otherwise fails as one opaque line in the UI, with nothing to say whether the
+	// token was missing, the path was wrong, or the gateway refused it.
+	Logf func(format string, args ...any)
+}
+
+// logf reports one diagnostic without requiring every caller to supply a logger.
+func (c *Client) logf(format string, args ...any) {
+	if c == nil || c.cfg.Logf == nil {
+		return
+	}
+	c.cfg.Logf(format, args...)
+}
+
+// credentialState describes what this client would present, without printing the secret.
+func credentialState(cfg Config) string {
+	switch {
+	case strings.TrimSpace(cfg.APIKey) == "":
+		return "none"
+	case cfg.Protocol == ProtocolAnthropicMessages:
+		return "x-api-key set"
+	default:
+		return "bearer set"
+	}
 }
 
 // ToolDef is one model-facing tool definition.

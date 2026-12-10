@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -587,12 +588,28 @@ func utf16FromString(text string) (*uint16, error) {
 
 // environmentBlock builds the sorted, double-NUL-terminated UTF-16 block
 // CREATE_UNICODE_ENVIRONMENT expects.
+//
+// It encodes the block ITSELF instead of going through windows.UTF16PtrFromString, because that
+// function REJECTS an embedded NUL — which is exactly what an environment block is made of. Every
+// confined launch failed here with "encode environment: invalid argument", so pwsh never ran a single
+// command on Windows: the restricted token was built, the job was created, and the process was never
+// started.
 func environmentBlock(env []string) (*uint16, error) {
 	sorted := append([]string(nil), env...)
 	// Windows expects the entries sorted by name, case-insensitively.
 	sortStringsFold(sorted)
+	for _, entry := range sorted {
+		// An entry is NAME=VALUE; a NUL inside one would split it into two.
+		if strings.ContainsRune(entry, 0) {
+			return nil, fmt.Errorf("environment entry %q contains a NUL", entry)
+		}
+	}
 	joined := strings.Join(sorted, "\x00") + "\x00\x00"
-	return utf16FromString(joined)
+	encoded := utf16.Encode([]rune(joined))
+	if len(encoded) == 0 || encoded[len(encoded)-1] != 0 {
+		encoded = append(encoded, 0)
+	}
+	return &encoded[0], nil
 }
 
 // nativeAssign puts the process in the job.

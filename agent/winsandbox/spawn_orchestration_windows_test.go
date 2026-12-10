@@ -14,6 +14,8 @@ package winsandbox
 import (
 	"errors"
 	"testing"
+	"unicode/utf16"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -216,5 +218,65 @@ func TestApplyLaunchFailureTerminatesOnlyWhenTheProcessIsOutsideTheJob(t *testin
 				t.Fatalf("CloseJob = %v, want %v", failure.Cleanup.CloseJob, test.wantJob)
 			}
 		})
+	}
+}
+
+// An environment block CONTAINS NULs by construction: entries are NUL-separated and the block ends
+// with two.
+//
+// windows.UTF16PtrFromString refuses an embedded NUL with EINVAL, so building the block and handing it
+// to that function failed every confined launch on Windows with "encode environment: invalid
+// argument" — after the restricted token had been built and the job created. The shell was never
+// started, and the tool reported "[stopped: cancelled]" because no process existed to run.
+//
+// The block's own shape is the assertion: every entry, then exactly two terminating NULs.
+func TestEnvironmentBlockKeepsItsNuls(t *testing.T) {
+	block, err := environmentBlock([]string{"B=2", "A=1"})
+	if err != nil {
+		t.Fatalf("environmentBlock: %v", err)
+	}
+	if block == nil {
+		t.Fatal("environmentBlock returned no block")
+	}
+	// Read the block as Windows does: NUL-separated entries, stopped by the second NUL in a row.
+	var entries []string
+	current := make([]uint16, 0, 32)
+	pointer := unsafe.Pointer(block)
+	terminators := 0
+	for {
+		unit := *(*uint16)(pointer)
+		if unit == 0 {
+			terminators++
+			if len(current) > 0 {
+				entries = append(entries, string(utf16.Decode(current)))
+				current = current[:0]
+			}
+			if terminators == 2 {
+				break
+			}
+		} else {
+			terminators = 0
+			current = append(current, unit)
+		}
+		pointer = unsafe.Add(pointer, 2)
+		if len(entries) > 64 || terminators > 2 {
+			break
+		}
+	}
+	want := []string{"A=1", "B=2"} // sorted by name, as Windows requires
+	if len(entries) != len(want) {
+		t.Fatalf("block holds %d entries %v, want %d %v", len(entries), entries, len(want), want)
+	}
+	for index := range want {
+		if entries[index] != want[index] {
+			t.Fatalf("entry %d is %q, want %q", index, entries[index], want[index])
+		}
+	}
+}
+
+// A NUL inside an entry would split it into two, so it is refused by name rather than silently.
+func TestEnvironmentBlockRefusesAnEmbeddedNul(t *testing.T) {
+	if _, err := environmentBlock([]string{"A=1\x002=2"}); err == nil {
+		t.Fatal("an entry containing a NUL was accepted; it would arrive as two entries")
 	}
 }

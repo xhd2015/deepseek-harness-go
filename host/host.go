@@ -17,10 +17,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"time"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/agent"
 	"github.com/xhd2015/deepseek-harness-go/api"
@@ -331,8 +331,8 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		// The clock reads the same profile row DSH's time-context plugin reads;
 		// without one it keeps DSH's defaults.
 		TimeContext: timeContextConfig(catalog.TimeContext),
-		ModelsPath:      opts.Models,
-		Store:           store,
+		ModelsPath:  opts.Models,
+		Store:       store,
 		// The window here is only the fallback for a session that never selected a
 		// model: the runner re-resolves it per session, because a session routed to
 		// a smaller model must be compacted against that model's capacity.

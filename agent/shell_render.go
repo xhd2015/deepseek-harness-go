@@ -142,3 +142,17 @@ func renderShellPromoted(output string, jobID string, timeoutMs int) string {
 	}
 	return body + fmt.Sprintf("[still running after %dms; moved to background job %s]", timeoutMs, jobID)
 }
+
+// joinNonEmpty joins the parts that carry text, in order, with "; ".
+//
+// It exists so a rendered result can carry two independent reasons — what the executor reported and
+// why its context ended — without an empty bracket when only one of them is set.
+func joinNonEmpty(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "; ")
+}

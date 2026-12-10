@@ -29,6 +29,7 @@ package winsandbox
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -40,6 +41,22 @@ import (
 // The restricted token needs it for WinSta0/desktop and other per-logon objects. A
 // token with no logon SID cannot be restricted safely, so that is an error rather
 // than a skipped group.
+// sidBufferPins keeps the storage behind every handed-out *windows.SID reachable.
+//
+// An unsafe pointer into a Go slice is not a reference the collector follows, and a *windows.SID is
+// exactly that. Pinning the buffer is what makes the SID's lifetime the process's rather than the
+// stack frame's; the blocks are a few dozen bytes and there is one per confined launch.
+var sidBufferPins struct {
+	mu      sync.Mutex
+	buffers [][]byte
+}
+
+func pinSidBuffer(buffer []byte) {
+	sidBufferPins.mu.Lock()
+	sidBufferPins.buffers = append(sidBufferPins.buffers, buffer)
+	sidBufferPins.mu.Unlock()
+}
+
 func logonSid(token windows.Token) (*windows.SID, error) {
 	groups, err := token.GetTokenGroups()
 	if err != nil {
@@ -59,11 +76,24 @@ func logonSid(token windows.Token) (*windows.SID, error) {
 		if length == 0 {
 			continue
 		}
+		// The bytes must outlive this call, and a *windows.SID made from a local slice does not.
+		//
+		// It did not in practice: a launch passed the pointer to CreateRestrictedToken, Windows read
+		// the memory behind it, and refused with ERROR_INVALID_SID — the diagnostic printed that SID
+		// as "{len=692,attr=0x0}", a 692-byte struct formatting instead of a 12-byte SID. Short-lived
+		// callers (the probe) used it before anything reclaimed the block and never saw it; a server
+		// failed every command.
+		//
+		// The fix is to make the buffer a value the CALLER holds: allocated here, returned alongside
+		// the SID, and referenced by the SID pointer for as long as the caller needs it.
 		buffer := make([]byte, length)
 		copyTarget := (*windows.SID)(unsafe.Pointer(&buffer[0]))
 		if err := windows.CopySid(uint32(length), copyTarget, source); err != nil {
 			return nil, fmt.Errorf("CopySid: %w", err)
 		}
+		// Keeping the slice reachable through a package-level pin is what stops the collector from
+		// reclaiming a block whose only reference is an unsafe pointer it does not track.
+		pinSidBuffer(buffer)
 		return copyTarget, nil
 	}
 	return nil, fmt.Errorf("no logon SID among %d token groups", groups.GroupCount)

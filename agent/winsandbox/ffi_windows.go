@@ -139,11 +139,18 @@ func probeWriteRestrictedToken() error {
 	if err != nil {
 		return err
 	}
-	// Force the collector to run BEFORE the pointer is used. A *SID that points into memory the
-	// collector may reclaim is exactly the hazard this probe exists to reproduce: it survives a short
-	// test and fails in a long-lived server, which is where every real launch refused it with
-	// ERROR_INVALID_SID.
+	// Force the collector to run BEFORE the pointer is used, then allocate to push it: a *SID that
+	// points into memory the collector may reclaim survives a short test and fails in a long-lived
+	// server, which is where every real launch refused it with ERROR_INVALID_SID. The allocation
+	// matters — a bare GC with nothing to collect proves nothing.
 	runtime.GC()
+	churn := make([][]byte, 512)
+	for index := range churn {
+		churn[index] = make([]byte, 4096)
+	}
+	runtime.GC()
+	_ = churn
+
 	world, err := windows.CreateWellKnownSid(winWorldSid)
 	if err != nil {
 		return fmt.Errorf("create Everyone SID: %w", err)

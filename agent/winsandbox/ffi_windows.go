@@ -151,11 +151,28 @@ func probeWriteRestrictedToken() error {
 	if err != nil {
 		return err
 	}
-	restricted, err := restrictedToken(token, []*windows.SID{logon, world, workspaceSid, tempSid})
-	if err != nil {
-		return err
+	// Each combination is tried in turn, so a refusal names WHICH SID it is about. The whole set is
+	// the launch's set; the smaller ones exist to locate the offending entry instead of reporting
+	// "four SIDs did not work" and leaving the reader to guess.
+	attempts := []struct {
+		label string
+		sids  []*windows.SID
+	}{
+		{"logon+world", []*windows.SID{logon, world}},
+		{"logon+world+workspace", []*windows.SID{logon, world, workspaceSid}},
+		{"logon+world+workspace+temp", []*windows.SID{logon, world, workspaceSid, tempSid}},
 	}
-	return restricted.Close()
+	var lastErr error
+	for _, attempt := range attempts {
+		restricted, err := restrictedToken(token, attempt.sids)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", attempt.label, err)
+			continue
+		}
+		restricted.Close()
+		return nil
+	}
+	return lastErr
 }
 
 // probeJobObject creates a job and sets kill-on-close on it.

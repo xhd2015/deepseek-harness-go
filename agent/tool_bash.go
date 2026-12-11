@@ -14,7 +14,7 @@ import (
 )
 
 func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[string]any) (string, bool) {
-	if msg := shellToolUnavailable; msg != "" {
+	if msg := shellToolUnavailable(); msg != "" {
 		return msg, false
 	}
 	command, _ := stringArg(args, "command")

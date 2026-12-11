@@ -55,21 +55,35 @@ func builtinPresets() []PresetDefinition {
 			Name:        "Creator",
 			Description: "Customize DeepSeek Harness itself, following DSH's Creator persona.",
 			Order:       30,
-			Prompt:      creatorPrompt,
+			Prompt:      creatorPromptFor(shellAvailabilityFor().Kind),
 		},
 	}
 }
 
-// creatorPrompt is DSH's Creator persona, reproduced from the shipped snapshot
-// (snapshots/web/creator-persona/system-prompt.expected.md) rather than written
-// here: an invented persona would be this backend's opinion, not Creator.
-const creatorPrompt = "You are an AI agent powered by DeepSeek Harness.\n\n" +
+// creatorPromptFor builds the Creator persona for THIS build's shell tool.
+//
+// The persona text is DSH's, reproduced from the shipped snapshot
+// (snapshots/web/creator-persona/system-prompt.expected.md) rather than written here:
+// an invented persona would be this backend's opinion, not Creator. The one derived
+// sentence is the exit-marker guidance, which names the shell the model actually has —
+// a Windows session that reads "every bash result" would look for a tool it does not
+// have.
+func creatorPromptFor(shell shellKind) string {
+	marker := ""
+	if shell != shellKindNone {
+		marker = "\n\nCheck the [exit code: N] marker on every " + string(shell) +
+			" result; investigate failures before moving on."
+	}
+	return creatorPersonaBase + marker
+}
+
+// creatorPersonaBase is the persona text that does not name a shell.
+const creatorPersonaBase = "You are an AI agent powered by DeepSeek Harness.\n\n" +
 	"You are a coding agent. You help the user customize DeepSeek Harness itself.\n\n" +
 	"Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; " +
 	"absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its " +
 	"contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have " +
-	"inspected it before reading. @\"...\" quotes a path containing spaces.\n\n" +
-	"Check the [exit code: N] marker on every bash result; investigate failures before moving on."
+	"inspected it before reading. @\"...\" quotes a path containing spaces."
 
 // Presets lists the built-in presets in declaration order.
 func Presets() []PresetDefinition { return builtinPresets() }

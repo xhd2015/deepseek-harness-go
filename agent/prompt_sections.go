@@ -11,6 +11,7 @@ package agent
 // than DSH would.
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -25,6 +26,7 @@ const (
 	orderHarnessIdentity   = -1000
 	orderDeploymentPersona = 0
 	orderToolBash          = 1000
+	orderToolPwsh          = 1010
 	orderToolRead          = 1100
 	orderToolWrite         = 1200
 	orderToolApplyPatch    = 1350
@@ -52,16 +54,14 @@ func (r *Runner) promptSectionsFor(sess *session.Session) []promptSection {
 	if !r.tools.Enabled() {
 		return sections
 	}
+	// The shell section names this build's ACTUAL shell tool, and states confinement
+	// only when this build can confine. A prompt promising bash on Windows — or
+	// promising that commands are unconfined when the sandbox enforces a policy —
+	// teaches the model something false, which is worse than saying nothing.
+	if shell, ok := r.shellSection(); ok {
+		sections = append(sections, shell)
+	}
 	sections = append(sections,
-		promptSection{
-			Name:  "tool-bash",
-			Order: orderToolBash,
-			Text: "You can call the tools bash, read, write, edit, glob, grep, todo_write, " +
-				"job_output, job_list, job_kill, read_image, web_search, and web_fetch. " +
-				"Relative paths resolve against the session working directory. " +
-				"Shell commands run with the harness process's privileges and are not confined by the filesystem policy. " +
-				"Use tools when you need to inspect or change files, then answer from what you observed.",
-		},
 		promptSection{
 			Name:  "tool-read",
 			Order: orderToolRead,
@@ -118,6 +118,37 @@ func renderPromptSections(sections []promptSection) string {
 		parts = append(parts, section.Text)
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// shellSection renders the shell guidance for this build's tool.
+//
+// The tool list and the confinement sentence are both derived, never assumed: the
+// prompt is the first place a model learns what it can do, so it must match
+// Definitions() exactly.
+func (r *Runner) shellSection() (promptSection, bool) {
+	availability := shellAvailabilityFor()
+	if availability.Kind == shellKindNone {
+		return promptSection{}, false
+	}
+	confinement := " Shell commands run with the harness process's privileges and are not confined by the filesystem policy."
+	if availability.Confinement {
+		confinement = " Shell commands may run under a file sandbox: under workspace-write, writes must " +
+			"stay inside the session workspace, and a blocked operation is reported as a policy denial. " +
+			"Do not retry a denial another way."
+	}
+	text := fmt.Sprintf("You can call the tools %s, read, write, edit, glob, grep, todo_write, "+
+		"job_output, job_list, job_kill, read_image, web_search, and web_fetch. "+
+		"Relative paths resolve against the session working directory.%s "+
+		"Use tools when you need to inspect or change files, then answer from what you observed.",
+		string(availability.Kind), confinement)
+	order := orderToolBash
+	name := "tool-bash"
+	if availability.Kind == shellKindPwsh {
+		// The reference gives pwsh its own position, immediately after bash's.
+		order = orderToolPwsh
+		name = "tool-pwsh"
+	}
+	return promptSection{Name: name, Order: order, Text: text}, true
 }
 
 // identityPromptFor is the identity text the preset (or config) supplies.

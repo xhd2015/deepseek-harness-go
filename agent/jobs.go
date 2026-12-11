@@ -32,10 +32,12 @@ type jobManager struct {
 type backgroundJob struct {
 	mu sync.Mutex
 
-	id         string
-	kind       string
-	label      string
-	owner      string
+	id    string
+	kind  string
+	label string
+	owner string
+	// manager is the registry that holds this job, so settlement can prune the finished history.
+	manager    *jobManager
 	seq        uint64
 	status     string
 	detail     string
@@ -248,6 +250,16 @@ func (j *backgroundJob) appendOutput(channel string, data []byte) {
 			j.stdoutDropped = true
 		}
 	}
+}
+
+// stopWasRequested reports whether a kill arrived before a process could be attached.
+//
+// A stop that lands during a launch must not be lost: attach() would honour it, but a launch
+// that is still preparing has nothing attached yet, so it must ask before resuming.
+func (j *backgroundJob) stopWasRequested() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.cancelRequested
 }
 
 // attach arms cancellation for a started process. A stop request may arrive
@@ -605,4 +617,34 @@ func (e *ToolExecutor) closeJobs() {
 	if e != nil && e.jobs != nil {
 		e.jobs.closeAll()
 	}
+}
+
+// remove drops one job record.
+//
+// This is what a FOREGROUND call does when it settles while the caller was still waiting: the
+// model never saw the job id, so leaving a record behind would accumulate one entry per
+// foreground command and let a later job_output read output nobody was ever told about. The
+// reference removes the record and suppresses the notice for exactly that reason, and it does so
+// per call rather than by trimming a global history.
+func (m *jobManager) remove(id, owner string) error {
+	m.mu.Lock()
+	job := m.jobs[id]
+	if job == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown job %s", id)
+	}
+	if job.owner != "" && job.owner != owner {
+		m.mu.Unlock()
+		return fmt.Errorf("job %s belongs to another session", id)
+	}
+	// Suppress the completion notice: the caller already carries this result, so a notice would
+	// be a second report of one fact.
+	job.mu.Lock()
+	job.suppressNotice = true
+	status := job.status
+	job.mu.Unlock()
+	delete(m.jobs, id)
+	m.mu.Unlock()
+	_ = status
+	return nil
 }

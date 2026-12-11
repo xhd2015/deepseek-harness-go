@@ -74,11 +74,16 @@ type ToolExecutor struct {
 	// executor cannot ask, so a widened retry fails closed instead of proceeding.
 	askApproval func(inv ToolInvocation, requested, effective, command string) ApprovalOutcome
 	dshHome     string
-	enabled     bool
-	initErr     error
-	observed    observationStore
-	schedule    *schedule.Service
-	jobs        *jobManager
+	// pwshPath is the explicit PowerShell executable, when configured.
+	pwshPath string
+	// tempMu guards tempDirs, this executor's per-session private temp directories.
+	tempMu   sync.Mutex
+	tempDirs map[string]string
+	enabled  bool
+	initErr  error
+	observed observationStore
+	schedule *schedule.Service
+	jobs     *jobManager
 	// skills is the catalog this executor can load by name. It is resolved once
 	// per executor so a load does not walk the directories again.
 	skills []SkillDefinition
@@ -173,52 +178,14 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 	if !e.Enabled() {
 		return nil
 	}
-	definitions := []llm.ToolDef{
-		{
-			Name: "bash",
-			Description: "Execute a bash command (`bash -c`) and return its stdout/stderr. " +
-				"Each call runs in a fresh shell; pass `workdir` instead of using `cd`. " +
-				"Provide `description` before `command` in the arguments. " +
-				"Credential-shaped variables and ambient `DSH_*` variables are scrubbed; managed `DSH_*` variables expose current harness environment facts. " +
-				"Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. " +
-				"An unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"description": map[string]any{
-						"type":        "string",
-						"description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; \"npm install\" → \"Install package dependencies\".",
-					},
-					"command": map[string]any{
-						"type":        "string",
-						"description": "The bash command to execute.",
-					},
-					"timeoutMs": map[string]any{
-						"type":        "number",
-						"description": "Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed.",
-					},
-					"workdir": map[string]any{
-						"type":        "string",
-						"description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it.",
-					},
-					"run_in_background": map[string]any{
-						"type":        "boolean",
-						"description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies.",
-					},
-					"sandbox_permissions": map[string]any{
-						"type":        "string",
-						"description": "The narrowest wider sandbox mode for a one-shot retry of the exact command the sandbox just denied; the retry asks the user for approval.",
-						"enum":        []string{"workspace-write", "danger-full-access"},
-					},
-					"justification": map[string]any{
-						"type":        "string",
-						"description": "Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request.",
-					},
-				},
-				"required": []string{"description", "command"},
-			},
-		},
-		{
+	definitions := []llm.ToolDef{}
+	// The shell tool is this build's, or absent. Its parameter surface is shared
+	// with the definition function so the two dialects cannot drift.
+	if shell, ok := e.shellToolDefinition(); ok {
+		definitions = append(definitions, shell)
+	}
+	definitions = append(definitions,
+		llm.ToolDef{
 			Name:        workingDirectoryToolName,
 			Description: workingDirectoryDescription,
 			Parameters: map[string]any{
@@ -231,7 +198,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        presentToolName,
 			Description: presentDescription,
 			Parameters: map[string]any{
@@ -260,7 +227,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"files"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        skillToolName,
 			Description: skillDescription,
 			Parameters: map[string]any{
@@ -274,12 +241,12 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"name"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        getGoalToolName,
 			Description: getGoalDescription,
 			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
 		},
-		{
+		llm.ToolDef{
 			Name:        createGoalToolName,
 			Description: createGoalDescription,
 			Parameters: map[string]any{
@@ -297,7 +264,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"objective"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        updateGoalToolName,
 			Description: updateGoalDescription,
 			Parameters: map[string]any{
@@ -332,12 +299,12 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"goal_id", "revision", "action"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        askUserQuestionToolName,
 			Description: askUserQuestionDescription,
 			Parameters:  askUserQuestionParameters(),
 		},
-		{
+		llm.ToolDef{
 			Name:        "read",
 			Description: "Read a UTF-8 text file and return line-numbered content.",
 			Parameters: map[string]any{
@@ -350,7 +317,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"file_path"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "write",
 			Description: "Create or fully replace a UTF-8 text file.",
 			Parameters: map[string]any{
@@ -371,7 +338,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"file_path", "content"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "edit",
 			Description: "Edit an existing UTF-8 text file by replacing literal text.",
 			Parameters: map[string]any{
@@ -395,7 +362,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 			},
 		},
 		applyPatchDefinition(),
-		{
+		llm.ToolDef{
 			Name:        "glob",
 			Description: "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result is sampled across top-level entries and reports where the complete list was saved.",
 			Parameters: map[string]any{
@@ -407,7 +374,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"pattern"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "todo_write",
 			Description: "Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. While work remains, keep the todos being worked on `in_progress`, several only when work runs in parallel. Mark each todo `completed` as soon as it is done.",
 			Parameters: map[string]any{
@@ -430,7 +397,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"todos"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "job_output",
 			Description: "Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.",
 			Parameters: map[string]any{
@@ -443,7 +410,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"job_id"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "job_list",
 			Description: "List your background jobs (running and finished) with their ids, kinds, and statuses.",
 			Parameters: map[string]any{
@@ -451,7 +418,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"properties": map[string]any{},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "job_kill",
 			Description: "Request cancellation of a running background job.",
 			Parameters: map[string]any{
@@ -463,7 +430,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"job_id"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "read_image",
 			Description: "Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image.",
 			Parameters: map[string]any{
@@ -474,7 +441,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"file_path"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "web_search",
 			Description: "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
 			Parameters: map[string]any{
@@ -489,7 +456,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"queries"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "web_fetch",
 			Description: "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
 			Parameters: map[string]any{
@@ -500,7 +467,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"url"},
 			},
 		},
-		{
+		llm.ToolDef{
 			Name:        "grep",
 			Description: "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
 			Parameters: map[string]any{
@@ -513,13 +480,11 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"required": []string{"pattern"},
 			},
 		},
-	}
-	// A platform without bash must not offer the tool: the model would only learn
-	// to call something this build refuses. The executor still answers a caller
-	// that names it (a stale definition, a resumed transcript) with the reason.
-	if !shellToolsSupported() {
-		definitions = dropToolDefinition(definitions, "bash")
-	}
+	)
+	// The shell tool is either this build's or absent, decided above: a platform
+	// without one must not advertise it, because the model would only learn to call
+	// something this build refuses. A caller that names it anyway (a stale
+	// definition, a resumed transcript) still gets the reason from the executor.
 	return append(definitions, e.scheduleTools()...)
 }
 
@@ -572,6 +537,8 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 	case "bash":
 		text, failed := e.bash(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}
+	case "pwsh":
+		return e.pwsh(ctx, inv, args)
 	case "read":
 		text, failed := e.read(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}

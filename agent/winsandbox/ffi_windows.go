@@ -40,17 +40,49 @@ import (
 // API rather than halfway through a command.
 func Probe() ProbeResult {
 	var result ProbeResult
-	record := func(name string, err error) bool {
-		if err != nil {
-			result.Failures = append(result.Failures, name+": "+err.Error())
-			return false
+	for _, step := range []struct {
+		name  string
+		probe func() error
+	}{
+		{"token round trip", probeTokenRoundTrip},
+		{"job object", probeJobObject},
+		{"integrity level", probeIntegrityLevel},
+	} {
+		ok, failure := recordProbe(step.name, step.probe)
+		if !ok {
+			result.Failures = append(result.Failures, failure)
 		}
-		return true
+		switch step.name {
+		case "token round trip":
+			result.TokenRoundTrip = ok
+		case "job object":
+			result.JobObject = ok
+		case "integrity level":
+			result.IntegrityLevel = ok
+		}
 	}
-	result.TokenRoundTrip = record("token round trip", probeTokenRoundTrip())
-	result.JobObject = record("job object", probeJobObject())
-	result.IntegrityLevel = record("integrity level", probeIntegrityLevel())
 	return result
+}
+
+// recordProbe turns a panic in one probe into a NAMED failure instead of a crash.
+//
+// A probe exists to report what a host cannot do, and a panic is a report too — but only if it is
+// caught. An unrecovered panic took the whole process down before the caller could read any of the
+// three results, so the one thing the probe is for (a named reason the shell is unavailable) was the
+// one thing it could not deliver. The pointer arithmetic below is exactly where such a panic lives:
+// Tokengroups.Groups is a variable-length array, and indexing it past its single element panicked
+// on every multi-group token.
+func recordProbe(name string, probe func() error) (ok bool, failure string) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			ok = false
+			failure = fmt.Sprintf("%s: panic: %v", name, recovered)
+		}
+	}()
+	if err := probe(); err != nil {
+		return false, name + ": " + err.Error()
+	}
+	return true, ""
 }
 
 // probeTokenRoundTrip opens the process token, finds its logon SID and creates a

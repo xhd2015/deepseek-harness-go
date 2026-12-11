@@ -62,7 +62,12 @@ func liveShells(opts Options, static *modelconfig.Catalog, logf func(string, ...
 				BaseURL:          provider.BaseURL,
 				GroupByProviders: provider.GroupByProviders,
 				APIKeyEnv:        provider.APIKeyEnv,
-				AgentRunner:      provider.AgentRunner,
+				// The routes this gateway lists are synthesised from this spec, so a missing field here
+				// leaves every turn presenting the protocol's default header instead of the one the
+				// profile declared — which is how a bearer gateway answered 401 to x-api-key long after
+				// the declaration was added.
+				AuthHeader:  provider.AuthHeader,
+				AgentRunner: provider.AgentRunner,
 			}
 			shell := newLiveShell(spec, overrideLayer)
 			shell.DisplayName = provider.Name
@@ -200,6 +205,25 @@ func (l *liveSurface) install(onChange func([]modelconfig.Provider)) {
 	}
 	l.controller.SetOnChange(onChange)
 	l.controller.Start()
+	// Report the outcome of the first probe. "0 routes" at startup is a snapshot taken before this
+	// goroutine can have finished, so without a line here a run cannot distinguish "the gateway
+	// listed 87 routes and they arrived late" from "the gateway listed nothing" — the difference
+	// between a working packed client and a broken one.
+	go func() {
+		if err := l.controller.Ready(context.Background()); err != nil {
+			l.logf("models: live probe did not settle: %v", err)
+			return
+		}
+		providers := l.controller.Routes()
+		total := 0
+		for _, provider := range providers {
+			total += len(provider.Models)
+		}
+		l.logf("models: live probe settled with %d route(s) across %d provider(s)", total, len(providers))
+		for _, provider := range providers {
+			l.logf("models: live provider %s has %d route(s)", provider.ID, len(provider.Models))
+		}
+	}()
 }
 
 // refresh re-probes every shell, ignoring max-age, after re-reading the override

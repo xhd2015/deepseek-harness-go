@@ -78,13 +78,18 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	if c.cfg.Protocol == ProtocolAnthropicMessages {
-		if c.cfg.APIKey != "" {
+	// The header follows credentialHeaderFor, not the body format: a route that declares `bearer` must
+	// present a bearer token even when its body is Anthropic-shaped, or the gateway answers 401 to a
+	// credential it would have accepted in the other header.
+	if c.cfg.APIKey != "" {
+		if credentialHeaderFor(c.cfg) == AuthHeaderXAPIKey {
 			request.Header.Set("x-api-key", c.cfg.APIKey)
+		} else {
+			request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 		}
+	}
+	if c.cfg.Protocol == ProtocolAnthropicMessages {
 		request.Header.Set("anthropic-version", "2023-06-01")
-	} else if c.cfg.APIKey != "" {
-		request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 	for key, value := range c.cfg.Headers {
 		request.Header.Set(key, value)
@@ -109,6 +114,12 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+		// Which endpoint refused, and whether this client even presented a credential. A 401 alone
+		// cannot distinguish "the gateway rejected our token" from "the request went to the wrong
+		// path" or "we sent no credential at all", and those have different fixes.
+		c.logf("llm: %s %s -> %d (credential=%s) %s",
+			http.MethodPost, c.cfg.BaseURL+path, response.StatusCode,
+			credentialState(c.cfg), strings.TrimSpace(string(payload)))
 		// The code names the condition, not the transport: the retry policy is a
 		// set of failure codes (RATE_LIMIT, SERVER, TIMEOUT), so reporting every
 		// non-2xx as one "HTTP_ERROR" would leave the policy nothing to match and

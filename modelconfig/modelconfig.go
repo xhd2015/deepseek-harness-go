@@ -106,9 +106,11 @@ type Provider struct {
 	ModelListingMode string `json:"modelListingMode,omitempty"`
 	GroupByProviders bool   `json:"groupByProviders,omitempty"`
 	APIKeyEnv        string `json:"apiKeyEnv,omitempty"`
-	AgentRunner      string `json:"agentRunner,omitempty"`
-	ModelsTimeoutMs  int    `json:"modelsTimeoutMs,omitempty"`
-	ModelsMaxAgeMs   int    `json:"modelsMaxAgeMs,omitempty"`
+	// AuthHeader is how the route presents its credential; empty means the protocol's own convention.
+	AuthHeader      string `json:"authHeader,omitempty"`
+	AgentRunner     string `json:"agentRunner,omitempty"`
+	ModelsTimeoutMs int    `json:"modelsTimeoutMs,omitempty"`
+	ModelsMaxAgeMs  int    `json:"modelsMaxAgeMs,omitempty"`
 }
 
 // Failure reports a provider that could not be loaded.
@@ -282,10 +284,14 @@ type llmPluginPatch struct {
 type providerPatch struct {
 	DisplayName string `yaml:"displayName"`
 	APIKeyEnv   string `yaml:"apiKeyEnv"`
-	APIKey      string `yaml:"apiKey"`
-	API         string `yaml:"api"`
-	BaseURL     string `yaml:"baseURL"`
-	Reasoning   string `yaml:"reasoning"`
+	// AuthHeader says how this route presents its credential. A gateway that speaks an
+	// Anthropic-shaped body but authenticates with a bearer token must declare it, or the request
+	// goes out with x-api-key and is refused.
+	AuthHeader string `yaml:"authHeader"`
+	APIKey     string `yaml:"apiKey"`
+	API        string `yaml:"api"`
+	BaseURL    string `yaml:"baseURL"`
+	Reasoning  string `yaml:"reasoning"`
 	// DefaultContextWindow and DefaultMaxTokens size a model on this route that
 	// declares neither, DSH's route-level defaults.
 	DefaultContextWindow int `yaml:"defaultContextWindow"`
@@ -365,6 +371,7 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 				ModelListingMode:     "dynamic",
 				GroupByProviders:     patch.GroupByProviders,
 				APIKeyEnv:            strings.TrimSpace(patch.APIKeyEnv),
+				AuthHeader:           strings.TrimSpace(patch.AuthHeader),
 				AgentRunner:          strings.TrimSpace(patch.AgentRunner),
 				ModelsTimeoutMs:      patch.ModelsTimeoutMs,
 				ModelsMaxAgeMs:       patch.ModelsMaxAgeMs,

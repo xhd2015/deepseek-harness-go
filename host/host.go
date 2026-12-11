@@ -17,10 +17,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"time"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/agent"
 	"github.com/xhd2015/deepseek-harness-go/api"
@@ -309,7 +309,7 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	// surface and every later one come through the same function.
 	mergeOverlay := func(providers []modelconfig.Provider) (*modelconfig.Catalog, map[string]*llm.Client) {
 		merged := mergeLive(staticCatalog, providers, logf, warnedReplacements)
-		return merged, buildClients(merged)
+		return merged, buildClients(merged, logf)
 	}
 	var live *liveSurface
 	// The session store is handed to the runner as well: compaction and the
@@ -331,8 +331,8 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		// The clock reads the same profile row DSH's time-context plugin reads;
 		// without one it keeps DSH's defaults.
 		TimeContext: timeContextConfig(catalog.TimeContext),
-		ModelsPath:      opts.Models,
-		Store:           store,
+		ModelsPath:  opts.Models,
+		Store:       store,
 		// The window here is only the fallback for a session that never selected a
 		// model: the runner re-resolves it per session, because a session routed to
 		// a smaller model must be compacted against that model's capacity.
@@ -455,7 +455,10 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		return nil, nil, err
 	}
 
-	logf("models: %d routes, default %s/%s", catalog.RouteCount(), catalog.Default.Provider, catalog.Default.Model)
+	// This is a snapshot taken BEFORE the asynchronous live probe can have returned, so it reports
+	// the static layer only. It is logged as such: an operator reading "0 routes" needs to know the
+	// probe is still running, because otherwise it reads as "the gateway listed nothing".
+	logf("models: %d static routes, default %s/%s (live probe running)", catalog.RouteCount(), catalog.Default.Provider, catalog.Default.Model)
 	logf("data dir %s", opts.DataDir)
 	if opts.sharedHarnessHome {
 		logf("warning: sharing a harness home with a running DSH host; the write lease is required and this root's encoding must match")
@@ -536,6 +539,7 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 			Model:    opts.Model,
 			Protocol: opts.Protocol,
 			Provider: opts.Provider,
+			Logf:     logf,
 		})
 		return catalog, map[string]*llm.Client{
 			modelRouteKey(opts.Provider, opts.Model): client,
@@ -609,7 +613,7 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 		}
 	}
 
-	clients := buildClients(catalog)
+	clients := buildClients(catalog, logf)
 	return catalog, clients, nil
 }
 
@@ -620,7 +624,7 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 // reason cannot share a client. A catalog and the clients built for it are
 // always produced together — a refresh that swapped one without the other would
 // resolve a new model against a map that never heard of it.
-func buildClients(catalog *modelconfig.Catalog) map[string]*llm.Client {
+func buildClients(catalog *modelconfig.Catalog, logf func(string, ...any)) map[string]*llm.Client {
 	if catalog == nil {
 		return nil
 	}
@@ -634,7 +638,9 @@ func buildClients(catalog *modelconfig.Catalog) map[string]*llm.Client {
 				// The provider name decides provider-specific attribution headers: an
 				// OpenCode route rejects a request that omits its session header.
 				Provider:             provider.ID,
+				AuthHeader:           provider.AuthHeader,
 				SupportsFinishReason: model.Compat.SupportsFinishReason,
+				Logf:                 logf,
 			})
 		}
 	}

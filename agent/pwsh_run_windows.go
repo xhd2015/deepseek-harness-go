@@ -103,7 +103,15 @@ func (e *ToolExecutor) pwshForeground(ctx context.Context, controller *pwshContr
 			TimedOut:      execution.timedOut,
 			TimeoutMs:     timeoutMs,
 			Stopped:       stopReason(execution.timedOut),
-			Sandbox:       &shellSandboxInfo{Mode: execution.verdict.Mode, RunnerFailed: execution.runnerFailed},
+			// WHY nothing ran is the whole of what a reader can act on. Without it the tool reports
+			// "[stopped: cancelled]" and nothing else, which reads as "the harness gave up" and left
+			// the model retrying an identical command that could not have worked.
+			//
+			// The context error is included because it separates the two cases that look identical
+			// here: a deadline the command earned, and a caller that gave up on it. They have
+			// different fixes, and "cancelled" alone names neither.
+			CaptureError: joinNonEmpty(captureErrorMessage(execution.captureErr), ctxErrorReason(ctx)),
+			Sandbox:      &shellSandboxInfo{Mode: execution.verdict.Mode, RunnerFailed: execution.runnerFailed},
 		}
 		return ToolOutcome{Text: renderShellResult(result), IsError: true}
 	}
@@ -133,6 +141,14 @@ func (e *ToolExecutor) pwshForeground(ctx context.Context, controller *pwshContr
 }
 
 // stopReason names why a run was killed.
+// ctxErrorReason names why the context ended, when it did.
+func ctxErrorReason(ctx context.Context) string {
+	if err := ctx.Err(); err != nil {
+		return "context: " + err.Error()
+	}
+	return ""
+}
+
 func stopReason(timedOut bool) string {
 	if timedOut {
 		return "timed out"

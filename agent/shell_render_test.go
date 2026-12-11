@@ -183,3 +183,45 @@ func TestRenderPromoted(t *testing.T) {
 		t.Fatalf("render = %q, want %q", got, want)
 	}
 }
+
+// A run that never started must say WHY.
+//
+// The Windows path reported "[stopped: cancelled]" and nothing else: the error that explained the
+// cancellation was carried in the execution and dropped at render time. A model reading it retried
+// the identical command, because "cancelled" is not something it can act on. Both facts are on the
+// line now, and this pins the rendering half of that.
+func TestRenderStoppedRunCarriesItsReason(t *testing.T) {
+	result := shellResult{
+		ExitCodeKnown: false,
+		Stopped:       "cancelled",
+		TimeoutMs:     120000,
+		// What the executor now passes through.
+		CaptureError: "context: context canceled",
+	}
+	text := renderShellResult(result)
+	for _, want := range []string{"[stopped: cancelled]", "context: context canceled"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("rendered %q, want it to contain %q", text, want)
+		}
+	}
+}
+
+// A run with no reason still renders exactly as before: the marker alone, and no empty bracket.
+func TestRenderStoppedRunWithoutReasonKeepsTheMarkerAlone(t *testing.T) {
+	text := renderShellResult(shellResult{ExitCodeKnown: false, Stopped: "cancelled", TimeoutMs: 120000})
+	if !strings.Contains(text, "[stopped: cancelled]") {
+		t.Fatalf("rendered %q, want the stopped marker", text)
+	}
+	if strings.Contains(text, "degraded: ]") || strings.Contains(text, "degraded: ;") {
+		t.Fatalf("rendered %q, want no empty capture-error bracket", text)
+	}
+}
+
+func TestJoinNonEmptyKeepsOrderAndDropsBlanks(t *testing.T) {
+	if got := joinNonEmpty("a", "", "  ", "b"); got != "a; b" {
+		t.Fatalf("joinNonEmpty = %q, want %q", got, "a; b")
+	}
+	if got := joinNonEmpty("", ""); got != "" {
+		t.Fatalf("joinNonEmpty of blanks = %q, want empty", got)
+	}
+}

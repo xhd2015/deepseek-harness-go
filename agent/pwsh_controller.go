@@ -237,7 +237,10 @@ func (p *pwshController) attachCapture() (stdout, stderr *os.File, err error) {
 	}
 	p.output, err = openChildStreamsTee(p.inv.SessionDir, bashMaxOutputBytes, stdoutTee, stderrTee)
 	if err != nil {
-		return nil, nil, err
+		// The directory, because it is the one input this call is given: a packed install can reach
+		// here with no session directory at all, and "invalid argument" from a path operation reads
+		// like a bug in the capture rather than a missing input.
+		return nil, nil, fmt.Errorf("open child streams (sessionDir=%q): %w", p.inv.SessionDir, err)
 	}
 	stdout, stderr = p.output.WriteEnds()
 	return stdout, stderr, nil
@@ -439,6 +442,9 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 	go func() {
 		options, err := p.platform.prepare(ctx, p, p.workdir)
 		if err != nil {
+			// The stage, because the three ways a launch can fail here produce different fixes and
+			// the same "invalid argument" text. Without it the message named no step at all.
+			err = fmt.Errorf("prepare: %w", err)
 			started <- pwshStartResult{started: false, err: err}
 			execution := p.withoutProcess(err, ctx)
 			execution.timeoutMs = timeoutMs
@@ -447,6 +453,7 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 		}
 		stdout, stderr, captureErr := p.attachCapture()
 		if captureErr != nil {
+			captureErr = fmt.Errorf("capture: %w", captureErr)
 			started <- pwshStartResult{started: false, err: captureErr}
 			execution := p.withoutProcess(captureErr, ctx)
 			execution.timeoutMs = timeoutMs
@@ -456,6 +463,7 @@ func (p *pwshController) runForeground(ctx context.Context, timeoutMs int) (pwsh
 		options.Stdout = stdout
 		options.Stderr = stderr
 		if startErr := p.start(ctx, options); startErr != nil {
+			startErr = fmt.Errorf("spawn: %w", startErr)
 			started <- pwshStartResult{started: false, err: startErr}
 			execution := p.withoutProcess(startErr, ctx)
 			execution.timeoutMs = timeoutMs

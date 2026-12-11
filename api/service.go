@@ -86,6 +86,8 @@ type Service struct {
 	events     *eventHub
 	// waterfalls carries pending client questions the host is blocked on.
 	waterfalls *waterfallGate
+	// questionFrames maps a published question waterfall to the ask it names.
+	questionFrames *questionFrames
 	// archived is the registry-global archive set. Nil when the service has no
 	// data directory to persist it in.
 	archived *archiveStore
@@ -119,6 +121,7 @@ func New(cfg Config) *Service {
 		events:         newEventHub(),
 		waterfalls:     newWaterfallGate(),
 		approvalFrames: newApprovalFrames(),
+		questionFrames: newQuestionFrames(),
 		archived:       archiveOrNil(cfg.DataDir),
 		drafts:         cfg.Drafts,
 	}
@@ -175,6 +178,8 @@ func (s *Service) Open(ctx context.Context, endpoint string, payload []byte, upl
 			feed:   feed,
 			cancel: func() { s.events.unsubscribe(feed) },
 		}, nil
+	case "userQuestions/attachWait":
+		return s.attachWaitStream(args)
 	case "session/follow":
 		return s.follow(ctx, args)
 	case "session/control":
@@ -189,7 +194,7 @@ func (s *Service) Open(ctx context.Context, endpoint string, payload []byte, upl
 // belong to the WebSocket carrier and are rejected here.
 func (s *Service) Unary(endpoint string, args json.RawMessage) (any, error) {
 	switch endpoint {
-	case "session/follow", "session/control", "workspace/follow", EndpointEvents:
+	case "session/follow", "session/control", "workspace/follow", "userQuestions/attachWait", EndpointEvents:
 		return nil, fail(CodeUnimplemented, fmt.Sprintf("%s streams over /api/remote.mux", endpoint))
 	}
 	return s.unary(endpoint, args)

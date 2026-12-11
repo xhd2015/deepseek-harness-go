@@ -116,11 +116,10 @@ func readDSHQuestionRecords(t *testing.T, root string) (call, result dshQuestion
 // TestQuestionCallMatchesRealDSH compares this backend's record of an ask against
 // one Node DSH wrote.
 //
-// What must line up is the call and the answer vocabulary: the event types, the
-// name, the call identity the reply is keyed by, and the shape of each answer
-// object. The envelope around the answers is deliberately not compared: this
-// backend records the answer after the call returned, as the late reply DSH
-// defines, while the fixture answered while the call was still open.
+// The fixture is a blocking-schema session — DSH's default, and the one this backend
+// now runs by default — so both sides answer while the call is still open and the
+// answers land in the call's own result. What must line up is the call (types, name,
+// arguments untouched), and the answer batch the model finally reads.
 func TestQuestionCallMatchesRealDSH(t *testing.T) {
 	root := dshSnapshotRoot()
 	if root == "" {
@@ -149,11 +148,10 @@ func TestQuestionCallMatchesRealDSH(t *testing.T) {
 	}
 	// Replaying the fixture's own arguments is the strictest form of "the schemas
 	// agree": if a field name differed, the question would arrive without it.
-	f := newAskFixture(t, dshCall.Data.Arguments)
+	f := newAskFixture(t, dshCall.Data.Arguments, "", 0)
 	opened := f.createSession(t)
 	promptTurn(t, f, opened, "ask me")
-	waitForTurnEnd(t, opened, 5*time.Second)
-	waitForPendingQuestion(t, opened.ID())
+	frame := waitForQuestionWaterfall(t, f.feed, 10*time.Second)
 
 	// The call this backend wrote must carry the same shape as DSH's.
 	call := findEvent(t, opened, session.EventToolCall)
@@ -171,65 +169,62 @@ func TestQuestionCallMatchesRealDSH(t *testing.T) {
 		t.Fatalf("arguments were rewritten\n got: %s\nwant: %s", wroteCall.Data.Arguments, dshCall.Data.Arguments)
 	}
 
-	// Answer with the same batch the DSH session recorded.
-	var answered struct {
+	// Answer with the same batch the DSH session recorded, through the route DSH uses
+	// while the call is open: the live waterfall.
+	var dshAnswered struct {
 		Answers []struct {
 			ID       string   `json:"id"`
 			Selected []string `json:"selected"`
 			Custom   string   `json:"custom"`
 		} `json:"answers"`
 	}
-	if err := json.Unmarshal([]byte(dshResult.Data.Message.Content[0].Text), &answered); err != nil {
+	if err := json.Unmarshal([]byte(dshResult.Data.Message.Content[0].Text), &dshAnswered); err != nil {
 		t.Fatalf("decode DSH answers: %v", err)
 	}
-	if len(answered.Answers) == 0 {
+	if len(dshAnswered.Answers) == 0 {
 		t.Fatal("the DSH fixture recorded no answers")
 	}
-	if answered.Answers[0].ID != fixtureArgs.Questions[0].ID {
+	if dshAnswered.Answers[0].ID != fixtureArgs.Questions[0].ID {
 		t.Fatalf("DSH answer id %q does not match its question %q",
-			answered.Answers[0].ID, fixtureArgs.Questions[0].ID)
+			dshAnswered.Answers[0].ID, fixtureArgs.Questions[0].ID)
 	}
-	request := map[string]any{"answers": []map[string]any{}}
-	for _, answer := range answered.Answers {
-		request["answers"] = append(request["answers"].([]map[string]any), map[string]any{
-			"id": answer.ID, "selected": answer.Selected, "custom": answer.Custom,
-		})
+	answers := make([]map[string]any, 0, len(dshAnswered.Answers))
+	for _, answer := range dshAnswered.Answers {
+		entry := map[string]any{"id": answer.ID, "selected": answer.Selected}
+		if answer.Custom != "" {
+			entry["custom"] = answer.Custom
+		}
+		answers = append(answers, entry)
 	}
-	f.invoke(t, "userQuestions/answer", map[string]any{
-		"sessionId": opened.ID(),
-		"callId":    strings.SplitN(waitForPendingQuestion(t, opened.ID()), "\x00", 2)[1],
-		"answer":    request,
-	}).mustSucceed(t)
+	answerThroughWaterfall(t, f, frame.EventID, answers)
+	waitForTurnEnd(t, opened, 10*time.Second)
 
-	// The reply must be the event DSH uses for a late answer, and its answers must
-	// carry the same keys as the batch DSH recorded.
-	reply := waitForQuestionReply(t, opened, 5*time.Second)
-	var wroteReply dshQuestionRecord
-	if err := json.Unmarshal([]byte(callRawJSON(t, opened, *reply)), &wroteReply); err != nil {
-		t.Fatalf("decode own reply: %v", err)
+	// The result the model reads must carry the same answers DSH's did.
+	resultText, resultError := toolResultText(t, findEvent(t, opened, session.EventToolResult))
+	if resultError {
+		t.Fatalf("answering was recorded as a failure: %s", resultText)
 	}
-	if wroteReply.Type != session.EventUserMessage {
-		t.Fatalf("reply type = %q, want %q", wroteReply.Type, session.EventUserMessage)
+	var ownBatch, dshBatch struct {
+		Answers []map[string]any `json:"answers"`
 	}
-	if wroteReply.Data.Source.Kind != "user-question-reply" {
-		t.Fatalf("reply source kind = %q", wroteReply.Data.Source.Kind)
-	}
-	var ownBatch, dshBatch map[string]any
-	if err := json.Unmarshal([]byte(wroteReply.Data.Content[0].Text), &ownBatch); err != nil {
-		t.Fatalf("decode own batch: %v", err)
+	if err := json.Unmarshal([]byte(resultText), &ownBatch); err != nil {
+		t.Fatalf("decode own result %q: %v", resultText, err)
 	}
 	if err := json.Unmarshal([]byte(dshResult.Data.Message.Content[0].Text), &dshBatch); err != nil {
-		t.Fatalf("decode DSH batch: %v", err)
+		t.Fatalf("decode DSH result: %v", err)
 	}
-	ownAnswers := ownBatch["answers"].([]any)
-	if len(ownAnswers) != len(dshBatch["answers"].([]any)) {
-		t.Fatalf("answer count = %d, want %d", len(ownAnswers), len(dshBatch["answers"].([]any)))
+	if len(ownBatch.Answers) != len(dshBatch.Answers) {
+		t.Fatalf("answer count = %d, want %d", len(ownBatch.Answers), len(dshBatch.Answers))
 	}
-	for _, answer := range ownAnswers {
-		got := sortedKeys(answer.(map[string]any))
-		want := sortedKeys(dshBatch["answers"].([]any)[0].(map[string]any))
-		if got != want {
-			t.Fatalf("answer keys = %s, want %s", got, want)
+	for index, want := range dshBatch.Answers {
+		got := ownBatch.Answers[index]
+		for _, key := range []string{"id", "custom"} {
+			if got[key] != want[key] {
+				t.Fatalf("answer %d %s = %v, want %v", index, key, got[key], want[key])
+			}
+		}
+		if sortedKeys(got) != sortedKeys(want) {
+			t.Fatalf("answer %d keys = %s, want %s", index, sortedKeys(got), sortedKeys(want))
 		}
 	}
 }

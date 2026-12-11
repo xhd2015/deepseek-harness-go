@@ -402,6 +402,22 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		}
 		serviceRef.WithdrawApproval(request, outcome)
 	})
+	// A question takes the same chain: publish only, and let the answer settle the
+	// wait the tool call is blocked on. The difference is the route a caller takes
+	// afterwards — an answered call keeps its batch as the result, while a timed-out
+	// one keeps the questions answerable through `userQuestions/answer`.
+	runner.SetQuestionNotifier(func(request agent.QuestionRequest) {
+		if serviceRef == nil {
+			return
+		}
+		serviceRef.PublishQuestion(request)
+	})
+	runner.SetQuestionWithdrawer(func(request agent.QuestionRequest, reply agent.QuestionReply) {
+		if serviceRef == nil {
+			return
+		}
+		serviceRef.WithdrawQuestion(request, reply)
+	})
 	service := api.New(api.Config{
 		Store:       store,
 		Runner:      runner,

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 )
 
 // askUserQuestionToolName is the DSH tool name. The page keys its question card on
@@ -19,6 +21,30 @@ const askUserQuestionToolName = "ask_user_question"
 // here would tell the model about a contract this backend does not implement.
 const askUserQuestionDescription = "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. " +
 	"An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission."
+
+// skippedAnswerGuidance is the sentence both schemas share about a skipped answer.
+const skippedAnswerGuidance = "An answer item with empty selected and no custom means the user skipped that question: " +
+	"continue without it, do not ask it again, and do not treat the skip as permission."
+
+// askUserQuestionTimedDescription is DSH's timed wording, verbatim: it carries the
+// pending sentence, which a deployment that can time out must advertise.
+const askUserQuestionTimedDescription = "Ask brief, direct, self-contained questions about missing information, preferences, or decisions. " +
+	"Use user-facing terms; assume no knowledge of background work or internal names. " +
+	"Use distinct stable question IDs. " + skippedAnswerGuidance + " " +
+	"A pending result instead means no answer batch arrived before the timeout and the user can still answer."
+
+// questionTimeoutParameter is the model-facing wait, in seconds.
+//
+// Its presence in the logged request header is what tells the `userQuestions`
+// projection that calls can be continued past a timeout, so the name is part of the
+// record's meaning, not an implementation detail.
+const questionTimeoutParameter = "timeout"
+
+// defaultQuestionTimeout is DSH's default foreground window: 120 seconds.
+const defaultQuestionTimeout = 120 * time.Second
+
+// maxQuestionTimeoutSeconds is the largest wait DSH accepts, the platform timer cap.
+const maxQuestionTimeoutSeconds = 2_147_483
 
 // askUserQuestionParameters is the DSH schema, field for field.
 //
@@ -82,16 +108,18 @@ func askUserQuestionParameters() map[string]any {
 	}
 }
 
-// askUserQuestion records the question and returns at once.
+// askUserQuestion asks the page and turns the reply into the tool result.
 //
-// It does not wait for the answer, on purpose. A person may take minutes or days,
-// and holding a turn open for them would leave the session running with nothing
-// happening — and would make an unattended question look like a hung backend. The
-// call returns immediately, the turn ends normally, and the answer arrives later
-// as a message that continues the conversation.
+// Which schema is in force is the deployment's choice and DSH keeps both: under the
+// blocking schema the call waits for the answer, and the answers ARE the result;
+// under the timed schema it waits a foreground window, then returns a pending
+// result and lets the turn continue, leaving the questions answerable through
+// `userQuestions/answer`. The pending window is what lets a person take minutes
+// without holding a turn open, and the blocking form is what a deployment that
+// wants a hard stop chooses.
 func (e *ToolExecutor) askUserQuestion(ctx context.Context, inv ToolInvocation, args map[string]any) ToolOutcome {
-	// ctx is deliberately unused: this call never waits, so there is nothing to
-	// cancel. Aborting the turn still works — it ends after this call returns.
+	// ctx is unused on purpose: cancelling the turn closes the wait through the
+	// gate, which is the same path a page that closed its panel takes.
 	_ = ctx
 	items, err := decodeQuestions(args)
 	if err != nil {
@@ -99,24 +127,78 @@ func (e *ToolExecutor) askUserQuestion(ctx context.Context, inv ToolInvocation, 
 	}
 	if inv.SessionID == "" {
 		// Without a session there is no card to put the question on and no call to
-		// key an answer by; recording it would leave an answer with nowhere to go.
+		// key an answer by.
 		return ToolOutcome{Text: "ask_user_question needs an open session", IsError: true}
 	}
 	callID := strings.TrimSpace(inv.CallID)
 	if callID == "" {
 		return ToolOutcome{Text: "ask_user_question needs a tool call id", IsError: true}
 	}
-	registerQuestion(inv.SessionID, callID, items)
-
-	encoded, marshalErr := json.Marshal(AskedQuestionResult{
-		Asked:   true,
-		CallID:  callID,
-		Message: AskedNotice,
-	})
-	if marshalErr != nil {
-		return ToolOutcome{Text: "encode result: " + marshalErr.Error(), IsError: true}
+	if e.askQuestion == nil {
+		return ToolOutcome{Text: "ask_user_question needs a page that can show questions", IsError: true}
 	}
-	return ToolOutcome{Text: string(encoded)}
+	timed := e.questionMode == QuestionModeTimed
+	timeout := time.Duration(-1)
+	if timed {
+		timeout = e.questionTimeout
+		if timeout <= 0 {
+			timeout = defaultQuestionTimeout
+		}
+		if raw, ok := args[questionTimeoutParameter]; ok {
+			parsed, parseErr := questionTimeoutOf(raw)
+			if parseErr != nil {
+				return ToolOutcome{Text: parseErr.Error(), IsError: true}
+			}
+			if parsed < 0 {
+				// -1 asks for an answer, with no window at all.
+				timeout = -1
+			} else {
+				timeout = time.Duration(parsed) * time.Second
+			}
+		}
+	}
+	reply, askErr := e.askQuestion(inv, items, timed, timeout)
+	if askErr != nil {
+		return ToolOutcome{Text: askErr.Error(), IsError: true}
+	}
+	switch reply.Kind {
+	case QuestionAnswered:
+		return ToolOutcome{Text: QuestionAnswerText(reply)}
+	case QuestionTimedOut:
+		return ToolOutcome{Text: PendingQuestionText(callID)}
+	case QuestionCancelled:
+		return ToolOutcome{Text: "the user cancelled ask_user_question", IsError: true}
+	case QuestionAborted:
+		return ToolOutcome{Text: "ask_user_question was aborted before the user answered", IsError: true}
+	default:
+		return ToolOutcome{Text: "ask_user_question ended without an answer", IsError: true}
+	}
+}
+
+// questionTimeoutOf reads the timed schema's wait, in whole seconds.
+//
+// The value is validated the way DSH validates it: -1 or a positive integer that
+// fits a platform timer. A fractional or negative-other value is a model error, not
+// a reason to guess a window.
+func questionTimeoutOf(raw any) (int, error) {
+	switch value := raw.(type) {
+	case float64:
+		if value != math.Trunc(value) {
+			return 0, fmt.Errorf("timeout must be a whole number of seconds")
+		}
+		seconds := int(value)
+		if seconds != -1 && (seconds < 1 || seconds > maxQuestionTimeoutSeconds) {
+			return 0, fmt.Errorf("timeout must be -1 or a positive integer up to %d seconds", maxQuestionTimeoutSeconds)
+		}
+		return seconds, nil
+	case int:
+		if value != -1 && (value < 1 || value > maxQuestionTimeoutSeconds) {
+			return 0, fmt.Errorf("timeout must be -1 or a positive integer up to %d seconds", maxQuestionTimeoutSeconds)
+		}
+		return value, nil
+	default:
+		return 0, fmt.Errorf("timeout must be a whole number of seconds")
+	}
 }
 
 // decodeQuestions reads the model's questions into the shape the card renders.
@@ -158,4 +240,52 @@ func decodeQuestions(args map[string]any) ([]QuestionItem, error) {
 		seen[items[i].ID] = true
 	}
 	return items, nil
+}
+
+// askUserQuestionDescription picks the wording of the schema in force.
+//
+// Only the timed schema advertises the pending form: telling the model about a
+// result a blocking deployment can never return would train it to expect one.
+func (e *ToolExecutor) askUserQuestionDescription() string {
+	if e != nil && e.questionMode == QuestionModeTimed {
+		return askUserQuestionTimedDescription
+	}
+	return askUserQuestionDescription
+}
+
+// askUserQuestionParameters is the schema in force, field for field from DSH.
+//
+// The timed schema adds `timeout` and nothing else, which is why the projection can
+// tell the two apart from the logged header alone.
+func (e *ToolExecutor) askUserQuestionParameters() map[string]any {
+	parameters := askUserQuestionParameters()
+	if e == nil || e.questionMode != QuestionModeTimed {
+		return parameters
+	}
+	timeout := e.questionTimeout
+	if timeout <= 0 {
+		timeout = defaultQuestionTimeout
+	}
+	properties := parameters["properties"].(map[string]any)
+	properties[questionTimeoutParameter] = map[string]any{
+		"type": "integer",
+		"description": fmt.Sprintf("Wait seconds for the entire batch (default %d); omit unless the user specifies a duration. "+
+			"Use -1 only when an answer is required before proceeding.", int(timeout.Seconds())),
+	}
+	return parameters
+}
+
+// SetQuestionMode selects the model-facing schema and the timed default window.
+//
+// An empty mode keeps DSH's default, the blocking schema, so a deployment that
+// configures nothing behaves like DSH configured with nothing.
+func (e *ToolExecutor) SetQuestionMode(mode string, timeout time.Duration) {
+	if e == nil {
+		return
+	}
+	e.questionMode = NormalizeQuestionMode(string(mode))
+	e.questionTimeout = timeout
+	if e.questionTimeout <= 0 {
+		e.questionTimeout = defaultQuestionTimeout
+	}
 }

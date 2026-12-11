@@ -134,6 +134,14 @@ type Config struct {
 	// deterministic placeholder written from the first message. The provider is on
 	// by default because DSH ships it in its base composition.
 	DisableTitleProvider bool
+	// QuestionMode selects the model-facing ask_user_question schema, mirroring
+	// DSH's tool-ask-user row: "legacy" blocks until the page answers, "timed"
+	// waits a foreground window and then lets the turn continue. Empty keeps DSH's
+	// default, the blocking schema.
+	QuestionMode string
+	// QuestionTimeout is the timed schema's default foreground window. Zero keeps
+	// DSH's 120 seconds.
+	QuestionTimeout time.Duration
 	Logf                 func(format string, args ...any)
 }
 
@@ -234,6 +242,16 @@ type Runner struct {
 	withdrawApproval func(ApprovalRequest, ApprovalOutcome)
 	// approvalWait bounds how long a call waits for an answer before failing closed.
 	approvalWait time.Duration
+	// questions carries the asks in flight between a tool call and the page, so a
+	// waterfall answer reaches the call that asked. The set is small on purpose: an
+	// entry lives exactly as long as its call, and a question that outlived its call
+	// is answered through the session's projection instead.
+	questions *questionGate
+	// notifyQuestion shows one ask to the page. Nil means this deployment cannot
+	// ask, so the call fails closed instead of waiting for nobody.
+	notifyQuestion func(QuestionRequest)
+	// withdrawQuestion tells the page an ask is no longer waiting, whatever ended it.
+	withdrawQuestion func(QuestionRequest, QuestionReply)
 }
 
 // New builds a runner.
@@ -267,6 +285,15 @@ func New(cfg Config) *Runner {
 		}
 		return runner.requestApproval(inv.Session, requested, effective, inv, command)
 	}
+	// A question is the same shape of decision: the call waits, the page answers,
+	// and the wait belongs to the caller rather than to the notifier.
+	tools.askQuestion = func(inv ToolInvocation, items []QuestionItem, timed bool, timeout time.Duration) (QuestionReply, error) {
+		if runner == nil || inv.Session == nil {
+			return QuestionReply{}, ErrQuestionNoPage
+		}
+		return runner.askQuestion(inv.Session, inv.CallID, items, timed, timeout)
+	}
+	tools.SetQuestionMode(cfg.QuestionMode, cfg.QuestionTimeout)
 	tools.SetSchedule(cfg.Schedule)
 	tools.SetDSHHome(cfg.DSHHome)
 	// Skills are resolved once per runner: a load must not walk the directories
@@ -321,6 +348,7 @@ func New(cfg Config) *Runner {
 		pendingFollowup:    map[string]bool{},
 		approvals:          newApprovalGate(),
 		approvalWait:       5 * time.Minute,
+		questions:          newQuestionGate(),
 		waking:             map[string]bool{},
 	}
 	created.surface.Store(NewSurface(catalog, clients))

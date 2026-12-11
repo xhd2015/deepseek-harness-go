@@ -20,9 +20,21 @@ type remoteEventResult struct {
 	ClientID string `json:"clientId"`
 	EventID  string `json:"eventId"`
 	Outcome  struct {
-		Kind  string          `json:"kind"`
-		Value json.RawMessage `json:"value"`
+		Kind  string               `json:"kind"`
+		Value json.RawMessage      `json:"value"`
+		Error *remoteEventRejection `json:"error"`
 	} `json:"outcome"`
+}
+
+// remoteEventRejection is how a Client declines one waterfall.
+//
+// The code is the whole point: a question that timed out locally, a user who closed
+// the panel, and a turn that was cancelled all arrive as a rejected waterfall, and
+// only the code tells them apart.
+type remoteEventRejection struct {
+	Name    string `json:"name"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // waterfallGate carries pending questions between the host and the page.
@@ -128,6 +140,13 @@ func (s *Service) eventResult(args json.RawMessage) (any, error) {
 		// already settled or never existed; reporting success would let a stale page
 		// believe it decided something.
 		//
+		// A question frame settles the ask its call is blocked on, and reports success
+		// even when that ask is already gone: DSH's `$events/result` is an idempotent
+		// no-op for a settled or superseded delivery, so a client that needs to know
+		// what happened must read the projection rather than this reply.
+		if s.settleQuestionFrame(result.EventID, result.Outcome.Value) {
+			return map[string]any{"ok": true}, nil
+		}
 		// An approval frame settles the approval the tool call is waiting on, so the
 		// decision unblocks the call. The waterfall wait is settled too, for frames
 		// that are genuinely answers rather than approvals.
@@ -142,6 +161,11 @@ func (s *Service) eventResult(args json.RawMessage) (any, error) {
 		// next listener rather than treating silence as consent.
 		return map[string]any{"ok": true}, nil
 	case "rejected":
+		// A rejected question is settled by its code: a local countdown expiring keeps
+		// the questions answerable, while a cancelled panel or turn ends the ask.
+		if s.rejectQuestionFrame(result.EventID, result.Outcome.Error) {
+			return map[string]any{"ok": true}, nil
+		}
 		s.waterfalls.cancel(result.EventID)
 		return map[string]any{"ok": true}, nil
 	default:

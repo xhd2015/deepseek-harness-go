@@ -73,6 +73,14 @@ type ToolExecutor struct {
 	// askApproval runs one escalation through the approval gate. Nil means this
 	// executor cannot ask, so a widened retry fails closed instead of proceeding.
 	askApproval func(inv ToolInvocation, requested, effective, command string) ApprovalOutcome
+	// askQuestion runs one ask_user_question through the question gate. Nil means
+	// this deployment cannot show questions, so the call fails closed instead of
+	// waiting for a page that is not there.
+	askQuestion func(inv ToolInvocation, items []QuestionItem, timed bool, timeout time.Duration) (QuestionReply, error)
+	// questionMode selects the model-facing schema, and questionTimeout is the
+	// timed schema's default foreground window.
+	questionMode    QuestionMode
+	questionTimeout time.Duration
 	dshHome     string
 	// pwshPath is the explicit PowerShell executable, when configured.
 	pwshPath string
@@ -301,8 +309,8 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 		},
 		llm.ToolDef{
 			Name:        askUserQuestionToolName,
-			Description: askUserQuestionDescription,
-			Parameters:  askUserQuestionParameters(),
+			Description: e.askUserQuestionDescription(),
+			Parameters:  e.askUserQuestionParameters(),
 		},
 		llm.ToolDef{
 			Name:        "read",

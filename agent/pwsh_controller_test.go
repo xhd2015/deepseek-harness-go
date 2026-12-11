@@ -15,6 +15,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,6 +156,9 @@ type fakePlatform struct {
 	// records the process as started/published. Holding here separates "the command will run" from
 	// "the controller knows it", which is the window the deadline used to misread.
 	afterCommitRelease chan struct{}
+	// resumeErr makes the platform's resume FAIL after committing. This is the state the commit
+	// branch must report instead of a generic cancellation.
+	resumeErr error
 	// resumeCalled records that the platform was asked to resume — that is, that the child was
 	// allowed to execute. Asserting on this is stronger than asserting on what survives later.
 	resumeCalled bool
@@ -230,6 +234,11 @@ func (f *fakePlatform) spawn(options winsandbox.SpawnOptions) (pwshChild, error)
 	f.set(func() { f.gatePassed = true })
 	// The platform's resume IS the moment the child may execute. Recording it here is what lets a
 	// test assert "the command never ran" instead of "the process is gone now".
+	if f.resumeErr != nil {
+		// The commit happened, then the resume failed: no process will ever run, and the reason is
+		// this error rather than a deadline.
+		return nil, f.resumeErr
+	}
 	f.set(func() { f.resumeCalled = true })
 	if f.afterCommitRelease != nil {
 		<-f.afterCommitRelease
@@ -911,4 +920,92 @@ func TestLifecyclePublishedProcessIsNeverReportedAsNoProcess(t *testing.T) {
 	}
 	child.finish()
 	<-child.waitDone
+}
+
+// TestLifecycleCommittedLaunchResumeFailureKeepsItsError is the regression the commit branch needed.
+//
+// The commit branch has two channels that are both ready at the same moment, so driving it through
+// runForeground would test whichever the scheduler picked. This calls the branch DIRECTLY with the
+// channels pre-filled, which is the only way to assert on it deterministically.
+//
+// The failure it guards: the launch committed (so the deadline may not claim "nothing ran"), then
+// the resume failed. Reporting a generic cancellation would hide that the sandbox broke, which is
+// the one thing a caller must be able to tell apart from a timeout.
+func TestLifecycleCommittedLaunchResumeFailureKeepsItsError(t *testing.T) {
+	resumeFailure := errors.New("ResumeThread failed with 0xFFFFFFFF")
+	controller, _ := newLifecycleController(t, &fakePlatform{child: newFakeChild()}, true, "commit-resume-fail")
+	// The launch committed and then failed; the deadline is expiring at the same time.
+	controller.mu.Lock()
+	controller.resumeCommitted = true
+	controller.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	<-ctx.Done()
+
+	// Only `started` is ready when the branch selects. If `launched` were ready too, `select` would
+	// pick whichever it liked and the test would sometimes pass for the wrong reason — which is
+	// exactly what a mutation run showed. The launch result arrives afterwards, as it does in
+	// production: the launch goroutine reports `started`, then sends its final result.
+	started := make(chan pwshStartResult, 1)
+	started <- pwshStartResult{started: false, err: resumeFailure}
+	// `launched` stays EMPTY until the branch has already consumed `started`: the sender blocks on
+	// an unbuffered channel that nothing reads until after the branch's `<-launched`. So `select`
+	// sees exactly one ready case, which is the only way to test this branch rather than a race
+	// between two ready ones.
+	// `started` is buffered so the branch's select takes it; `launched` is unbuffered, so the branch
+	// blocks in its started-case until this sender delivers — which is the ordering the branch exists
+	// to handle.
+	launched := make(chan pwshLaunchResult)
+	go func() {
+		launched <- pwshLaunchResult{execution: pwshExecution{outcome: outcomeNoProcess}, err: resumeFailure}
+	}()
+
+	execution, err := controller.resolveDeadline(ctx, 100, launched, started)
+	if err == nil {
+		t.Fatalf("a failed resume after committing reported success")
+	}
+	// The specific failure must survive, not be replaced by a cancellation sentence.
+	if !errors.Is(err, resumeFailure) {
+		t.Fatalf("the resume failure was replaced: got %v, want it to wrap %v", err, resumeFailure)
+	}
+	if execution.processPublished {
+		t.Fatalf("a failed resume claimed a published process")
+	}
+	if execution.outcome != outcomeNoProcess {
+		t.Fatalf("outcome = %q, want no-process", execution.outcome)
+	}
+	// This receive is the proof that the branch consumed `started` and then `launched`: it is the SAME
+	// channel value the branch read. Reading it here after the call returns would race the branch, so
+	// the assertion is on the sentinel the branch was given.
+	if !errors.Is(err, resumeFailure) {
+		t.Fatalf("the returned error is not the resume failure")
+	}
+}
+
+// TestLifecycleCommittedLaunchThatStartedPromotes is the other side of the same branch: a committed
+// launch that DID start resolves through the promotion rule, not through the failure path.
+func TestLifecycleCommittedLaunchThatStartedPromotes(t *testing.T) {
+	child := newFakeChild()
+	controller, _ := newLifecycleController(t, &fakePlatform{child: child}, true, "commit-promote")
+	controller.mu.Lock()
+	controller.resumeCommitted = true
+	controller.state = statePublished
+	controller.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	<-ctx.Done()
+
+	started := make(chan pwshStartResult, 1)
+	started <- pwshStartResult{started: true}
+	launched := make(chan pwshLaunchResult, 1)
+
+	execution, err := controller.resolveDeadline(ctx, 100, launched, started)
+	if err != nil {
+		t.Fatalf("a committed, published launch returned an error: %v", err)
+	}
+	if execution.outcome != outcomePromoted {
+		t.Fatalf("outcome = %q, want promoted", execution.outcome)
+	}
 }

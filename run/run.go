@@ -166,7 +166,7 @@ var valueFlags = map[string]bool{
 // ownParser names the subcommands that parse their own flags. `serve` is not
 // one of them: its flags are the serve flags, so splitting there would drop
 // `serve --port 8399` on the floor.
-var ownParser = map[string]bool{"models": true}
+var ownParser = map[string]bool{"models": true, "parity-side": true}
 
 func splitCommand(args []string) (head []string, command string, tail []string) {
 	for index := 0; index < len(args); index++ {
@@ -188,6 +188,26 @@ func splitCommand(args []string) (head []string, command string, tail []string) 
 // Main runs the command line.
 func Main(args []string) {
 	head, subcommand, rest := splitCommand(args)
+	// `parity-side` owns its own flags, so it is dispatched BEFORE the shared parser: the parser
+	// rejects an unknown flag, and a subcommand with its own contract must not have to be expressible
+	// in the serve options.
+	if subcommand == "parity-side" || (subcommand == "" && len(head) > 0 && head[0] == "parity-side") {
+		parityArgs := rest
+		if subcommand == "" {
+			parityArgs = head[1:]
+		}
+		// The driver passes its contract flags after `--`, so the separator is dropped here: it
+		// exists to stop a launcher from interpreting them, not to be an argument.
+		cleaned := make([]string, 0, len(parityArgs))
+		for _, arg := range parityArgs {
+			if arg == "--" {
+				continue
+			}
+			cleaned = append(cleaned, arg)
+		}
+		runParitySide(cleaned)
+		return
+	}
 	var opts Options
 	var showVersion bool
 	remain, err := lessflags.Int("-p,--port", &opts.Port).
@@ -255,6 +275,9 @@ func Main(args []string) {
 		serve(opts)
 	case "models":
 		runModels(subArgs, opts)
+	case "parity-side":
+		// The native parity driver's Go side: drive the shared case list and report the facts.
+		runParitySide(subArgs)
 	case "version":
 		printVersion()
 	default:

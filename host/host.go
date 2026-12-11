@@ -51,6 +51,13 @@ const (
 	EnvProtocol     = "DSH_GO_PROTOCOL"
 	EnvModels       = "DSH_GO_MODELS"
 	EnvToolRoot     = "DSH_GO_TOOL_ROOT"
+	// EnvQuestionMode selects the model-facing ask_user_question schema, the way DSH's
+	// tool-ask-user row does: "legacy" (the default) blocks until the page answers,
+	// "timed" waits a foreground window and then lets the turn continue.
+	EnvQuestionMode = "DSH_GO_QUESTION_MODE"
+	// EnvQuestionTimeout is the timed schema's default window, in seconds. Empty keeps
+	// DSH's 120.
+	EnvQuestionTimeout = "DSH_GO_QUESTION_TIMEOUT"
 	EnvAssetsDir    = "DSH_GO_ASSETS_DIR"
 	EnvBaseURL      = "DEEPSEEK_BASE_URL"
 	EnvAPIKey       = "DEEPSEEK_API_KEY"
@@ -95,6 +102,13 @@ type Options struct {
 	DefaultCwd string
 	// UserHome is the operating-system home directory.
 	UserHome string
+	// QuestionMode selects the model-facing ask_user_question schema: "legacy" (the
+	// default, and DSH's) blocks until the page answers, "timed" waits a foreground
+	// window and then keeps the questions answerable through userQuestions/answer.
+	QuestionMode string
+	// QuestionTimeout is the timed schema's default window, in seconds. Zero keeps
+	// DSH's 120.
+	QuestionTimeout int
 	// ToolRoot is the fallback workspace for tool calls whose session has no
 	// recorded cwd, and the directory validated at startup. It is not a read
 	// jail. Empty uses the process working directory.
@@ -321,6 +335,8 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		Model:           catalog.Default.Model,
 		ReasoningEffort: catalog.Default.ReasoningEffort,
 		ToolRoot:        opts.ToolRoot,
+		QuestionMode:    opts.QuestionMode,
+		QuestionTimeout: questionTimeoutFrom(opts.QuestionTimeout),
 		DSHHome:         opts.DataDir,
 		// The two deployment facts the runtime context names. Both come from the
 		// launcher; nothing here derives them, because a guessed checkout or URL
@@ -532,9 +548,28 @@ func (opts *Options) applyEnv() {
 	set(&opts.Protocol, EnvProtocol)
 	set(&opts.Models, EnvModels)
 	set(&opts.ToolRoot, EnvToolRoot)
+	set(&opts.QuestionMode, EnvQuestionMode)
 	set(&opts.AssetsDir, EnvAssetsDir)
 	set(&opts.BaseURL, EnvBaseURL)
 	set(&opts.APIKey, EnvAPIKey)
+	if opts.QuestionTimeout == 0 {
+		if raw := strings.TrimSpace(os.Getenv(EnvQuestionTimeout)); raw != "" {
+			if seconds, err := strconv.Atoi(raw); err == nil {
+				opts.QuestionTimeout = seconds
+			}
+		}
+	}
+}
+
+// questionTimeoutFrom reads the timed schema's window, in seconds, from its option.
+//
+// Zero keeps DSH's 120: a deployment that configures nothing behaves like DSH
+// configured with nothing.
+func questionTimeoutFrom(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (opts Options) logf() func(format string, args ...any) {

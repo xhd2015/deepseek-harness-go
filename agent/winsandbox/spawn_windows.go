@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -139,16 +140,18 @@ func spawn(step spawner, options SpawnOptions) (*Child, error) {
 	job, err := step.createJob()
 	if err != nil {
 		_ = token.Close()
-		return nil, err
+		return nil, fmt.Errorf("create job: %w", err)
 	}
 	created, err := step.createProcess(options, token)
 	if err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepCreate, false, false), job, created, token)
-		return nil, errors.Join(err, cleanupErr)
+		// Each step is named: ERROR_INVALID_PARAMETER is returned by several of them and names none,
+		// so a report saying only "invalid argument" cannot be acted on.
+		return nil, errors.Join(fmt.Errorf("create process: %w", err), cleanupErr)
 	}
 	if err := step.assign(job, created.process); err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepAssign, true, false), job, created, token)
-		return nil, errors.Join(err, cleanupErr)
+		return nil, errors.Join(fmt.Errorf("assign to job: %w", err), cleanupErr)
 	}
 	// The last gate before a single instruction runs. A cancellation that arrived during
 	// preparation — which for a confined launch includes the ACL work — lands here.
@@ -160,13 +163,15 @@ func spawn(step spawner, options SpawnOptions) (*Child, error) {
 	if options.BeforeResume != nil {
 		if gateErr := options.BeforeResume(); gateErr != nil {
 			cleanupErr := abandonInJob(created, job, token)
-			return nil, errors.Join(gateErr, cleanupErr)
+			return nil, errors.Join(fmt.Errorf("before resume: %w", gateErr), cleanupErr)
 		}
 	}
 	previous, err := step.resume(created.thread)
 	if err == nil && !resumeSucceeded(previous) {
 		// The sentinel is a failure even when the call reported none.
 		err = fmt.Errorf("ResumeThread failed with %#x", previous)
+	} else if err != nil {
+		err = fmt.Errorf("resume thread: %w", err)
 	}
 	if err != nil {
 		cleanupErr := applyLaunchFailure(planLaunchFailure(StepResume, true, true), job, created, token)
@@ -469,21 +474,21 @@ func nativeCreateProcess(options SpawnOptions, token windows.Token) (createdProc
 	}
 	commandLine, err := utf16FromString(quoteCommandLine(options.Argv))
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode command line: %w", err)
 	}
 	envBlock, err := environmentBlock(childEnvironment(options))
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode environment (%d entries): %w", len(options.Env), err)
 	}
 	dir, err := utf16FromString(options.Dir)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("encode directory %q: %w", options.Dir, err)
 	}
 	// stdio handles must be inheritable for STARTF_USESTDHANDLES to carry them, so
 	// they are marked temporarily and restored afterwards.
 	restore, stdio, err := inheritableStdio(options)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("inheritable stdio: %w", err)
 	}
 	defer restore()
 
@@ -510,7 +515,14 @@ func nativeCreateProcess(options SpawnOptions, token windows.Token) (createdProc
 		&startup,
 		&info,
 	); err != nil {
-		return createdProcess{}, fmt.Errorf("CreateProcessAsUser: %w", err)
+		// The parameters, not just the call. ERROR_INVALID_PARAMETER names neither the argument nor
+		// the reason, and every one of these is a candidate: an empty working directory, an
+		// environment block Windows will not accept, or a stdio handle the restricted token cannot
+		// inherit. The values make the report answerable without another Windows round trip.
+		return createdProcess{}, fmt.Errorf(
+			"CreateProcessAsUser: %w (dir=%q envEntries=%d envBlockWords=%d stdio=[%v %v %v] commandLineWords=%d)",
+			err, options.Dir, len(options.Env), utf16Length(envBlock),
+			startup.StdInput, startup.StdOutput, startup.StdErr, utf16Length(commandLine))
 	}
 	return createdProcess{
 		pid:     int(info.ProcessId),
@@ -576,12 +588,28 @@ func utf16FromString(text string) (*uint16, error) {
 
 // environmentBlock builds the sorted, double-NUL-terminated UTF-16 block
 // CREATE_UNICODE_ENVIRONMENT expects.
+//
+// It encodes the block ITSELF instead of going through windows.UTF16PtrFromString, because that
+// function REJECTS an embedded NUL — which is exactly what an environment block is made of. Every
+// confined launch failed here with "encode environment: invalid argument", so pwsh never ran a single
+// command on Windows: the restricted token was built, the job was created, and the process was never
+// started.
 func environmentBlock(env []string) (*uint16, error) {
 	sorted := append([]string(nil), env...)
 	// Windows expects the entries sorted by name, case-insensitively.
 	sortStringsFold(sorted)
+	for _, entry := range sorted {
+		// An entry is NAME=VALUE; a NUL inside one would split it into two.
+		if strings.ContainsRune(entry, 0) {
+			return nil, fmt.Errorf("environment entry %q contains a NUL", entry)
+		}
+	}
 	joined := strings.Join(sorted, "\x00") + "\x00\x00"
-	return utf16FromString(joined)
+	encoded := utf16.Encode([]rune(joined))
+	if len(encoded) == 0 || encoded[len(encoded)-1] != 0 {
+		encoded = append(encoded, 0)
+	}
+	return &encoded[0], nil
 }
 
 // nativeAssign puts the process in the job.
@@ -720,7 +748,7 @@ func createSuspendedUnconfined(options SpawnOptions) (createdProcess, error) {
 	}
 	restore, stdio, err := inheritableStdio(options)
 	if err != nil {
-		return createdProcess{}, err
+		return createdProcess{}, fmt.Errorf("inheritable stdio: %w", err)
 	}
 	defer restore()
 
@@ -739,4 +767,16 @@ func createSuspendedUnconfined(options SpawnOptions) (createdProcess, error) {
 		return createdProcess{}, fmt.Errorf("CreateProcess: %w", err)
 	}
 	return createdProcess{pid: int(info.ProcessId), process: info.Process, thread: info.Thread}, nil
+}
+
+// utf16Length counts the words of a NUL-terminated UTF-16 string.
+func utf16Length(text *uint16) int {
+	if text == nil {
+		return 0
+	}
+	length := 0
+	for pointer := unsafe.Pointer(text); *(*uint16)(pointer) != 0; pointer = unsafe.Add(pointer, 2) {
+		length++
+	}
+	return length
 }

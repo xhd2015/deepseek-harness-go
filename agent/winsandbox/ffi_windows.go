@@ -27,6 +27,9 @@ package winsandbox
 
 import (
 	"fmt"
+	"os"
+	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -45,6 +48,7 @@ func Probe() ProbeResult {
 		probe func() error
 	}{
 		{"token round trip", probeTokenRoundTrip},
+		{"write-restricted token", probeWriteRestrictedToken},
 		{"job object", probeJobObject},
 		{"integrity level", probeIntegrityLevel},
 	} {
@@ -55,6 +59,8 @@ func Probe() ProbeResult {
 		switch step.name {
 		case "token round trip":
 			result.TokenRoundTrip = ok
+		case "write-restricted token":
+			result.WriteRestrictedToken = ok
 		case "job object":
 			result.JobObject = ok
 		case "integrity level":
@@ -109,6 +115,87 @@ func probeTokenRoundTrip() error {
 	return restricted.Close()
 }
 
+// probeWriteRestrictedToken builds the token a workspace-write launch ACTUALLY uses.
+//
+// The round-trip probe above passes nil restricting SIDs, and CreateRestrictedToken accepts that on
+// a host where it refuses the real thing. That gap is not theoretical: a Windows runner reported
+// "the confined shell is available on this host" and then failed every command with
+// "CreateRestrictedToken failed with Win32 error 1337 (restricting SIDs: 4)". The launch carries the
+// logon SID, Everyone, the workspace capability and the private-temp capability, so the probe has to
+// carry them too — otherwise it answers a question nobody asked.
+func probeWriteRestrictedToken() error {
+	process, err := windows.GetCurrentProcess()
+	if err != nil {
+		return err
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(process,
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_ASSIGN_PRIMARY,
+		&token); err != nil {
+		return fmt.Errorf("OpenProcessToken: %w", err)
+	}
+	defer token.Close()
+	logon, err := logonSid(token)
+	if err != nil {
+		return err
+	}
+	// Force the collector to run BEFORE the pointer is used, then allocate to push it: a *SID that
+	// points into memory the collector may reclaim survives a short test and fails in a long-lived
+	// server, which is where every real launch refused it with ERROR_INVALID_SID. The allocation
+	// matters — a bare GC with nothing to collect proves nothing.
+	runtime.GC()
+	churn := make([][]byte, 512)
+	for index := range churn {
+		churn[index] = make([]byte, 4096)
+	}
+	runtime.GC()
+	_ = churn
+
+	world, err := windows.CreateWellKnownSid(winWorldSid)
+	if err != nil {
+		return fmt.Errorf("create Everyone SID: %w", err)
+	}
+	// Two capabilities derived the way a real launch derives them, from paths this probe owns.
+	root := os.TempDir()
+	workspaceSid, err := sidFromString(WorkspaceWriteSid(root))
+	if err != nil {
+		return err
+	}
+	tempSid, err := sidFromString(TempWriteSid(root))
+	if err != nil {
+		return err
+	}
+	// Each combination is tried in turn, so a refusal names WHICH SID it is about. The whole set is
+	// the launch's set; the smaller ones exist to locate the offending entry instead of reporting
+	// "four SIDs did not work" and leaving the reader to guess.
+	// One at a time first: a set that fails as a whole cannot say which member Windows rejected.
+	attempts := []struct {
+		label string
+		sids  []*windows.SID
+	}{
+		{"everyone alone", []*windows.SID{world}},
+		{"logon alone", []*windows.SID{logon}},
+		{"workspace alone", []*windows.SID{workspaceSid}},
+		{"temp alone", []*windows.SID{tempSid}},
+		{"logon+world", []*windows.SID{logon, world}},
+		{"logon+world+workspace", []*windows.SID{logon, world, workspaceSid}},
+		{"logon+world+workspace+temp", []*windows.SID{logon, world, workspaceSid, tempSid}},
+	}
+	// EVERY failure is reported, not just the last: when all of them fail, the smallest one says the
+	// most — if "logon+world" is already refused, the capabilities were never the problem.
+	var failures []string
+	for _, attempt := range attempts {
+		restricted, err := restrictedToken(token, attempt.sids)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", attempt.label, err))
+			continue
+		}
+		restricted.Close()
+		return nil
+	}
+	return fmt.Errorf("%s", strings.Join(failures, " | "))
+}
+
 // probeJobObject creates a job and sets kill-on-close on it.
 func probeJobObject() error {
 	job, err := windows.CreateJobObject(nil, nil)
@@ -151,5 +238,21 @@ func probeIntegrityLevel() error {
 		return err
 	}
 	defer duplicate.Close()
-	return lowerToLowIntegrity(duplicate)
+	if err := lowerToLowIntegrity(duplicate); err != nil {
+		return err
+	}
+	// Reading the label back is the half that proves the boundary, not just the write. The kernel
+	// accepts any well-formed SID; only the read-back says the token is actually Low.
+	label, err := integrityLabelOf(duplicate)
+	if err != nil {
+		return err
+	}
+	expected, err := lowIntegritySid()
+	if err != nil {
+		return err
+	}
+	if label.String() != expected.String() {
+		return fmt.Errorf("the token's label reads %s, want %s", label, expected)
+	}
+	return nil
 }

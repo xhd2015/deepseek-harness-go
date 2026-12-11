@@ -25,6 +25,7 @@ package winsandbox
 
 import (
 	"fmt"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -255,6 +256,24 @@ func sidMatches(left, right *windows.SID) bool {
 	return equal != 0
 }
 
+// describeSids renders each restricting SID for an error message.
+//
+// A nil Sid and an empty one both reach Windows as an invalid value, and they look identical from the
+// outside, so the length is printed beside the string.
+func describeSids(sids []windows.SIDAndAttributes) string {
+	parts := make([]string, 0, len(sids))
+	for _, entry := range sids {
+		text := "<nil>"
+		length := 0
+		if entry.Sid != nil {
+			text = entry.Sid.String()
+			length = int(entry.Sid.Len())
+		}
+		parts = append(parts, fmt.Sprintf("%s(len=%d,attr=%#x)", text, length, entry.Attributes))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
 // pointerOf renders a typed pointer as the uintptr a LazyProc.Call takes. A nil
 // pointer stays 0, which the API reads as NULL.
 func pointerOf[T any](value *T) uintptr {
@@ -281,8 +300,11 @@ func createRestrictedToken(
 		pointerOf(&newToken),
 	)
 	if ok == 0 {
+		// The SIDs themselves, not just their count: ERROR_INVALID_SID names the class of the
+		// problem and the members name which entry carries it. Without them the only way to find the
+		// offending SID was to bisect on a Windows runner, one thirteen-minute round at a time.
 		return 0, failedCall("CreateRestrictedToken", lastErr,
-			fmt.Sprintf("restricting SIDs: %d", len(restricting)))
+			fmt.Sprintf("restricting SIDs: %d %s", len(restricting), describeSids(restricting)))
 	}
 	return newToken, nil
 }

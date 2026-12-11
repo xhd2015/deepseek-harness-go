@@ -29,6 +29,7 @@ package winsandbox
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -40,6 +41,21 @@ import (
 // The restricted token needs it for WinSta0/desktop and other per-logon objects. A
 // token with no logon SID cannot be restricted safely, so that is an error rather
 // than a skipped group.
+// sidBufferPins keeps the storage behind every handed-out *windows.SID reachable.
+//
+// An unsafe pointer into a Go slice is not a reference the collector follows, and a *windows.SID is
+// exactly that. The blocks are a few dozen bytes and there is one per confined launch.
+var sidBufferPins struct {
+	mu      sync.Mutex
+	buffers [][]byte
+}
+
+func pinSidBuffer(buffer []byte) {
+	sidBufferPins.mu.Lock()
+	sidBufferPins.buffers = append(sidBufferPins.buffers, buffer)
+	sidBufferPins.mu.Unlock()
+}
+
 func logonSid(token windows.Token) (*windows.SID, error) {
 	groups, err := token.GetTokenGroups()
 	if err != nil {
@@ -54,16 +70,32 @@ func logonSid(token windows.Token) (*windows.SID, error) {
 		if uint32(entry.Attributes)&uint32(seGroupLogonId) != uint32(seGroupLogonId) {
 			continue
 		}
-		source := (*windows.SID)(unsafe.Pointer(&entry.Sid))
+		// entry.Sid is ALREADY a *windows.SID: it points at the SID's own bytes.
+		//
+		// Taking its address (&entry.Sid, a **SID) and reading that as a SID made Len() read the
+		// pointer's own first two bytes as Revision and SubAuthorityCount. The result was the garbage
+		// this reported: a copy of 692 bytes, handed to CreateRestrictedToken as the logon SID, and
+		// refused with ERROR_INVALID_SID on every command while the empty-SID probe passed.
+		source := entry.Sid
+		if source == nil {
+			continue
+		}
 		length := source.Len()
 		if length == 0 {
 			continue
 		}
+		// A COPY, because the caller keeps this SID past the token's own storage.
+		//
+		// The copy is pinned as well: the returned value is a *windows.SID pointing into a Go slice,
+		// and an unsafe pointer is not a reference the collector follows.
 		buffer := make([]byte, length)
 		copyTarget := (*windows.SID)(unsafe.Pointer(&buffer[0]))
 		if err := windows.CopySid(uint32(length), copyTarget, source); err != nil {
 			return nil, fmt.Errorf("CopySid: %w", err)
 		}
+		// Keeping the slice reachable through a package-level pin is what stops the collector from
+		// reclaiming a block whose only reference is an unsafe pointer it does not track.
+		pinSidBuffer(buffer)
 		return copyTarget, nil
 	}
 	return nil, fmt.Errorf("no logon SID among %d token groups", groups.GroupCount)
@@ -182,15 +214,61 @@ func lowerToLowIntegrity(token windows.Token) error {
 	if err != nil {
 		return err
 	}
-	// TOKEN_MANDATORY_LABEL is one SID_AND_ATTRIBUTES followed by the SID.
-	size := unsafe.Sizeof(windows.SIDAndAttributes{}) + uintptr(label.Len())
+	// TOKEN_MANDATORY_LABEL is one SID_AND_ATTRIBUTES followed by the SID itself, and
+	// SetTokenInformation copies the BYTES of that buffer. The SID must therefore live INSIDE the
+	// buffer, immediately after the struct.
+	//
+	// Setting entry.Sid to a pointer and stopping there is a defect that only shows up at runtime:
+	// the bytes handed to the kernel are a valid struct whose Sid points outside them, with zeroes
+	// where the SID should be, and SetTokenInformation rejects it with "Indicates a particular
+	// Security ID may not be assigned as the label of an object."
+	headerSize := unsafe.Sizeof(windows.SIDAndAttributes{})
+	size := headerSize + uintptr(label.Len())
 	buffer := make([]byte, size)
+	// The label is copied to the tail of the buffer, where the variable-length field begins.
+	labelTarget := (*windows.SID)(unsafe.Pointer(&buffer[headerSize]))
+	if err := windows.CopySid(uint32(label.Len()), labelTarget, label); err != nil {
+		return fmt.Errorf("CopySid: %w", err)
+	}
 	entry := (*windows.SIDAndAttributes)(unsafe.Pointer(&buffer[0]))
-	entry.Sid = label
+	entry.Sid = labelTarget
 	entry.Attributes = seGroupIntegrity
 	if err := windows.SetTokenInformation(token, tokenIntegrityLvl,
 		&buffer[0], uint32(len(buffer))); err != nil {
 		return fmt.Errorf("SetTokenInformation(TokenIntegrityLevel): %w", err)
 	}
 	return nil
+}
+
+// integrityLabelOf reads the token's mandatory label back.
+//
+// It exists so the lowering can be PROVEN rather than assumed: SetTokenInformation succeeding only
+// means the kernel accepted the structure, and a structure that names some other SID would be
+// accepted too. Reading the label back is what distinguishes "the token is Low" from "a write to the
+// label succeeded".
+func integrityLabelOf(token windows.Token) (*windows.SID, error) {
+	var needed uint32
+	// The size query fails with insufficient buffer and reports what is needed.
+	_ = windows.GetTokenInformation(token, tokenIntegrityLvl, nil, 0, &needed)
+	if needed == 0 {
+		return nil, fmt.Errorf("GetTokenInformation(TokenIntegrityLevel) reported no size")
+	}
+	buffer := make([]byte, needed)
+	if err := windows.GetTokenInformation(token, tokenIntegrityLvl, &buffer[0], needed, &needed); err != nil {
+		return nil, fmt.Errorf("GetTokenInformation(TokenIntegrityLevel): %w", err)
+	}
+	entry := (*windows.SIDAndAttributes)(unsafe.Pointer(&buffer[0]))
+	if entry.Sid == nil {
+		return nil, fmt.Errorf("the integrity label names no SID")
+	}
+	length := entry.Sid.Len()
+	if length == 0 {
+		return nil, fmt.Errorf("the integrity label SID has zero length")
+	}
+	result := make([]byte, length)
+	target := (*windows.SID)(unsafe.Pointer(&result[0]))
+	if err := windows.CopySid(uint32(length), target, entry.Sid); err != nil {
+		return nil, fmt.Errorf("CopySid: %w", err)
+	}
+	return target, nil
 }

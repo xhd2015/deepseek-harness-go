@@ -32,6 +32,10 @@ type SkillDefinition struct {
 	Content string `json:"content"`
 	// ResourceBase is the directory the skill's references resolve against.
 	ResourceBase string `json:"resource_base,omitempty"`
+	// root is the directory this definition was read from. It is unexported
+	// because it is not part of the skill: it is where the search happened, which
+	// only an error message about a name the search missed has any use for.
+	root string
 }
 
 // SkillRoot is one directory searched for skills.
@@ -142,6 +146,7 @@ func LoadSkills(roots []SkillRoot) ([]SkillDefinition, error) {
 				continue
 			}
 			seen[skill.Name] = true
+			skill.root = root.Path
 			skills = append(skills, skill)
 		}
 	}

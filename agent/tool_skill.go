@@ -36,10 +36,14 @@ func (e *ToolExecutor) skill(ctx context.Context, inv ToolInvocation, args map[s
 	}
 	definition, ok := FindSkill(e.skills, name)
 	if !ok {
-		// Listing the names is what lets the model retry with a real one instead
-		// of guessing again.
+		// Names alone are not enough to recover from: a model that cannot find a
+		// name has nothing to tell a typo from a skill that lives in a directory
+		// this session never searched, so it invents a root -- one session read
+		// ~/.eluc/agents/skills/browser-agent/SKILL.md, a directory no root names,
+		// for a skill that was in its own catalog. Naming the directories is the
+		// missing half of the answer.
 		return ToolOutcome{
-			Text:    "skill " + `"` + name + `"` + " is unknown or no longer available. Available skills: " + strings.Join(skillNames(e.skills), ", "),
+			Text:    "skill " + `"` + name + `"` + " is unknown or no longer available." + skillDirsText(e.skills) + " Available skills: " + strings.Join(skillNames(e.skills), ", "),
 			IsError: true,
 		}
 	}
@@ -80,4 +84,23 @@ func skillNames(skills []SkillDefinition) []string {
 		names = append(names, skill.Name)
 	}
 	return names
+}
+
+// skillDirsText names the directories this catalog came from, in precedence
+// order, so a miss distinguishes "wrong name" from "a directory nothing here
+// searches". A hand-built catalog has no roots to name and says nothing.
+func skillDirsText(skills []SkillDefinition) string {
+	seen := map[string]bool{}
+	var roots []string
+	for _, skill := range skills {
+		if skill.root == "" || seen[skill.root] {
+			continue
+		}
+		seen[skill.root] = true
+		roots = append(roots, skill.root)
+	}
+	if len(roots) == 0 {
+		return ""
+	}
+	return " Skills for this session come from: " + strings.Join(roots, ", ") + "."
 }

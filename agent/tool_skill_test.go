@@ -87,6 +87,45 @@ func TestSkillNamesTheMissingName(t *testing.T) {
 }
 
 // TestSkillRefusesUserOnlySkills respects the invocation policy in the file.
+//
+// The miss above is the one a verification session hit in the field: it asked
+// for a name this catalog does not hold, was told only the names it does, and
+// went on to read a path under a directory no root names. The directories are
+// the half of the answer that keeps it from inventing one.
+func TestSkillNamesTheDirectoriesItSearched(t *testing.T) {
+	agentsHome := t.TempDir()
+	skillsDir := filepath.Join(agentsHome, "skills")
+	writeSkill(t, skillsDir, "brainstorm", "name: brainstorm\ndescription: Plan.\n", "body")
+	roots := SkillRoots(t.TempDir(), t.TempDir(), agentsHome, nil)
+	skills, err := LoadSkills(roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(t.TempDir())
+	executor.SetSkills(skills)
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "skill-dirs"}, "skill", map[string]any{
+		"name": "eluc-do-verification",
+	})
+	if !isError {
+		t.Fatalf("an unknown skill was accepted: %s", output)
+	}
+	if want := "Skills for this session come from: " + filepath.ToSlash(skillsDir) + "."; !strings.Contains(output, want) {
+		t.Fatalf("the error does not name the searched directory %q: %s", want, output)
+	}
+	if !strings.Contains(output, "brainstorm") {
+		t.Fatalf("the error stopped listing the catalog: %s", output)
+	}
+
+	// A catalog built in memory has no roots to name, so it adds no clause
+	// rather than an empty one.
+	bare := NewToolExecutor(t.TempDir())
+	bare.SetSkills([]SkillDefinition{{SkillSummary: SkillSummary{Name: "brainstorm"}}})
+	output, _ = callTool(t, bare, ToolInvocation{SessionID: "skill-bare"}, "skill", map[string]any{"name": "nope"})
+	if strings.Contains(output, "come from") {
+		t.Fatalf("a rootless catalog claimed a directory: %s", output)
+	}
+}
+
 func TestSkillRefusesUserOnlySkills(t *testing.T) {
 	root := t.TempDir()
 	writeSkill(t, root, "secret", "name: secret\ndescription: x\ndisable-model-invocation: true\n", "body")

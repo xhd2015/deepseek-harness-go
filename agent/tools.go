@@ -16,6 +16,7 @@ import (
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/schedule"
 	"github.com/xhd2015/deepseek-harness-go/session"
+	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
 const (
@@ -657,11 +658,21 @@ func (e *ToolExecutor) resolvePath(inv ToolInvocation, raw string, allowMissing 
 	if _, err := e.baseDir(inv); err != nil {
 		return "", filepath.ToSlash(raw), err
 	}
-	// The display path is the caller's spelling rooted at the workspace, never a
-	// realpath: DSH's localDisplayPath keeps symlinked ancestors as written, so a
-	// workspace under /tmp stays /tmp rather than /private/tmp.
-	display := lexicalDisplayPath(e.displayBase(inv), raw)
-	candidate := display
+	// A home-prefixed spelling names the person's own directory, which no
+	// workspace contains. The target expands the `~`; the display keeps it as
+	// written, so a miss reads `~/missing` rather than the absolute directory
+	// HOME happens to resolve to today -- the spelling the caller must fix.
+	display, candidate := filepath.ToSlash(raw), raw
+	if homePrefixed(raw) {
+		candidate = pathfmt.Expand(raw)
+	} else {
+		// Otherwise the display path is the caller's spelling rooted at the
+		// workspace, never a realpath: DSH's localDisplayPath keeps symlinked
+		// ancestors as written, so a workspace under /tmp stays /tmp rather than
+		// /private/tmp.
+		display = lexicalDisplayPath(e.displayBase(inv), raw)
+		candidate = display
+	}
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
 		if !allowMissing || !os.IsNotExist(err) {
@@ -673,6 +684,12 @@ func (e *ToolExecutor) resolvePath(inv ToolInvocation, raw string, allowMissing 
 		}
 	}
 	return resolved, display, nil
+}
+
+// homePrefixed reports the spellings pathfmt.Expand rewrites: `~` alone and a
+// `~/` prefix. `~user` stays literal, which is why it is not treated as home.
+func homePrefixed(raw string) bool {
+	return raw == "~" || strings.HasPrefix(raw, "~"+string(filepath.Separator))
 }
 
 // lexicalDisplayPath anchors a caller path without resolving symlinks, matching

@@ -209,6 +209,42 @@ func TestReadErrorWordingAndDisplayPath(t *testing.T) {
 	}
 }
 
+// TestHomePrefixedPathIsExpanded is the parity gap a dsh-go session hit: DSH's
+// fs-local rewrites a leading `~` to the person's home before resolving, while a
+// backend that does not anchors the spelling under the workspace instead and
+// answers "not found" for a file the caller named correctly.
+func TestHomePrefixedPathIsExpanded(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	executor, root := newToolTestExecutor(t)
+	inv := ToolInvocation{SessionID: "home"}
+	if err := os.WriteFile(filepath.Join(home, "note.md"), []byte("from home\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	output, isError := callTool(t, executor, inv, "read", map[string]any{"file_path": "~/note.md"})
+	if isError || !strings.Contains(output, "from home") {
+		t.Fatalf("read ~/note.md = %q, %v; want the file under HOME", output, isError)
+	}
+
+	// A miss reports the spelling the caller must fix, not the expanded directory.
+	output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "~/missing.md"})
+	if want := `cannot read "~/missing.md": not found`; !isError || output != want {
+		t.Fatalf("read ~/missing.md = %q, %v; want %q", output, isError, want)
+	}
+
+	// `~user` is not home: it stays the literal workspace-relative segment, the
+	// way `pathfmt.Expand` and DSH's `expandHomePrefix` both leave it.
+	output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "~other/note.md"})
+	wantOther := fmt.Sprintf("cannot read %q: not found", filepath.ToSlash(filepath.Join(root, "~other", "note.md")))
+	if !isError || output != wantOther {
+		t.Fatalf("read ~other/note.md = %q, %v; want %q", output, isError, wantOther)
+	}
+}
+
 func TestEditLiteralReplacementAndLineEndings(t *testing.T) {
 	executor, root := newToolTestExecutor(t)
 	inv := ToolInvocation{SessionID: "edit"}

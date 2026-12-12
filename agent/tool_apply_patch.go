@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -51,6 +52,11 @@ type patchOutcome struct {
 	Message     string
 	HunkLine    int
 	Changes     []patchChange
+	// Digest is the file's content after this operation, so the next edit or
+	// patch can carry it back; DigestStatus says how the caller's digest
+	// compared with the bytes this operation replaced.
+	Digest       string
+	DigestStatus string
 }
 
 // patchReport is the tool's structured value (DSH's PatchToolValue).
@@ -72,6 +78,11 @@ func applyPatchDefinition() llm.ToolDef {
 			"type": "object",
 			"properties": map[string]any{
 				"input": map[string]any{"type": "string", "description": applyPatchInputDescription},
+				"file_digests": map[string]any{
+					"type":                 "object",
+					"description":          "Optional: the file_digest of files this patch updates, keyed by the path as written in its `*** Update File:` or `*** Delete File:` line. A file with no entry still applies, and the result says so.",
+					"additionalProperties": map[string]any{"type": "string"},
+				},
 			},
 			"required":             []any{"input"},
 			"additionalProperties": false,
@@ -94,11 +105,36 @@ func (e *ToolExecutor) applyPatch(ctx context.Context, inv ToolInvocation, args 
 	if len(operations) == 0 {
 		return "Success. No operations in patch.", ToolOutcome{}
 	}
-	report, refusal := e.commitPatch(ctx, inv, operations)
+	supplied := e.patchSuppliedDigests(inv, args)
+	report, refusal := e.commitPatch(ctx, inv, operations, supplied)
 	if refusal != "" {
 		return refusal, ToolOutcome{IsError: true}
 	}
 	return renderPatchReport(report), ToolOutcome{Meta: patchReportMeta(report)}
+}
+
+// patchSuppliedDigests resolves the caller's `file_digests` map onto targets, so
+// `a.go`, `./a.go` and the absolute spelling all name the same file: the patch
+// resolves its own paths the same way, and a key it cannot resolve is simply not
+// a claim about anything.
+func (e *ToolExecutor) patchSuppliedDigests(inv ToolInvocation, args map[string]any) map[string]string {
+	raw, ok := args["file_digests"].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	keyed := make(map[string]string, len(raw))
+	for key, value := range raw {
+		text, ok := value.(string)
+		if !ok || strings.TrimSpace(text) == "" {
+			continue
+		}
+		target, _, err := e.resolvePath(inv, key, true)
+		if err != nil {
+			continue
+		}
+		keyed[filepath.ToSlash(target)] = strings.TrimSpace(text)
+	}
+	return keyed
 }
 
 type plannedPatch struct {
@@ -109,10 +145,17 @@ type plannedPatch struct {
 	dstDisplay  string
 	content     string
 	before      *string
+	// beforeDigest is the on-disk image this operation replaces, taken at
+	// preflight so a later operation in the same patch cannot rewrite it.
+	beforeDigest string
+	// size is the on-disk size at preflight, for the digest-limit warning.
+	size int64
+	// suppliedDigest is what the caller claimed this file's content was.
+	suppliedDigest string
 }
 
 // commitPatch preflights every operation, then commits in order.
-func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, operations []PatchOperation) (patchReport, string) {
+func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, operations []PatchOperation, supplied map[string]string) (patchReport, string) {
 	planned := make([]plannedPatch, 0, len(operations))
 	simulated := map[string]string{}
 	refusals := make([]string, 0)
@@ -125,6 +168,11 @@ func (e *ToolExecutor) commitPatch(ctx context.Context, inv ToolInvocation, oper
 			continue
 		}
 		item.target, item.display = target, display
+		item.beforeDigest = fileDigestOfPath(target)
+		if info, statErr := os.Stat(target); statErr == nil {
+			item.size = info.Size()
+		}
+		item.suppliedDigest = supplied[filepath.ToSlash(target)]
 		if operation.MoveTo != "" {
 			item.operation.Kind = "move"
 			dst, dstDisplay, err := e.resolvePath(inv, operation.MoveTo, true)
@@ -265,6 +313,10 @@ func (e *ToolExecutor) commitPatchOperation(item plannedPatch) patchOutcome {
 		Path: item.display, Destination: item.dstDisplay,
 		PatchLine: item.operation.LineNumber,
 	}
+	// The verdict is decided against the image preflight saw, and it never
+	// refuses: an edit that disagrees with the caller's digest still applies, and
+	// the report says the file moved under it.
+	_, outcome.DigestStatus = digestVerdict(item.suppliedDigest, item.beforeDigest, item.size)
 	fail := func(message string) patchOutcome {
 		outcome.Status = "failed"
 		outcome.Message = message
@@ -317,6 +369,11 @@ func (e *ToolExecutor) commitPatchOperation(item plannedPatch) patchOutcome {
 		outcome.Status = "completed"
 		outcome.Changes = []patchChange{{Path: item.display, Before: &before}, {Path: item.dstDisplay, After: &after}}
 	}
+	// The digest a caller can carry back is the file as it now stands. A delete
+	// leaves nothing to fingerprint.
+	if outcome.Status == "completed" && item.operation.Kind != "delete" {
+		outcome.Digest = fileDigestOfBytes([]byte(item.content))
+	}
 	return outcome
 }
 
@@ -347,7 +404,11 @@ func renderPatchReport(report patchReport) string {
 		lines = append(lines, "Success. Updated the following files:")
 		for _, outcome := range completed {
 			lines = append(lines, patchSummaryLine(outcome))
+			if outcome.Digest != "" {
+				lines = append(lines, "  file_digest: "+outcome.Digest)
+			}
 		}
+		lines = append(lines, patchDigestWarnings(report)...)
 		return strings.Join(lines, "\n")
 	}
 	lines := []string{fmt.Sprintf("Patch stopped after %d of %d operations.", len(completed), len(report.Operations))}
@@ -381,7 +442,43 @@ func renderPatchReport(report patchReport) string {
 			lines = append(lines, fmt.Sprintf("%s%s, patch line %d): %s", label, destination, outcome.PatchLine, outcome.Message))
 		}
 	}
+	lines = append(lines, patchDigestWarnings(report)...)
 	return strings.Join(lines, "\n")
+}
+
+// patchDigestWarnings is what the digest comparison earned, said once for the
+// whole patch rather than once per file: a caller acts on the set, not the line.
+func patchDigestWarnings(report patchReport) []string {
+	var unread, mismatched, unverified []string
+	for _, outcome := range report.Operations {
+		if outcome.Status != "completed" || outcome.Digest == "" {
+			continue
+		}
+		name := outcome.Path
+		if outcome.Kind == "move" {
+			name = outcome.Destination
+		}
+		switch outcome.DigestStatus {
+		case digestStatusAbsent:
+			unread = append(unread, name)
+		case digestStatusMismatched:
+			mismatched = append(mismatched, name)
+		case digestStatusUnverified:
+			unverified = append(unverified, name)
+		}
+	}
+	var lines []string
+	if len(mismatched) > 0 {
+		lines = append(lines, "<warning>"+digestWarningMismatched+" "+strings.Join(mismatched, ", ")+"</warning>")
+	}
+	if len(unverified) > 0 {
+		lines = append(lines, "<warning>file_digest was not verified for "+strings.Join(unverified, ", ")+
+			" (above the "+fileDigestSizeText(fileDigestMaxBytes)+" digest limit).</warning>")
+	}
+	if len(unread) > 0 {
+		lines = append(lines, "<warning>it is suggested to read these files before editing them: "+strings.Join(unread, ", ")+"</warning>")
+	}
+	return lines
 }
 
 // patchSummaryLine names one completed effect the way DSH does.
@@ -416,6 +513,12 @@ func patchReportMeta(report patchReport) map[string]any {
 		}
 		if outcome.Message != "" {
 			entry["message"] = outcome.Message
+		}
+		if outcome.Digest != "" {
+			entry["file_digest"] = outcome.Digest
+		}
+		if outcome.DigestStatus != "" {
+			entry["digest_status"] = outcome.DigestStatus
 		}
 		changes := make([]any, 0, len(outcome.Changes))
 		for _, change := range outcome.Changes {

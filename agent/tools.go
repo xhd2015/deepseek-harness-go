@@ -90,32 +90,11 @@ type ToolExecutor struct {
 	tempDirs map[string]string
 	enabled  bool
 	initErr  error
-	observed observationStore
 	schedule *schedule.Service
 	jobs     *jobManager
 	// skills is the catalog this executor can load by name. It is resolved once
 	// per executor so a load does not walk the directories again.
 	skills []SkillDefinition
-}
-
-type observationStore struct {
-	mu   sync.Mutex
-	seen map[string]bool
-}
-
-func (o *observationStore) mark(sessionID, path string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.seen == nil {
-		o.seen = map[string]bool{}
-	}
-	o.seen[sessionID+"\x00"+path] = true
-}
-
-func (o *observationStore) has(sessionID, path string) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.seen[sessionID+"\x00"+path]
 }
 
 // NewToolExecutor canonicalizes the configured workspace. An empty root uses
@@ -315,13 +294,13 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 		},
 		llm.ToolDef{
 			Name:        "read",
-			Description: "Read a UTF-8 text file and return line-numbered content.",
+			Description: "Read a UTF-8 text file and return line-numbered content, with the file_digest an edit or apply_patch can take. A directory is listed instead of read.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"file_path": map[string]any{"type": "string", "description": "Path to read, resolved by the filesystem backend."},
-					"offset":    map[string]any{"type": "number", "description": "1-based first line to return. Defaults to 1."},
-					"limit":     map[string]any{"type": "number", "description": "Maximum number of lines to return. Defaults to 2000."},
+					"offset":    map[string]any{"type": "number", "description": "1-based first line to return (first entry, when the path is a directory). Defaults to 1."},
+					"limit":     map[string]any{"type": "number", "description": "Maximum number of lines (entries) to return. Defaults to 2000, or 200 for a directory."},
 				},
 				"required": []string{"file_path"},
 			},
@@ -349,7 +328,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 		},
 		llm.ToolDef{
 			Name:        "edit",
-			Description: "Edit an existing UTF-8 text file by replacing literal text.",
+			Description: "Edit an existing UTF-8 text file by replacing literal text. The edit always applies; pass the file_digest a read or a previous edit returned and the result says whether the file changed since then.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -357,6 +336,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 					"old_string":  map[string]any{"type": "string", "description": "Literal text to replace."},
 					"new_string":  map[string]any{"type": "string", "description": "Literal replacement text. Use an empty string to delete the match."},
 					"replace_all": map[string]any{"type": "boolean", "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once."},
+					"file_digest": map[string]any{"type": "string", "description": "Opaque digest of this file's content, taken from an earlier read or edit of it. Optional; when given, the result reports whether the file changed since that reading."},
 					"sandbox_permissions": map[string]any{
 						"type":        "string",
 						"description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
@@ -367,7 +347,8 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 						"description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.",
 					},
 				},
-				"required": []string{"file_path", "old_string", "new_string"},
+				"required":             []string{"file_path", "old_string", "new_string"},
+				"additionalProperties": false,
 			},
 		},
 		applyPatchDefinition(),
@@ -555,8 +536,7 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 		text, failed := e.write(ctx, inv, args)
 		return ToolOutcome{Text: text, IsError: failed}
 	case "edit":
-		text, failed := e.edit(ctx, inv, args)
-		return ToolOutcome{Text: text, IsError: failed}
+		return e.edit(ctx, inv, args)
 	case applyPatchToolName:
 		text, outcome := e.applyPatch(ctx, inv, args)
 		outcome.Text = text
@@ -814,17 +794,6 @@ func (e *ToolExecutor) SetApproval(policy string) {
 		return
 	}
 	e.approval = policy
-}
-
-func (e *ToolExecutor) requireObserved(inv ToolInvocation, target, display string) error {
-	if e.observed.has(inv.SessionID, target) {
-		return nil
-	}
-	return fmt.Errorf("cannot modify %q: file has not been read — read the file, then retry", display)
-}
-
-func (e *ToolExecutor) markObserved(inv ToolInvocation, target string) {
-	e.observed.mark(inv.SessionID, target)
 }
 
 func (e *ToolExecutor) spill(inv ToolInvocation, name, content string) (string, bool) {

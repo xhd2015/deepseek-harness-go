@@ -81,7 +81,12 @@ func TestReadEnvelopeAndPagination(t *testing.T) {
 	if isError {
 		t.Fatalf("read failed: %s", output)
 	}
-	want := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<content>\n2: two\n3: three\n\n(Showing lines 2-3 of 4. Use offset=4 to continue.)\n</content>", filepath.ToSlash(filepath.Join(root, "notes.txt")))
+	digest := fileDigestOfPath(filepath.Join(root, "notes.txt"))
+	if digest == "" {
+		t.Fatal("read returned no digest for a regular file")
+	}
+	want := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<file_digest>%s</file_digest>\n<content>\n2: two\n3: three\n\n(Showing lines 2-3 of 4. Use offset=4 to continue.)\n</content>",
+		filepath.ToSlash(filepath.Join(root, "notes.txt")), digest)
 	if output != want {
 		t.Fatalf("read output:\n%s\nwant:\n%s", output, want)
 	}
@@ -159,12 +164,14 @@ func TestWriteRequiresObservationAndReportsOperation(t *testing.T) {
 		t.Fatalf("overwritten mode = %v, %v; want 0600", info.Mode(), err)
 	}
 
+	// A file the session never read may still be overwritten: how it was read, if
+	// at all, is not something this backend can see, so it does not pretend to
+	// police it. The result carries the new digest instead.
 	unobserved := filepath.Join(root, "existing.txt")
 	writeTestFile(t, unobserved, "old")
 	output, isError = callTool(t, executor, inv, "write", map[string]any{"file_path": "existing.txt", "content": "new"})
-	wantUnobserved := fmt.Sprintf("cannot modify %q: file has not been read — read the file, then retry", filepath.ToSlash(unobserved))
-	if !isError || output != wantUnobserved {
-		t.Fatalf("unobserved overwrite = %q, %v; want %q", output, isError, wantUnobserved)
+	if isError || !strings.Contains(output, "Updated file") || !strings.Contains(output, "<file_digest>") {
+		t.Fatalf("unread overwrite = %q, %v; want a success carrying the digest", output, isError)
 	}
 
 	if output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "existing.txt"}); isError {
@@ -203,9 +210,11 @@ func TestReadErrorWordingAndDisplayPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "folder"})
-	wantDir := fmt.Sprintf("cannot read %q: not a regular file", filepath.ToSlash(dir))
-	if !isError || output != wantDir {
-		t.Fatalf("directory read = %q, %v; want %q", output, isError, wantDir)
+	if isError || !strings.Contains(output, "<type>dir</type>") {
+		t.Fatalf("directory read = %q, %v; want a listing", output, isError)
+	}
+	if !strings.Contains(output, "read is only used for file, don't use it on dirs.") {
+		t.Fatalf("directory read dropped its warning: %q", output)
 	}
 }
 
@@ -251,10 +260,11 @@ func TestEditLiteralReplacementAndLineEndings(t *testing.T) {
 	path := filepath.Join(root, "crlf.txt")
 	writeTestFile(t, path, "alpha\r\nbeta\r\nalpha\r\n")
 
-	output, isError := callTool(t, executor, inv, "edit", map[string]any{"file_path": "crlf.txt", "old_string": "alpha", "new_string": "gamma"})
-	wantUnobserved := fmt.Sprintf("cannot modify %q: file has not been read — read the file, then retry", filepath.ToSlash(path))
-	if !isError || output != wantUnobserved {
-		t.Fatalf("unobserved edit = %q, %v; want %q", output, isError, wantUnobserved)
+	// No file_digest: the edit applies and the result suggests a read. The
+	// suggested warning is the whole enforcement -- editing never blocks.
+	output, isError := callTool(t, executor, inv, "edit", map[string]any{"file_path": "crlf.txt", "old_string": "beta", "new_string": "delta"})
+	if isError || !strings.Contains(output, "<warning>it is suggested to read the file before editing it.</warning>") {
+		t.Fatalf("edit without a digest = %q, %v; want success with the suggestion", output, isError)
 	}
 	if output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "crlf.txt"}); isError {
 		t.Fatalf("read failed: %s", output)
@@ -271,7 +281,7 @@ func TestEditLiteralReplacementAndLineEndings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(content) != "gamma\r\nbeta\r\ngamma\r\n" {
+	if string(content) != "gamma\r\ndelta\r\ngamma\r\n" {
 		t.Fatalf("CRLF content = %q", content)
 	}
 }

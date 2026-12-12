@@ -154,7 +154,6 @@ func (e *ToolExecutor) readImage(ctx context.Context, inv ToolInvocation, args m
 	}
 	envelope := fmt.Sprintf("<path>%s</path>\n<type>image</type>\n<content>\n%s image, %dx%d px, %d bytes%s\n</content>",
 		filepath.ToSlash(target), outType, outWidth, outHeight, len(normalized), scaled)
-	e.markObserved(inv, target)
 	return ToolOutcome{
 		Text: envelope,
 		Content: []any{

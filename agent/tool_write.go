@@ -36,9 +36,6 @@ func (e *ToolExecutor) write(ctx context.Context, inv ToolInvocation, args map[s
 		if !info.Mode().IsRegular() {
 			return fmt.Sprintf("cannot write %q: not a regular file", display), true
 		}
-		if err := e.requireObserved(inv, target, display); err != nil {
-			return err.Error(), true
-		}
 		mode = info.Mode().Perm()
 		operation = "update"
 	} else if !os.IsNotExist(statErr) {
@@ -48,12 +45,13 @@ func (e *ToolExecutor) write(ctx context.Context, inv ToolInvocation, args map[s
 	if err := writeFileAtomic(target, []byte(content), mode); err != nil {
 		return fmt.Sprintf("cannot write %q: %s", display, pathErrorText(err)), true
 	}
-	e.markObserved(inv, target)
 	verb := "Created"
 	if operation == "update" {
 		verb = "Updated"
 	}
-	return fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<content>\n%s file\n</content>", filepath.ToSlash(target), verb), false
+	// The written bytes are the file's new state; reporting them lets the next
+	// edit run without a read, the same way a read's digest does.
+	return mutationDocument(filepath.ToSlash(target), verb+" file", fileDigestOfBytes([]byte(content)), ""), false
 }
 
 // writeFileAtomic stages content beside the target, syncs it, and renames it

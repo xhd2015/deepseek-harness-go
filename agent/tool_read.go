@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,6 +33,7 @@ func (e *ToolExecutor) read(ctx context.Context, inv ToolInvocation, args map[st
 	if limit > readLineLimit {
 		return fmt.Sprintf("limit must be less than or equal to %d", readLineLimit), true
 	}
+	_, limitGiven := args["limit"]
 	target, display, err := e.resolvePath(inv, filePath, false)
 	if err != nil {
 		return fmt.Sprintf("cannot read %q: %s", display, pathErrorText(err)), true
@@ -45,6 +47,13 @@ func (e *ToolExecutor) read(ctx context.Context, inv ToolInvocation, args map[st
 	if err != nil {
 		return fmt.Sprintf("cannot read %q: %s", display, pathErrorText(err)), true
 	}
+	// A directory is answered rather than refused: the model asked to look at a
+	// path, and a listing answers that better than an error it will retry with
+	// glob. It carries a warning because reading a directory is still not what
+	// this tool is for.
+	if info.IsDir() {
+		return readDirectory(target, display, offset, limit, limitGiven)
+	}
 	if !info.Mode().IsRegular() {
 		return fmt.Sprintf("cannot read %q: not a regular file", display), true
 	}
@@ -56,6 +65,12 @@ func (e *ToolExecutor) read(ctx context.Context, inv ToolInvocation, args map[st
 	}
 
 	window, total, truncatedByBytes, err := readWindow(ctx, file, offset, limit)
+	if err != nil {
+		return fmt.Sprintf("cannot read %q: %v", display, err), true
+	}
+	// The digest covers the whole file, not the window: it is what tells a later
+	// edit whether these bytes are still the bytes it read.
+	digest, err := fileDigestOfFile(file, info.Size())
 	if err != nil {
 		return fmt.Sprintf("cannot read %q: %v", display, err), true
 	}
@@ -86,8 +101,98 @@ func (e *ToolExecutor) read(ctx context.Context, inv ToolInvocation, args map[st
 		body.WriteString("\n\n")
 	}
 	body.WriteString(footer)
-	e.markObserved(inv, target)
-	return fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<content>\n%s\n</content>", filepath.ToSlash(target), body.String()), false
+	if digest == "" {
+		body.WriteString("\n(" + fileDigestOmittedText(info.Size()) + ")")
+	}
+	header := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n", filepath.ToSlash(target))
+	if digest != "" {
+		header += fmt.Sprintf("<file_digest>%s</file_digest>\n", digest)
+	}
+	return header + fmt.Sprintf("<content>\n%s\n</content>", body.String()), false
+}
+
+// readDirEntryLimit bounds a directory listing when the caller named no limit.
+// A listing is an answer to a question the model asked by mistake; a window of
+// entries plus a count is enough to correct it without spending the context a
+// whole tree would.
+const readDirEntryLimit = 200
+
+// readDirectory answers `read` on a directory: subdirectories first, then files,
+// each alphabetical, with a warning that says this is not what the tool is for.
+func readDirectory(target, display string, offset, limit int, limitGiven bool) (string, bool) {
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return fmt.Sprintf("cannot read %q: %s", display, pathErrorText(err)), true
+	}
+	limit = min(limit, readDirEntryLimit)
+	if !limitGiven {
+		limit = readDirEntryLimit
+	}
+	type dirEntry struct {
+		name  string
+		isDir bool
+		size  int64
+	}
+	ordered := make([]dirEntry, 0, len(entries))
+	for _, entry := range entries {
+		item := dirEntry{name: entry.Name(), isDir: entry.IsDir()}
+		if !item.isDir {
+			if info, err := entry.Info(); err == nil {
+				item.size = info.Size()
+				item.isDir = info.IsDir()
+			}
+		}
+		ordered = append(ordered, item)
+	}
+	// Subdirectories first: the shape of a tree is what a reader is looking for,
+	// and sizes are what they are looking past.
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].isDir != ordered[j].isDir {
+			return ordered[i].isDir
+		}
+		return ordered[i].name < ordered[j].name
+	})
+	if offset > len(ordered) && !(len(ordered) == 0 && offset == 1) {
+		return fmt.Sprintf("offset %d is out of range for %q (%d entries)", offset, display, len(ordered)), true
+	}
+	start := offset - 1
+	end := start + limit
+	if end > len(ordered) {
+		end = len(ordered)
+	}
+	window := ordered[start:end]
+	width := 0
+	for _, entry := range window {
+		nameWidth := len(entry.name)
+		if entry.isDir {
+			nameWidth++
+		}
+		width = max(width, nameWidth)
+	}
+	lines := make([]string, 0, len(window)+1)
+	for _, entry := range window {
+		name := entry.name
+		detail := entryDetailText(entry.size)
+		if entry.isDir {
+			name += "/"
+			detail = "dir"
+		}
+		lines = append(lines, fmt.Sprintf("%-*s  %s", width, name, detail))
+	}
+	if remaining := len(ordered) - end; remaining > 0 {
+		lines = append(lines, fmt.Sprintf("(and %d more. Use offset=%d to continue.)", remaining, end+1))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "(empty directory)")
+	}
+	return fmt.Sprintf(
+		"<path>%s</path>\n<type>dir</type>\n<content>\n%s\n</content>\n<warning>read is only used for file, don't use it on dirs. Use glob to list or search a tree.</warning>",
+		filepath.ToSlash(target), strings.Join(lines, "\n")), false
+}
+
+// entryDetailText renders a file size in the listing's second column.
+func entryDetailText(size int64) string {
+	return fileDigestSizeText(size)
 }
 
 // readWindow scans the whole file for an exact line count while retaining only

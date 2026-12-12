@@ -539,22 +539,25 @@ func (e *ToolExecutor) jobOutput(ctx context.Context, inv ToolInvocation, args m
 	if !ok || strings.TrimSpace(id) == "" {
 		return ToolOutcome{Text: "invalid job_id: expected a non-empty string", IsError: true}
 	}
-	owner := jobOwnerForSession(inv.SessionID)
-	job, err := e.jobs.lookup(id, owner)
-	if err != nil {
-		return ToolOutcome{Text: err.Error(), IsError: true}
-	}
+	// The argument is validated before the job is looked up, so a bad timeout is
+	// reported as a bad timeout rather than as an unknown job -- the ordering DSH
+	// uses, and the one that tells a caller what to fix.
 	wait := boolArg(args, "wait")
 	timeout := jobWaitDefault
 	if raw, present := args["timeout_ms"]; present {
 		value, ok := numberArg(args, "timeout_ms")
 		if !ok || value <= 0 {
-			return ToolOutcome{Text: fmt.Sprintf("invalid timeout_ms: expected a positive number, got %v", raw), IsError: true}
+			return ToolOutcome{Text: fmt.Sprintf("invalid timeout_ms: expected a positive number of milliseconds, got %v", raw), IsError: true}
 		}
 		if value > float64(jobWaitMax/time.Millisecond) {
 			value = float64(jobWaitMax / time.Millisecond)
 		}
 		timeout = time.Duration(value * float64(time.Millisecond))
+	}
+	owner := jobOwnerForSession(inv.SessionID)
+	job, err := e.jobs.lookup(id, owner)
+	if err != nil {
+		return ToolOutcome{Text: err.Error(), IsError: true}
 	}
 	if wait {
 		if waiter := job.registerWaiter(); waiter != nil {

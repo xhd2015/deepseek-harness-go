@@ -46,7 +46,12 @@ func TestApplyPatchCommitsEveryOperation(t *testing.T) {
 		t.Fatalf("patch failed: %s", text)
 	}
 	want := "Success. Updated the following files:\nA " + filepath.Join(root, "a.txt") +
-		"\nM " + filepath.Join(root, "c.txt") + "\nD " + filepath.Join(root, "d.txt")
+		"\n  file_digest: " + fileDigestOfPath(filepath.Join(root, "a.txt")) +
+		"\nM " + filepath.Join(root, "c.txt") +
+		"\n  file_digest: " + fileDigestOfPath(filepath.Join(root, "c.txt")) +
+		"\nD " + filepath.Join(root, "d.txt") +
+		"\n<warning>it is suggested to read these files before editing them: " +
+		filepath.Join(root, "a.txt") + ", " + filepath.Join(root, "c.txt") + "</warning>"
 	if text != want {
 		t.Fatalf("text = %q\nwant  %q", text, want)
 	}
@@ -180,13 +185,16 @@ func TestApplyPatchDoesNotRequireARead(t *testing.T) {
 	}
 }
 
-// TestApplyPatchSchemaAndPresets: the schema carries exactly one argument, and
-// the tool follows this backend's own preset table.
+// TestApplyPatchSchemaAndPresets: the schema carries the patch text and the
+// optional per-file digests, and the tool follows this backend's own preset table.
 func TestApplyPatchSchemaAndPresets(t *testing.T) {
 	definition := applyPatchDefinition()
 	properties, _ := definition.Parameters["properties"].(map[string]any)
-	if len(properties) != 1 {
-		t.Fatalf("properties = %v, want only input", properties)
+	if len(properties) != 2 {
+		t.Fatalf("properties = %v, want input and file_digests", properties)
+	}
+	if _, ok := properties["file_digests"]; !ok {
+		t.Fatalf("properties = %v, want file_digests among them", properties)
 	}
 	if _, ok := properties["input"]; !ok {
 		t.Fatalf("properties = %v", properties)

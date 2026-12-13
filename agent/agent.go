@@ -227,6 +227,16 @@ type Runner struct {
 	pendingFollowup map[string]bool
 	// paused marks a session whose last turn was suspended rather than stopped.
 	paused map[string]bool
+	// instructionCache keeps the last read of each instruction file per session, so
+	// a step that changes nothing costs one stat per candidate instead of a read
+	// of every one. A cache entry is keyed by scope and validated by path, size and
+	// modification time, which is the same version a filesystem reports.
+	instructionCache map[string]cachedInstruction
+	// stepTouches records the files this step's tools touched successfully, so the
+	// instruction chain can reach a subdirectory's AGENTS.md that the working
+	// directory alone would never name. DSH keeps the same set
+	// (agent-instructions: FILE_TOUCH_TOOL_NAMES) and consumes it once per step.
+	stepTouches map[string][]string
 	// pausePending marks a session that asked to suspend at its next checkpoint
 	// rather than immediately: a graceful shutdown waits for the tool it cannot
 	// interrupt and for the response it cannot un-read.
@@ -540,6 +550,8 @@ func (r *Runner) Close() {
 	r.cancels = map[string]context.CancelCauseFunc{}
 	maintenance := r.maintenanceCancels
 	r.maintenanceCancels = map[string]context.CancelCauseFunc{}
+	r.instructionCache = nil
+	r.stepTouches = nil
 	r.mu.Unlock()
 	for _, cancel := range pending {
 		cancel(errDisposed)

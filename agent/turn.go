@@ -507,6 +507,12 @@ func (r *Runner) runTool(ctx context.Context, sess *session.Session, turn, step 
 			"reason": outcome.Text,
 		}
 	}
+	// A successful file call tells the instruction snapshot which directories to
+	// probe: a session working at the repository root would otherwise never see a
+	// subdirectory's AGENTS.md, however much of that subdirectory it edits.
+	if !outcome.IsError {
+		r.noteTouchedFile(sess, call.block.Name, call.block.Arguments)
+	}
 	// The call this answers belongs to the envelope, not to the payload.
 	if _, err := sess.AppendWithSource(session.EventToolResult, data, []int64{call.seq}); err != nil {
 		r.logf("session %s: append tool result: %v", sess.ID(), err)

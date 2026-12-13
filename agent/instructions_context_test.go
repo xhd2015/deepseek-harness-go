@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -213,7 +214,7 @@ func TestInstructionChainOrdersBroadToSpecific(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = deep.Close() })
 	_ = opened
-	chain, err := runner.instructionChain(deep.Cwd())
+	chain, _, err := runner.instructionChain(deep.Cwd(), nil)
 	if err != nil {
 		t.Fatalf("chain: %v", err)
 	}
@@ -309,4 +310,184 @@ func TestSkillInvocationEmitsOneMessagePerGesture(t *testing.T) {
 	if !strings.Contains(messages[0].text, `<skill_content name="alpha">`) || !strings.Contains(messages[1].text, `<skill_content name="beta">`) {
 		t.Fatalf("bodies were mixed: %q / %q", messages[0].text, messages[1].text)
 	}
+}
+
+// TestInstructionTouchReachesASubdirectory is the behaviour DSH has and this
+// backend did not: a session working at the repository root learns a
+// subdirectory's AGENTS.md by touching a file under it, because the working
+// directory's own ancestors never name that directory.
+func TestInstructionTouchReachesASubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	writeInstructionFile(t, dir, "AGENTS.md", "# Root\n")
+	writeInstructionFile(t, dir, "external/dep/AGENTS.md", "# Dep rules\n")
+	runner, opened := newInstructionFixture(t, dir)
+	producer := instructionsInjector{runner: runner}
+
+	// The baseline carries the root file and nothing from the subdirectory.
+	baseline, ok, err := produceOnly(t, producer, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("baseline: ok=%v err=%v", ok, err)
+	}
+	if strings.Contains(baseline.text, "external/dep/AGENTS.md") {
+		t.Fatalf("the baseline already reached a subdirectory the cwd never names:\n%s", baseline.text)
+	}
+	appendInjectedOrFail(t, opened, baseline)
+
+	// A successful read under that subdirectory, then the next snapshot.
+	runner.noteTouchedFile(opened, "read", `{"file_path":"external/dep/x.go"}`)
+	touched, ok, err := produceOnly(t, producer, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("touch: ok=%v err=%v", ok, err)
+	}
+	for _, want := range []string{
+		"Additional instructions from: external/dep/AGENTS.md",
+		"These instructions apply to work under `external/dep`.",
+		"# Dep rules",
+	} {
+		if !strings.Contains(touched.text, want) {
+			t.Fatalf("touch message is missing %q:\n%s", want, touched.text)
+		}
+	}
+	appendInjectedOrFail(t, opened, touched)
+
+	// The touch is consumed once: the next step adds nothing.
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened}); ok {
+		t.Fatal("a consumed touch produced another message")
+	}
+
+	// The directory stays watched: editing the file it revealed is a change.
+	writeInstructionFile(t, dir, "external/dep/AGENTS.md", "# Dep rules v2\n")
+	changed, ok, err := produceOnly(t, producer, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("change: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(changed.text, "external/dep/AGENTS.md") || !strings.Contains(changed.text, "# Dep rules v2") {
+		t.Fatalf("change message =\n%s", changed.text)
+	}
+	appendInjectedOrFail(t, opened, changed)
+
+	// A touch outside the working directory expands nothing.
+	runner.noteTouchedFile(opened, "edit", `{"file_path":"../elsewhere/AGENTS.md"}`)
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened}); ok {
+		t.Fatal("a touch outside the cwd produced a message")
+	}
+	// A tool whose path does not mean "the model looked here" is ignored.
+	runner.noteTouchedFile(opened, "apply_patch", `{"file_path":"external/dep/y.go"}`)
+	if _, ok, _ := produceOnly(t, producer, injectInput{sess: opened}); ok {
+		t.Fatal("apply_patch expanded the instruction chain")
+	}
+}
+
+// TestInstructionDuplicatesRenderOnce: AGENTS.md and CLAUDE.md holding the same
+// text are one message, and so are the two user-global roots when one copies the
+// other. DSH dedupes per candidate group for the same reason.
+func TestInstructionDuplicatesRenderOnce(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	writeInstructionFile(t, dir, "AGENTS.md", "# Same rules\n")
+	writeInstructionFile(t, dir, "CLAUDE.md", "# Same rules\n")
+	// The two user-global roots hold a copy of each other.
+	runner, opened := newInstructionFixture(t, dir)
+	writeInstructionFile(t, runner.cfg.DSHHome, "AGENTS.md", "# Global rules\n")
+	agentsHome := filepath.Join(dir, "agents-home")
+	t.Setenv("DSH_AGENTS_HOME", agentsHome)
+	writeInstructionFile(t, agentsHome, "AGENTS.md", "# Global rules\n")
+
+	message, ok, err := produceOnly(t, instructionsInjector{runner: runner}, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("baseline: ok=%v err=%v", ok, err)
+	}
+	if count := strings.Count(message.text, "# Same rules"); count != 1 {
+		t.Fatalf("the duplicated project file rendered %d times:\n%s", count, message.text)
+	}
+	if count := strings.Count(message.text, "# Global rules"); count != 1 {
+		t.Fatalf("the duplicated user-global file rendered %d times:\n%s", count, message.text)
+	}
+}
+
+// TestInstructionBudgetSaysItCut: a chain over the byte budget says so, and the
+// truncation lands on a rune boundary instead of splitting a character.
+func TestInstructionBudgetSaysItCut(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	// One file over the whole budget, written in multi-byte runes so a byte slice
+	// would land mid-character.
+	body := strings.Repeat("规", instructionMaxBytes)
+	writeInstructionFile(t, dir, "AGENTS.md", body)
+	runner, opened := newInstructionFixture(t, dir)
+
+	message, ok, err := produceOnly(t, instructionsInjector{runner: runner}, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("baseline: ok=%v err=%v", ok, err)
+	}
+	if !strings.HasPrefix(message.text, "<system-reminder>\n"+instructionsCompactIntro) {
+		t.Fatalf("the budget cut was not announced:\n%.120s", message.text)
+	}
+	if !utf8.ValidString(message.text) {
+		t.Fatal("truncation split a character")
+	}
+	if len(message.text) > instructionMaxBytes+len(instructionsCompactIntro)+64 {
+		t.Fatalf("the message is %d bytes, well over the %d budget", len(message.text), instructionMaxBytes)
+	}
+}
+
+// TestInstructionCacheSkipsUnchangedReads: the second snapshot of an unchanged
+// tree does not read the files again, and a changed file is read and reported.
+func TestInstructionCacheSkipsUnchangedReads(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	writeInstructionFile(t, dir, "AGENTS.md", "# One\n")
+	runner, opened := newInstructionFixture(t, dir)
+	producer := instructionsInjector{runner: runner}
+	baseline, ok, _ := produceOnly(t, producer, injectInput{sess: opened})
+	if !ok {
+		t.Fatal("no baseline")
+	}
+	appendInjectedOrFail(t, opened, baseline)
+
+	cached, hit := runner.cachedInstructionFile(filepath.Join(dir, "AGENTS.md"), ".\x00AGENTS.md", fileSizeOf(t, filepath.Join(dir, "AGENTS.md")), modTimeOf(t, filepath.Join(dir, "AGENTS.md")))
+	if !hit || cached.digest == "" {
+		t.Fatalf("the first read was not cached: %+v %v", cached, hit)
+	}
+
+	// A changed file invalidates its entry, so the delta still sees the change.
+	writeInstructionFile(t, dir, "AGENTS.md", "# Two\n")
+	if _, hit := runner.cachedInstructionFile(filepath.Join(dir, "AGENTS.md"), ".\x00AGENTS.md", fileSizeOf(t, filepath.Join(dir, "AGENTS.md")), modTimeOf(t, filepath.Join(dir, "AGENTS.md"))); hit {
+		t.Fatal("a changed file was served from the cache")
+	}
+	changed, ok, err := produceOnly(t, producer, injectInput{sess: opened})
+	if err != nil || !ok {
+		t.Fatalf("change: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(changed.text, "# Two") {
+		t.Fatalf("the changed file was not re-read:\n%s", changed.text)
+	}
+}
+
+// fileSizeOf and modTimeOf are the version a cache entry is validated against.
+func fileSizeOf(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+func modTimeOf(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.ModTime().UnixNano()
 }

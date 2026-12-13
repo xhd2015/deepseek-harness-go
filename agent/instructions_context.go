@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -49,6 +50,11 @@ const (
 		"No workspace instructions are currently active."
 	instructionsAdditionalGuidance = "Use them as guidance when relevant; more specific instructions take precedence. " +
 		"They do not override system, developer, or direct user instructions."
+	// instructionsCompactIntro replaces the baseline intro when the byte budget
+	// forced a file out or cut one short. DSH says the same thing in the same
+	// place: a model reading a truncated AGENTS.md otherwise believes the file
+	// ended there.
+	instructionsCompactIntro = "Workspace instructions were omitted or truncated to fit the configured byte budget."
 )
 
 // instructionChange is one transition a durable message records.
@@ -66,10 +72,10 @@ type instructionFile struct {
 	displayPath string
 	absolute    string
 	// scope is the per-candidate key: directory plus file name.
-	scope string
-	content   string
-	digest    string
-	trimmed   string
+	scope      string
+	content    string
+	digest     string
+	trimmed    string
 	userGlobal bool
 }
 
@@ -87,11 +93,13 @@ func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 	if cwd == "" {
 		return nil, nil
 	}
-	chain, err := runner.instructionChain(cwd)
+	state := instructionStateOf(in.sess)
+	// The extra directories are what makes a subdirectory's AGENTS.md reachable:
+	// the working directory's own ancestors never name one.
+	chain, bounded, err := runner.instructionChain(cwd, runner.instructionExtraDirectories(in.sess, state))
 	if err != nil {
 		return nil, err
 	}
-	state := instructionStateOf(in.sess)
 	identity := instructionBaselineIdentity(runner.cfg.DSHHome, cwd)
 	baseline := newestOnSurfaceWhere(in.sess, instructionsKind, func(source map[string]any) bool {
 		flag, _ := source["baseline"].(bool)
@@ -102,7 +110,7 @@ func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 	// instructions the model can no longer read.
 	baselineVisible := baseline.found && baseline.onSurface
 	if !baselineVisible || state.baselineIdentity != identity {
-		message, ok, err := runner.instructionBaseline(chain, state, identity)
+		message, ok, err := runner.instructionBaseline(chain, bounded, state, identity)
 		return one(message, ok), err
 	}
 	message, ok, err := runner.instructionDelta(chain, state)
@@ -164,7 +172,7 @@ func instructionStateOf(sess *session.Session) instructionState {
 }
 
 // instructionBaseline renders the complete chain.
-func (r *Runner) instructionBaseline(chain []instructionFile, state instructionState, identity string) (injected, bool, error) {
+func (r *Runner) instructionBaseline(chain []instructionFile, bounded bool, state instructionState, identity string) (injected, bool, error) {
 	if len(chain) == 0 && !state.baseline {
 		return injected{}, false, nil
 	}
@@ -194,6 +202,11 @@ func (r *Runner) instructionBaseline(chain []instructionFile, state instructionS
 		} else {
 			intro = instructionsReplacementIntro
 		}
+	}
+	if bounded {
+		// The budget decided what the model gets; saying so is the difference
+		// between "the file ends here" and "the file was cut".
+		intro = instructionsCompactIntro
 	}
 	text := renderInstructionFrame(intro, chain, baselineSection)
 	source := map[string]any{
@@ -307,11 +320,11 @@ func directoryScopeOf(displayPath string) string {
 // resumed baseline is validated against.
 func instructionBaselineIdentity(dshHome, cwd string) string {
 	identity := map[string]any{
-		"projectRoot":                   "",
-		"projectRootMarkers":            []string{".git"},
-		"maxBytes":                      instructionMaxBytes,
-		"maxSourceBytes":                instructionMaxSourceBytes,
-		"instructionFileCandidates":     []string{"AGENTS.md", "CLAUDE.md"},
+		"projectRoot":                    "",
+		"projectRootMarkers":             []string{".git"},
+		"maxBytes":                       instructionMaxBytes,
+		"maxSourceBytes":                 instructionMaxSourceBytes,
+		"instructionFileCandidates":      []string{"AGENTS.md", "CLAUDE.md"},
 		"localInstructionFileCandidates": []string{"AGENTS.local.md", "CLAUDE.local.md"},
 	}
 	if root := findInstructionProjectRoot(cwd); root != "" {
@@ -348,7 +361,13 @@ func findInstructionProjectRoot(cwd string) string {
 }
 
 // instructionChain loads the applicable files, broad to specific.
-func (r *Runner) instructionChain(cwd string) ([]instructionFile, error) {
+//
+// extraDirs are absolute directories to probe besides the working directory's own
+// ancestors: the scopes the model already holds and the directories this step's
+// tools touched. Without them a subdirectory's AGENTS.md is invisible to a session
+// whose working directory is the repository root, which is the difference this
+// list exists to close.
+func (r *Runner) instructionChain(cwd string, extraDirs []string) ([]instructionFile, bool, error) {
 	chain := make([]instructionFile, 0, 8)
 	dshHome := r.cfg.DSHHome
 	if dshHome == "" {
@@ -383,16 +402,40 @@ func (r *Runner) instructionChain(cwd string) ([]instructionFile, error) {
 	if root == "" {
 		root = filepath.Clean(cwd)
 	}
-	directories := make([]string, 0, 8)
+	directories := make([]string, 0, 8+len(extraDirs))
 	for directory := filepath.Clean(cwd); ; directory = filepath.Dir(directory) {
 		directories = append(directories, directory)
 		if directory == root || filepath.Dir(directory) == directory {
 			break
 		}
 	}
-	// Reverse: broad to specific.
+	// Reverse: broad to specific, then the extra directories DSH appends after the
+	// working directory's own chain.
+	ordered := make([]string, 0, len(directories)+len(extraDirs))
+	seen := make(map[string]bool, len(directories)+len(extraDirs))
 	for index := len(directories) - 1; index >= 0; index-- {
 		directory := directories[index]
+		if seen[directory] {
+			continue
+		}
+		seen[directory] = true
+		ordered = append(ordered, directory)
+	}
+	for _, directory := range extraDirs {
+		directory = filepath.Clean(directory)
+		if directory == "" || seen[directory] {
+			continue
+		}
+		// A directory outside the project root has no project-relative display
+		// path, and DSH never probes one.
+		relative, err := filepath.Rel(root, directory)
+		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			continue
+		}
+		seen[directory] = true
+		ordered = append(ordered, directory)
+	}
+	for _, directory := range ordered {
 		relative, err := filepath.Rel(root, directory)
 		if err != nil {
 			continue
@@ -412,33 +455,56 @@ func (r *Runner) instructionChain(cwd string) ([]instructionFile, error) {
 	}
 	chain = append(chain, userGlobal...)
 	chain = append(chain, project...)
-	return boundInstructionChain(chain), nil
+	// A file whose content repeats an earlier candidate in its group renders once:
+	// AGENTS.md and CLAUDE.md are often the same text, and the two user-global
+	// roots frequently hold a copy of each other. DSH drops the later candidate for
+	// the same reason (files.ts: dedupInstructionFilesByCandidateGroup).
+	boundedChain, cut := boundInstructionChain(dedupeInstructionChain(chain))
+	return boundedChain, cut, nil
 }
 
-// loadInstructionFile reads one candidate, skipping missing and oversized files.
-func (r *Runner) loadInstructionFile(absolute, displayPath, scope string, userGlobal bool) (instructionFile, bool) {
-	info, err := os.Stat(absolute)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > instructionMaxSourceBytes {
-		return instructionFile{}, false
+// dedupeInstructionChain drops later candidates whose trimmed content repeats an
+// earlier one in the same group.
+//
+// The group is the directory for a project file and one group for the whole
+// user-global chain, which is DSH's rule: the two user-global roots are one
+// source with two spellings, so identical content there is one message.
+func dedupeInstructionChain(chain []instructionFile) []instructionFile {
+	if len(chain) < 2 {
+		return chain
 	}
-	content, err := os.ReadFile(absolute)
-	if err != nil {
-		return instructionFile{}, false
+	seen := make(map[string]map[string]bool, 4)
+	kept := make([]instructionFile, 0, len(chain))
+	for _, file := range chain {
+		group := instructionCandidateGroup(file)
+		if group == "" {
+			kept = append(kept, file)
+			continue
+		}
+		contents := seen[group]
+		if contents == nil {
+			contents = map[string]bool{}
+			seen[group] = contents
+		}
+		if contents[file.trimmed] {
+			continue
+		}
+		contents[file.trimmed] = true
+		kept = append(kept, file)
 	}
-	text := strings.TrimRight(string(content), "\n")
-	if strings.TrimSpace(text) == "" {
-		return instructionFile{}, false
+	return kept
+}
+
+// instructionCandidateGroup names the group one candidate is deduplicated within.
+func instructionCandidateGroup(file instructionFile) string {
+	if file.userGlobal {
+		return "user-global"
 	}
-	sum := sha1.Sum(content)
-	return instructionFile{
-		displayPath: displayPath,
-		absolute:    absolute,
-		scope:       scope,
-		content:     text,
-		digest:      hex.EncodeToString(sum[:]),
-		trimmed:     strings.TrimSpace(text),
-		userGlobal:  userGlobal,
-	}, true
+	directory, _, found := strings.Cut(file.scope, instructionScopeSeparator)
+	if !found {
+		return ""
+	}
+	return directory
 }
 
 // abbreviateHome renders a directory the way the model should read it.
@@ -451,12 +517,13 @@ func abbreviateHome(directory string) string {
 
 // boundInstructionChain keeps the most specific files under the byte budget,
 // dropping whole broader files first and truncating the last one that remains.
-func boundInstructionChain(chain []instructionFile) []instructionFile {
+func boundInstructionChain(chain []instructionFile) ([]instructionFile, bool) {
 	if len(chain) == 0 {
-		return chain
+		return chain, false
 	}
 	kept := make([]instructionFile, 0, len(chain))
 	total := 0
+	bounded := false
 	for index := len(chain) - 1; index >= 0; index-- {
 		file := chain[index]
 		added := len(baselineSection(file)) + 2
@@ -465,6 +532,7 @@ func boundInstructionChain(chain []instructionFile) []instructionFile {
 			total += added
 			continue
 		}
+		bounded = true
 		if len(kept) == 0 {
 			// The most specific file alone is over budget: truncate it so the
 			// model still sees the start of the guidance it was given.
@@ -478,10 +546,11 @@ func boundInstructionChain(chain []instructionFile) []instructionFile {
 	for left, right := 0, len(kept)-1; left < right; left, right = left+1, right-1 {
 		kept[left], kept[right] = kept[right], kept[left]
 	}
-	return kept
+	return kept, bounded
 }
 
-// truncateInstruction cuts a file's text to fit.
+// truncateInstruction cuts a file's text to fit, on a rune boundary: a byte slice
+// through a multi-byte character would put invalid UTF-8 in the prompt.
 func truncateInstruction(content string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
@@ -489,5 +558,249 @@ func truncateInstruction(content string, maxBytes int) string {
 	if len(content) <= maxBytes {
 		return content
 	}
-	return content[:maxBytes]
+	cut := content[:maxBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		_, size := utf8.DecodeLastRuneInString(cut)
+		if size <= 0 {
+			size = 1
+		}
+		cut = cut[:len(cut)-size]
+	}
+	return cut
+}
+
+// cachedInstruction is one instruction file as it was last read, with the version
+// that read saw. A candidate whose stat matches is reused without opening it.
+type cachedInstruction struct {
+	file     instructionFile
+	size     int64
+	modified int64
+}
+
+// instructionCacheLimit bounds the cache. A chain is a handful of files per
+// directory; anything beyond this is a session that walked a very deep tree.
+const instructionCacheLimit = 256
+
+// loadInstructionFile reads one candidate, skipping missing and oversized files.
+//
+// The read is cached per session and validated by size and modification time: an
+// unchanged chain then costs one stat per candidate per step instead of a read of
+// every file. A file that changed is read again, and its new digest is what the
+// delta compares.
+func (r *Runner) loadInstructionFile(absolute, displayPath, scope string, userGlobal bool) (instructionFile, bool) {
+	info, err := os.Stat(absolute)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > instructionMaxSourceBytes {
+		r.forgetInstructionFile(absolute)
+		return instructionFile{}, false
+	}
+	size, modified := info.Size(), info.ModTime().UnixNano()
+	if cached, ok := r.cachedInstructionFile(absolute, scope, size, modified); ok {
+		return cached, true
+	}
+	content, err := os.ReadFile(absolute)
+	if err != nil {
+		return instructionFile{}, false
+	}
+	text := strings.TrimRight(string(content), "\n")
+	if strings.TrimSpace(text) == "" {
+		return instructionFile{}, false
+	}
+	sum := sha1.Sum(content)
+	file := instructionFile{
+		displayPath: displayPath,
+		absolute:    absolute,
+		scope:       scope,
+		content:     text,
+		digest:      hex.EncodeToString(sum[:]),
+		trimmed:     strings.TrimSpace(text),
+		userGlobal:  userGlobal,
+	}
+	r.rememberInstructionFile(cachedInstruction{file: file, size: size, modified: modified})
+	return file, true
+}
+
+// cachedInstructionFile answers one candidate from the cache when the file it
+// describes is still the file on disk.
+//
+// The scope is compared as well as the path: the same file reached through two
+// project roots has the same absolute path and a different model-facing one, and
+// serving one project's spelling to the other would rewrite the heading.
+func (r *Runner) cachedInstructionFile(absolute, scope string, size, modified int64) (instructionFile, bool) {
+	if r == nil || absolute == "" {
+		return instructionFile{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cached, ok := r.instructionCache[absolute]
+	if !ok || cached.file.scope != scope || cached.size != size || cached.modified != modified {
+		return instructionFile{}, false
+	}
+	return cached.file, true
+}
+
+// rememberInstructionFile records one read for the next step.
+func (r *Runner) rememberInstructionFile(cached cachedInstruction) {
+	if r == nil || cached.file.absolute == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.instructionCache == nil {
+		r.instructionCache = map[string]cachedInstruction{}
+	}
+	if len(r.instructionCache) >= instructionCacheLimit {
+		// A cache is an optimisation and must never decide what the model is told,
+		// so outgrowing the bound simply means starting over.
+		r.instructionCache = map[string]cachedInstruction{}
+	}
+	r.instructionCache[cached.file.absolute] = cached
+}
+
+// forgetInstructionFile drops one candidate's cache entry, so a file that became
+// unreadable is not resurrected from a stale read.
+func (r *Runner) forgetInstructionFile(absolute string) {
+	if r == nil || absolute == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.instructionCache, absolute)
+	r.mu.Unlock()
+}
+
+// instructionTouchTools are the calls whose success means "the model looked at
+// this path". DSH's set is exactly these three; apply_patch is deliberately not
+// among them, because its own paths are not a file_path argument.
+var instructionTouchTools = map[string]bool{"read": true, "write": true, "edit": true}
+
+// instructionTouchLimit bounds one session's unconsumed touches.
+const instructionTouchLimit = 64
+
+// noteTouch records one successfully touched path for the session's next
+// instruction snapshot.
+func (r *Runner) noteTouch(sessionID, path string) {
+	path = strings.TrimSpace(path)
+	if r == nil || sessionID == "" || path == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.stepTouches == nil {
+		r.stepTouches = map[string][]string{}
+	}
+	touches := append(r.stepTouches[sessionID], path)
+	// One step cannot name more distinct places than this and stay readable; the
+	// bound also keeps a session whose producer never runs from growing the set
+	// for the life of the process.
+	if len(touches) > instructionTouchLimit {
+		touches = touches[len(touches)-instructionTouchLimit:]
+	}
+	r.stepTouches[sessionID] = touches
+	r.mu.Unlock()
+}
+
+// takeStepTouches returns this step's touches and forgets them: a path is
+// evidence about the step that touched it, not a standing fact.
+func (r *Runner) takeStepTouches(sessionID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	touches := r.stepTouches[sessionID]
+	delete(r.stepTouches, sessionID)
+	return touches
+}
+
+// instructionExtraDirectories is what the chain probes beyond the working
+// directory's own ancestors:
+//
+//   - the directories of scopes the model already holds, so a nested file that
+//     was injected once keeps being watched for changes;
+//   - for every file this step's tools touched inside the working directory, the
+//     directories between the working directory and that file.
+//
+// Both are absolute and ordered as DSH orders them: visible scopes first, then
+// the touched paths in the order they were touched.
+func (r *Runner) instructionExtraDirectories(sess *session.Session, state instructionState) []string {
+	if sess == nil {
+		return nil
+	}
+	root := instructionProjectRoot(sess.Cwd())
+	extra := make([]string, 0, len(state.files)+len(r.stepTouches[sess.ID()]))
+	for _, scope := range state.order {
+		directory := instructionScopeDirectory(scope)
+		if directory == "" || root == "" {
+			continue
+		}
+		extra = append(extra, filepath.Join(root, directory))
+	}
+	for _, touch := range r.takeStepTouches(sess.ID()) {
+		if !filepath.IsAbs(touch) {
+			touch = filepath.Join(sess.Cwd(), touch)
+		}
+		extra = append(extra, instructionTouchedDirectories(sess.Cwd(), filepath.Dir(touch))...)
+	}
+	return extra
+}
+
+// instructionTouchedDirectories lists the directories between the working
+// directory and one touched directory, most specific last, excluding the working
+// directory itself. A path outside the working directory contributes nothing:
+// DSH expands only touches under the cwd.
+func instructionTouchedDirectories(cwd, target string) []string {
+	cwd = filepath.Clean(cwd)
+	target = filepath.Clean(target)
+	relative, err := filepath.Rel(cwd, target)
+	if err != nil || relative == "." || strings.HasPrefix(relative, "..") || filepath.IsAbs(relative) {
+		return nil
+	}
+	directories := make([]string, 0, 4)
+	for directory := target; directory != cwd; directory = filepath.Dir(directory) {
+		directories = append(directories, directory)
+		if parent := filepath.Dir(directory); parent == directory {
+			break
+		}
+	}
+	// Reverse to broad-to-specific, matching the rest of the chain.
+	for left, right := 0, len(directories)-1; left < right; left, right = left+1, right-1 {
+		directories[left], directories[right] = directories[right], directories[left]
+	}
+	return directories
+}
+
+// instructionScopeDirectory reads the directory part of a scope key, or "" for
+// the root's own files.
+func instructionScopeDirectory(scope string) string {
+	directory, _, found := strings.Cut(scope, instructionScopeSeparator)
+	if !found || directory == "." {
+		return ""
+	}
+	return directory
+}
+
+// instructionProjectRoot is the root the chain is displayed and bounded against.
+func instructionProjectRoot(cwd string) string {
+	root := findInstructionProjectRoot(cwd)
+	if root == "" {
+		return filepath.Clean(cwd)
+	}
+	return root
+}
+
+// noteTouchedFile records the path one successful call named, when the tool is
+// one whose path means "the model looked here".
+func (r *Runner) noteTouchedFile(sess *session.Session, name, arguments string) {
+	if sess == nil || !instructionTouchTools[name] {
+		return
+	}
+	var args struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return
+	}
+	if strings.TrimSpace(args.FilePath) == "" {
+		return
+	}
+	path := args.FilePath
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(sess.Cwd(), path)
+	}
+	r.noteTouch(sess.ID(), path)
 }

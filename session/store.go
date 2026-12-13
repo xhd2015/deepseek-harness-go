@@ -68,9 +68,21 @@ func NewStoreWithConfig(cfg Config) (*Store, error) {
 	return &Store{root: abs, compression: compression, open: map[string]*Session{}}, nil
 }
 
-// detectCompression inspects an existing root. An empty or absent root uses the
-// default; a root whose sessions already use one encoding keeps it so the two
-// never mix.
+// detectCompression inspects an existing root and answers the encoding a session
+// created now should use.
+//
+// It counts every artifact and picks the majority. It used to return the first
+// artifact it met, which made a new session's encoding depend on directory-name
+// order: the same home answered "jsonl" or "zstd" depending on whether the one
+// zstd project sorted before the jsonl ones, so a home could drift to a second
+// encoding on its own after a directory was renamed. A count has no such
+// dependency, and for a home that is genuinely one encoding it answers that
+// encoding, which is the case that matters.
+//
+// A home holding a minority encoding is not an error: every read path decodes an
+// artifact by its own encoding, so those sessions keep working and keep their
+// format. Only sessions created from now on follow this answer. The minority is
+// reported on stderr, because it is the one thing an operator can act on.
 func detectCompression(root string) (Compression, error) {
 	projects, err := os.ReadDir(root)
 	if err != nil {
@@ -79,6 +91,7 @@ func detectCompression(root string) (Compression, error) {
 		}
 		return "", fmt.Errorf("session: list root: %w", err)
 	}
+	var zstd, plain int
 	for _, project := range projects {
 		if !project.IsDir() {
 			continue
@@ -97,13 +110,44 @@ func detectCompression(root string) (Compression, error) {
 				continue
 			}
 			for _, entry := range entries {
+				// Count every generation, not one per session: an interrupted
+				// re-encode leaves both, and the artifact that will be read is
+				// the highest generation, so generations are what the count is
+				// about.
 				if _, compression, ok := ParseGenerationName(entry.Name()); ok {
-					return compression, nil
+					if compression == CompressionZstd {
+						zstd++
+					} else {
+						plain++
+					}
 				}
 			}
 		}
 	}
-	return CompressionZstd, nil
+	switch {
+	case zstd == 0 && plain == 0:
+		// An empty root has no history to keep.
+		return CompressionZstd, nil
+	case zstd > plain:
+		warnMinorityEncoding(root, plain, "jsonl", zstd, "zstd")
+		return CompressionZstd, nil
+	default:
+		warnMinorityEncoding(root, zstd, "zstd", plain, "jsonl")
+		return CompressionNone, nil
+	}
+}
+
+// warnMinorityEncoding reports artifacts whose encoding differs from the one new
+// sessions will use. It is a warning and not a refusal: those sessions are
+// readable and keep their own format.
+func warnMinorityEncoding(root string, minority int, minorityName string, majority int, majorityName string) {
+	if minority == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr,
+		"warning: %s holds %d %s and %d %s artifacts; new sessions will be written as %s, "+
+			"and the existing %s logs keep their own encoding\n",
+		root, minority, minorityName, majority, majorityName, majorityName, minorityName)
 }
 
 // Root returns the absolute sessions root.
@@ -351,10 +395,6 @@ func (s *Store) openSession(id string, writable bool) (*Session, error) {
 			artifact.path, storedID, normalized)
 	}
 	header.ID = normalized
-	if artifact.compression != s.compression {
-		return nil, fmt.Errorf("session: %s uses the %s encoding but this root writes %s",
-			artifact.path, artifact.compression, s.compression)
-	}
 
 	var (
 		file    *os.File

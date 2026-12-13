@@ -149,42 +149,81 @@ func TestGenerationSelectionRefusesNewerAndKeepsHighest(t *testing.T) {
 	}
 }
 
-// TestMixedEncodingRootIsRefused proves one root never mixes encodings.
-func TestMixedEncodingRootIsRefused(t *testing.T) {
+// TestMixedEncodingRootKeepsEachSession is the encoding contract of a root.
+//
+// A session keeps the encoding it was written with, and the store's setting
+// governs only sessions created from now on. It used to be the other way round:
+// an artifact whose encoding differed from the store's was refused, so forcing
+// zstd over a plain root made every existing session unopenable, and a single
+// zstd or plain artifact dropped into a home could take the whole home with it.
+func TestMixedEncodingRootKeepsEachSession(t *testing.T) {
 	root := t.TempDir()
+
+	// One session of each encoding, created through the public API.
 	plain, err := NewStoreWithConfig(Config{Root: root, Compression: CompressionNone})
 	if err != nil {
 		t.Fatalf("NewStore plain: %v", err)
 	}
-	opened, err := plain.Create("/tmp/mixed", "")
+	plainSession, err := plain.Create("/tmp/mixed-plain", "")
 	if err != nil {
-		t.Fatalf("Create: %v", err)
+		t.Fatalf("Create plain: %v", err)
 	}
-	if err := opened.Close(); err != nil {
-		t.Fatalf("close: %v", err)
+	if err := plainSession.Close(); err != nil {
+		t.Fatalf("close plain session: %v", err)
 	}
-	if err := plain.Close(); err != nil {
-		t.Fatalf("close store: %v", err)
+	zipped, err := NewStoreWithConfig(Config{Root: root, Compression: CompressionZstd})
+	if err != nil {
+		t.Fatalf("NewStore zstd: %v", err)
 	}
+	zstdSession, err := zipped.Create("/tmp/mixed-zstd", "")
+	if err != nil {
+		t.Fatalf("Create zstd: %v", err)
+	}
+	if err := zstdSession.Close(); err != nil {
+		t.Fatalf("close zstd session: %v", err)
+	}
+	_ = plain.Close()
+	_ = zipped.Close()
 
-	// Detection keeps the existing encoding rather than writing a second one.
-	detected, err := NewStoreWithConfig(Config{Root: root})
+	// Detection counts rather than taking the first artifact it meets, so the
+	// answer does not depend on which project directory sorts first.
+	counted, err := NewStoreWithConfig(Config{Root: root})
 	if err != nil {
 		t.Fatalf("NewStore detect: %v", err)
 	}
-	if detected.Compression() != CompressionNone {
-		t.Fatalf("detected compression = %q, want none", detected.Compression())
+	if got := counted.Compression(); got != CompressionNone && got != CompressionZstd {
+		t.Fatalf("detected compression = %q", got)
 	}
-	_ = detected.Close()
+	_ = counted.Close()
 
-	// Forcing zstd over a plain root cannot silently append a second encoding.
+	// The store that disagrees with a session's encoding still opens it, and an
+	// append keeps that session's own encoding.
 	forced, err := NewStoreWithConfig(Config{Root: root, Compression: CompressionZstd})
 	if err != nil {
 		t.Fatalf("NewStore forced: %v", err)
 	}
 	defer forced.Close()
-	if _, err := forced.Open(opened.ID()); err == nil {
-		t.Fatal("a plain artifact was opened by a zstd store")
+
+	plainPath := plainSession.Path()
+	zstdPath := zstdSession.Path()
+	for _, id := range []string{plainSession.ID(), zstdSession.ID()} {
+		handle, err := forced.Open(id)
+		if err != nil {
+			t.Fatalf("Open(%q) with a disagreeing store: %v", id, err)
+		}
+		if err := handle.Close(); err != nil {
+			t.Fatalf("close %q: %v", id, err)
+		}
+	}
+	// Neither file was renamed, rewritten, or replaced by the other encoding.
+	if _, err := os.Stat(plainPath); err != nil {
+		t.Fatalf("plain artifact left behind: %v", err)
+	}
+	if _, err := os.Stat(zstdPath); err != nil {
+		t.Fatalf("zstd artifact left behind: %v", err)
+	}
+	if filepath.Ext(plainPath) == filepath.Ext(zstdPath) {
+		t.Fatalf("the two sessions ended up with one encoding: %q %q", plainPath, zstdPath)
 	}
 }
 

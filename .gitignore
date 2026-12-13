@@ -13,6 +13,8 @@
 
 .DS_Store
 *.test
+.build*
+.tmp*
 /external
 
 # Per-checkout frontend source. Committed as .deepseek-harness.example.json;

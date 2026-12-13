@@ -1687,6 +1687,29 @@ func openAIToolContent(message Message) []any {
 	return parts
 }
 
+// openAIToolText is a tool result's content as the chat wire requires it: one
+// string, never content parts.
+//
+// An empty result still needs something to say, because a `role: tool` entry
+// with "" is a shape some providers reject and because the images that accompany
+// it are referenced by the message added after the round. The wordings are the
+// ones DSH's own OpenAI adapter uses, so a session replayed through either
+// implementation sends the same text.
+func openAIToolText(message Message) string {
+	if strings.TrimSpace(message.Content) != "" {
+		return message.Content
+	}
+	if len(message.Images) > 0 {
+		return openAIToolImageOnlyPlaceholder
+	}
+	return openAIToolEmptyPlaceholder
+}
+
+const (
+	openAIToolImageOnlyPlaceholder = "(see attached image)"
+	openAIToolEmptyPlaceholder     = "(no tool output)"
+)
+
 func anthropicToolContent(message Message) any {
 	if len(message.Images) == 0 {
 		return message.Content
@@ -1721,16 +1744,47 @@ func responsesToolContent(message Message) []any {
 
 func openAIMessages(messages []Message) []any {
 	out := make([]any, 0, len(messages))
-	for _, message := range messages {
+	for index := 0; index < len(messages); index++ {
+		message := messages[index]
 		switch message.Role {
 		case "tool":
-			entry := map[string]any{"role": "tool", "tool_call_id": message.ToolCallID}
-			if len(message.Images) > 0 {
-				entry["content"] = openAIToolContent(message)
-			} else {
-				entry["content"] = message.Content
+			// A tool result's content is a plain string on this wire, and a round
+			// of consecutive results is one block: a provider validates the shape
+			// of every `role: tool` entry, so an array here fails the whole
+			// request. Sending one used to be possible -- a tool result carrying
+			// an image was encoded as content parts -- and the upstream refused
+			// it with "messages.N.tool.content.str ... Input should be a valid
+			// string", which reads as a malformed request anywhere but at that
+			// field.
+			var images []Image
+			for {
+				out = append(out, map[string]any{
+					"role": "tool", "tool_call_id": message.ToolCallID,
+					"content": openAIToolText(message),
+				})
+				images = append(images, message.Images...)
+				if index+1 >= len(messages) || messages[index+1].Role != "tool" {
+					break
+				}
+				index++
+				message = messages[index]
 			}
-			out = append(out, entry)
+			// The images ride a user message after the round, the way pi-ai (DSH's
+			// own OpenAI adapter) does it. They cannot ride the tool entry, and
+			// dropping them would make the model blind to a screenshot a tool
+			// returned.
+			if len(images) > 0 {
+				parts := make([]any, 0, len(images)+1)
+				parts = append(parts, map[string]any{
+					"type": "text", "text": "Attached image(s) from tool result:",
+				})
+				for _, image := range images {
+					parts = append(parts, map[string]any{
+						"type": "image_url", "image_url": map[string]any{"url": imageDataURL(image)},
+					})
+				}
+				out = append(out, map[string]any{"role": "user", "content": parts})
+			}
 		case "assistant":
 			entry := map[string]any{"role": "assistant"}
 			var text strings.Builder
@@ -1771,10 +1825,13 @@ func openAIMessages(messages []Message) []any {
 				role = "system"
 			}
 			if len(message.Images) > 0 {
-				// A user turn with images is sent as content parts, the same shape
-				// tool results use. Emitting only the text here is what made a
-				// prompt image invisible to the model even though the history
-				// carried it.
+				// A user turn with images is sent as content parts. Emitting only
+				// the text here is what made a prompt image invisible to the model
+				// even though the history carried it.
+				//
+				// Tool results do NOT use this shape: their content is a string on
+				// this wire, and a tool that returned an image gets a user message
+				// of parts after the round (see the "tool" case above).
 				out = append(out, map[string]any{"role": role, "content": openAIToolContent(message)})
 				continue
 			}

@@ -13,7 +13,7 @@ import (
 // the next call the way a model would.
 func digestOf(t *testing.T, output string) string {
 	t.Helper()
-	match := regexp.MustCompile(`<file_digest>(fd1_[A-Za-z0-9_-]+)</file_digest>`).FindStringSubmatch(output)
+	match := regexp.MustCompile(`<file_digest[^>]*>(fd1_[A-Za-z0-9_-]+)</file_digest>`).FindStringSubmatch(output)
 	if match == nil {
 		return ""
 	}
@@ -240,6 +240,28 @@ func TestReadDirectoryPagination(t *testing.T) {
 	output, isError = callTool(t, executor, inv, "read", map[string]any{"file_path": "many", "offset": 203})
 	if isError || !strings.Contains(output, "f202.txt") || strings.Contains(output, "f200.txt") {
 		t.Fatalf("paged listing = %q, %v", output, isError)
+	}
+}
+
+// TestDigestIsOfferedToEdit: the value a read returns says what to do with it.
+// An optional field explained only in prose is a field a model never passes.
+func TestDigestIsOfferedToEdit(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	inv := ToolInvocation{SessionID: "digest-hint"}
+	writeTestFile(t, filepath.Join(root, "hint.txt"), "content\n")
+
+	output, isError := callTool(t, executor, inv, "read", map[string]any{"file_path": "hint.txt"})
+	if isError {
+		t.Fatalf("read failed: %s", output)
+	}
+	if !strings.Contains(output, `<file_digest hint="pass to edit">fd1_`) {
+		t.Fatalf("read did not offer its digest to edit: %q", output)
+	}
+	edited, isError := callTool(t, executor, inv, "edit", map[string]any{
+		"file_path": "hint.txt", "old_string": "content", "new_string": "changed",
+	})
+	if isError || !strings.Contains(edited, `<file_digest hint="pass to edit">fd1_`) {
+		t.Fatalf("edit did not hand back a digest for the next edit: %q, %v", edited, isError)
 	}
 }
 

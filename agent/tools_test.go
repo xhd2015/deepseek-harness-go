@@ -85,7 +85,7 @@ func TestReadEnvelopeAndPagination(t *testing.T) {
 	if digest == "" {
 		t.Fatal("read returned no digest for a regular file")
 	}
-	want := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<file_digest>%s</file_digest>\n<content>\n2: two\n3: three\n\n(Showing lines 2-3 of 4. Use offset=4 to continue.)\n</content>",
+	want := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n<file_digest hint=\"pass to edit\">%s</file_digest>\n<content>\n2: two\n3: three\n\n(Showing lines 2-3 of 4. Use offset=4 to continue.)\n</content>",
 		filepath.ToSlash(filepath.Join(root, "notes.txt")), digest)
 	if output != want {
 		t.Fatalf("read output:\n%s\nwant:\n%s", output, want)
@@ -170,7 +170,7 @@ func TestWriteRequiresObservationAndReportsOperation(t *testing.T) {
 	unobserved := filepath.Join(root, "existing.txt")
 	writeTestFile(t, unobserved, "old")
 	output, isError = callTool(t, executor, inv, "write", map[string]any{"file_path": "existing.txt", "content": "new"})
-	if isError || !strings.Contains(output, "Updated file") || !strings.Contains(output, "<file_digest>") {
+	if isError || !strings.Contains(output, "Updated file") || !strings.Contains(output, "<file_digest") {
 		t.Fatalf("unread overwrite = %q, %v; want a success carrying the digest", output, isError)
 	}
 

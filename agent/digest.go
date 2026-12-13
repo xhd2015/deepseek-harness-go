@@ -153,15 +153,23 @@ func digestVerdict(supplied, actual string, size int64) (warning, status string)
 	return digestWarningMismatched, digestStatusMismatched
 }
 
+// fileDigestTag renders a digest the way the model meets it. The hint is the
+// point: an optional field whose purpose is only described in prose is a field a
+// model does not pass, and a digest nobody passes can never report a change.
+func fileDigestTag(digest string) string {
+	if digest == "" {
+		return ""
+	}
+	return fmt.Sprintf("<file_digest hint=\"pass to edit\">%s</file_digest>\n", digest)
+}
+
 // mutationDocument frames a mutation's answer the way a read frames one:
 // path, type, digest, content, then the warning when there is one. Carrying the
 // new digest back is what lets the next edit skip a read.
 func mutationDocument(target, summary, digest, warning string) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "<path>%s</path>\n<type>file</type>\n", target)
-	if digest != "" {
-		fmt.Fprintf(&out, "<file_digest>%s</file_digest>\n", digest)
-	}
+	out.WriteString(fileDigestTag(digest))
 	fmt.Fprintf(&out, "<content>\n%s\n</content>", summary)
 	if warning != "" {
 		fmt.Fprintf(&out, "\n<warning>%s</warning>", warning)

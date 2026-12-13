@@ -10,6 +10,13 @@ import (
 	"unicode/utf8"
 )
 
+// editGuidance is DSH's sentence, verbatim. It carries the read-first habit this
+// backend no longer enforces; the digest itself is taught once, in the read
+// section, and then offered in the result it belongs to (`hint="pass to edit"`).
+// Repeating it in all three sections cost 499 characters and taught the same
+// thing three times.
+const editGuidance = "Read a file before editing it unless you just created or edited it in this session."
+
 func (e *ToolExecutor) edit(ctx context.Context, inv ToolInvocation, args map[string]any) ToolOutcome {
 	filePath, ok := stringArg(args, "file_path")
 	if !ok || strings.TrimSpace(filePath) == "" {

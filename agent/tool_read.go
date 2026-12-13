@@ -104,10 +104,7 @@ func (e *ToolExecutor) read(ctx context.Context, inv ToolInvocation, args map[st
 	if digest == "" {
 		body.WriteString("\n(" + fileDigestOmittedText(info.Size()) + ")")
 	}
-	header := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n", filepath.ToSlash(target))
-	if digest != "" {
-		header += fmt.Sprintf("<file_digest>%s</file_digest>\n", digest)
-	}
+	header := fmt.Sprintf("<path>%s</path>\n<type>file</type>\n", filepath.ToSlash(target)) + fileDigestTag(digest)
 	return header + fmt.Sprintf("<content>\n%s\n</content>", body.String()), false
 }
 

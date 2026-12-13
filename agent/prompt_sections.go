@@ -29,6 +29,7 @@ const (
 	orderToolPwsh          = 1010
 	orderToolRead          = 1100
 	orderToolWrite         = 1200
+	orderToolEdit          = 1300
 	orderToolApplyPatch    = 1350
 	orderToolJobs          = 1600
 	orderToolWebSearch     = 2000
@@ -65,12 +66,17 @@ func (r *Runner) promptSectionsFor(sess *session.Session) []promptSection {
 		promptSection{
 			Name:  "tool-read",
 			Order: orderToolRead,
-			Text:  "Reads may target any accessible path.",
+			Text:  "Reads may target any accessible path; a file's file_digest goes back to edit or apply_patch.",
 		},
 		promptSection{
 			Name:  "tool-write",
 			Order: orderToolWrite,
 			Text:  "Under workspace-write, file modifications must stay inside the session workspace.",
+		},
+		promptSection{
+			Name:  "tool-edit",
+			Order: orderToolEdit,
+			Text:  editGuidance,
 		},
 		promptSection{
 			Name:  "tool-apply-patch",

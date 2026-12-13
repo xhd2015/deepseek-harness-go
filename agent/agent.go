@@ -142,7 +142,7 @@ type Config struct {
 	// QuestionTimeout is the timed schema's default foreground window. Zero keeps
 	// DSH's 120 seconds.
 	QuestionTimeout time.Duration
-	Logf                 func(format string, args ...any)
+	Logf            func(format string, args ...any)
 }
 
 // maxOverflowRetries bounds the context-overflow recovery DSH also defaults to 1.
@@ -227,6 +227,10 @@ type Runner struct {
 	pendingFollowup map[string]bool
 	// paused marks a session whose last turn was suspended rather than stopped.
 	paused map[string]bool
+	// pausePending marks a session that asked to suspend at its next checkpoint
+	// rather than immediately: a graceful shutdown waits for the tool it cannot
+	// interrupt and for the response it cannot un-read.
+	pausePending map[string]bool
 	// maintenance marks a session whose agent is busy with work that opens no turn.
 	maintenance        map[string]bool
 	maintenanceCancels map[string]context.CancelCauseFunc

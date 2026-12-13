@@ -29,6 +29,7 @@ const (
 // Error codes reported by this backend.
 const (
 	CodeBadRequest    = "gateway/bad-request"
+	CodeShuttingDown  = "server/shutting-down"
 	CodeInternal      = "gateway/internal"
 	CodeUnimplemented = "unimplemented"
 	CodeNotFound      = "session/not-found"
@@ -73,7 +74,12 @@ type Config struct {
 	// Workspaces holds the directories the client groups Sessions by. A nil
 	// registry gets a fresh in-memory one seeded with DefaultCwd.
 	Workspaces *workspace.Registry
-	Logf       func(format string, args ...any)
+	// Draining reports whether a graceful shutdown has begun. While it is true the
+	// server refuses to create sessions: a new one would be suspended seconds
+	// after it opened, and a restart polling for "everything stopped" would never
+	// see the set settle.
+	Draining func() bool
+	Logf     func(format string, args ...any)
 }
 
 // Service serves mux streams for the web client.
@@ -503,4 +509,10 @@ func pageOf(request pageRequest, events []session.Event) session.Page {
 	options := request.pageRequest()
 	options.ThroughSeq = through
 	return session.PageEvents(events, options)
+}
+
+// draining reports whether new sessions are refused, and is false when no hook
+// is installed: a host that cannot shut down gracefully never drains.
+func (s *Service) draining() bool {
+	return s != nil && s.cfg.Draining != nil && s.cfg.Draining()
 }

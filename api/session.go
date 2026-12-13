@@ -60,6 +60,9 @@ type createRequest struct {
 
 // create answers session/create.
 func (s *Service) create(args json.RawMessage) (any, error) {
+	if s.draining() {
+		return nil, fail(CodeShuttingDown, "server is shutting down; no new sessions until it restarts")
+	}
 	var request createRequest
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())

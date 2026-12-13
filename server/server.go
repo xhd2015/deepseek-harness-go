@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/api"
@@ -74,6 +75,19 @@ type Config struct {
 	// MaxFileBytes bounds one media response on FilePath. Zero uses
 	// DefaultMaxFileBytes, which matches the Harness image limit.
 	MaxFileBytes int64
+	// Shutdown begins a graceful shutdown; nil means this host has none, and the
+	// route answers 501 instead of pretending. It returns once the sequence has
+	// started -- the caller reads the rest off the stream.
+	Shutdown func(reason string)
+	// ShutdownEvents names the file that shutdown sequence is written to, or ""
+	// when this host records none.
+	ShutdownEvents func() string
+	// StartupEvents names the file this process's boot is written to, or "" when
+	// this host records none. It observes; it never triggers the boot work.
+	StartupEvents func() string
+	// OnListening is called once the listener is bound, with the address clients
+	// can reach. A host uses it to report that the server is answering.
+	OnListening func(addr string)
 	// Logf receives diagnostics; nil discards them.
 	Logf func(format string, args ...any)
 }
@@ -86,6 +100,10 @@ type Server struct {
 	http    *http.Server
 
 	addr string
+	// done is closed by Shutdown, which is how a graceful drain ends the serve
+	// loop without a second context for the caller to own.
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 // New builds a server.
@@ -96,7 +114,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = DefaultAddr
 	}
-	s := &Server{cfg: cfg}
+	s := &Server{cfg: cfg, done: make(chan struct{})}
 	if cfg.ProxyTo != "" {
 		target, err := url.Parse(cfg.ProxyTo)
 		if err != nil {
@@ -127,6 +145,25 @@ func (s *Server) Handler() http.Handler { return s.handler }
 // Addr returns the bound listener address, once serving.
 func (s *Server) Addr() string { return s.addr }
 
+// RequestShutdown asks the host to shut down gracefully, the way the route does.
+// A caller out of process has the route; this exists for the process's own
+// signal handling, which must take the same path rather than a second one.
+func (s *Server) RequestShutdown(reason string) {
+	if s == nil || s.cfg.Shutdown == nil {
+		return
+	}
+	s.cfg.Shutdown(reason)
+}
+
+// Shutdown ends the serve loop: the listener closes and the process is free to
+// exit. It is the last step of a graceful drain, and it is idempotent.
+func (s *Server) Shutdown() {
+	if s == nil || s.done == nil {
+		return
+	}
+	s.stopOnce.Do(func() { close(s.done) })
+}
+
 // Serve listens until the context is cancelled.
 func (s *Server) Serve(ctx context.Context) error {
 	listener, err := net.Listen("tcp", s.cfg.Addr)
@@ -135,6 +172,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	s.addr = listener.Addr().String()
 	s.logf("listening on http://%s/", s.addr)
+	if s.cfg.OnListening != nil {
+		s.cfg.OnListening(s.addr)
+	}
 	if s.cfg.ListenRecord && s.cfg.ListenRecordDir != "" {
 		record := ListenRecord{PID: os.Getpid(), Origin: "http://" + s.addr, Token: s.cfg.Token}
 		path, err := writeListenRecord(s.cfg.ListenRecordDir, record)
@@ -167,6 +207,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+	case <-s.done:
 	case <-stopped:
 		return nil
 	}
@@ -187,6 +228,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	// The lifecycle routes are checked before the generic /api/ POST case, which
+	// would otherwise read them as Remote calls and answer a JSON failure to a
+	// caller that asked for an event stream.
+	case r.URL.Path == ShutdownPath && r.Method == http.MethodPost:
+		s.serveShutdown(w, r)
+	case r.URL.Path == ShutdownPath:
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	case r.URL.Path == StartupEventsPath && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		s.serveStartupEvents(w, r)
+	case r.URL.Path == StartupEventsPath:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	// Only a POST to /api/<method> is a Remote call. Everything else under
 	// /api/ is a static or Host-provided route: the SharedWorker bundle, the
 	// export and present routes, and file uploads are all GETs, and proxying

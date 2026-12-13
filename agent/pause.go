@@ -41,6 +41,11 @@ var (
 	errPaused     = &cancelCause{kind: "hook", reason: pauseReason}
 	errUserCancel = &cancelCause{kind: "user"}
 	errDisposed   = &cancelCause{kind: "disposed"}
+	// errShutdown is the cause a turn is given when a graceful shutdown ran out
+	// of grace. It is a different word from errDisposed on purpose: "the process
+	// is going away and this turn could not stop in time" is something a reader
+	// (and the restart that follows) can act on, while a disposal is a teardown.
+	errShutdown = &cancelCause{kind: "shutdown", reason: "timeout"}
 )
 
 // causeOf reads the cancel cause of a turn.
@@ -61,6 +66,13 @@ func haltedReason(ctx context.Context) map[string]any {
 	if cause == nil {
 		return abortedReason()
 	}
+	return haltReason(cause)
+}
+
+// haltReason renders one cause as the aborted turn/end payload every halting
+// path shares, so a pause, a cancel, a disposal and a shutdown are told apart by
+// their reason rather than by four spellings of the same event.
+func haltReason(cause *cancelCause) map[string]any {
 	reason := map[string]any{"kind": cause.kind}
 	if cause.reason != "" {
 		reason["reason"] = cause.reason
@@ -153,4 +165,90 @@ func (r *Runner) Running(sessionID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.cancels[sessionID]
 	return ok
+}
+
+// RequestPauseAtCheckpoint asks a running session to suspend at its next
+// checkpoint instead of now. It reports false when no turn is running, which is
+// the same answer Pause gives an idle agent: there is nothing to suspend.
+//
+// The distinction is the whole point of a graceful shutdown. Pause cuts a tool
+// mid-write and a response mid-read; this waits for the boundary where both are
+// complete, so the resumed turn continues from a history a reader would accept.
+func (r *Runner) RequestPauseAtCheckpoint(sessionID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, running := r.cancels[sessionID]; !running {
+		if r.maintenance[sessionID] {
+			// Maintenance opens no turn, so there is no checkpoint to reach; the
+			// caller treats it as not-running and lets it finish or time out.
+			return false
+		}
+		return false
+	}
+	if r.pausePending == nil {
+		r.pausePending = map[string]bool{}
+	}
+	r.pausePending[sessionID] = true
+	return true
+}
+
+// pauseAtCheckpoint consumes a pending request at a step boundary. The turn's
+// own cancel carries errPaused, so the cancellation that stops the enclosing
+// loop and the reason the log records are the same fact.
+func (r *Runner) pauseAtCheckpoint(sessionID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.pausePending[sessionID] {
+		return false
+	}
+	delete(r.pausePending, sessionID)
+	if r.paused == nil {
+		r.paused = map[string]bool{}
+	}
+	r.paused[sessionID] = true
+	if cancel, ok := r.cancels[sessionID]; ok {
+		cancel(errPaused)
+	}
+	return true
+}
+
+// TerminateForShutdown stops a turn that a graceful shutdown could not wait for.
+func (r *Runner) TerminateForShutdown(sessionID string) bool {
+	r.mu.Lock()
+	cancel, ok := r.cancels[sessionID]
+	delete(r.pausePending, sessionID)
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	cancel(errShutdown)
+	return true
+}
+
+// RunningSessions lists the sessions with a turn in flight, in the order the
+// runner knows them (map order; callers sort when the order is visible).
+func (r *Runner) RunningSessions() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := make([]string, 0, len(r.cancels))
+	for id := range r.cancels {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// RestoreSession continues a session a previous process paused. The paused flag
+// lives in this process's memory, so a resumed-from-disk session has to be named
+// paused first; without that Resume refuses the very session it exists for.
+func (r *Runner) RestoreSession(sessionID string, opened *session.Session) bool {
+	if opened == nil {
+		return false
+	}
+	r.mu.Lock()
+	if r.paused == nil {
+		r.paused = map[string]bool{}
+	}
+	r.paused[sessionID] = true
+	r.mu.Unlock()
+	return r.Resume(sessionID, opened)
 }

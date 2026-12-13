@@ -302,9 +302,20 @@ func serve(opts host.Options) {
 	}
 	defer cleanup()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := srv.Serve(ctx); err != nil {
+	// A signal asks for the same graceful shutdown the route asks for: sessions
+	// suspend at their next checkpoint, the record is written, and the process
+	// exits. The previous behaviour -- cancel the serve context -- aborted every
+	// running turn with a disposal, which is what made a restart look like a
+	// crash to every thread it touched.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		if _, ok := <-signals; ok {
+			srv.RequestShutdown("signal")
+		}
+	}()
+	if err := srv.Serve(context.Background()); err != nil {
 		fmt.Fprintf(os.Stderr, "dsh-go: %v\n", err)
 		os.Exit(1)
 	}

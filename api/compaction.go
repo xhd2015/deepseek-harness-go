@@ -130,6 +130,9 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 // which is the difference between "reset into a smaller session" and "clone the
 // whole thing". The source stays readable.
 func (s *Service) compactIntoNew(args json.RawMessage) (any, error) {
+	if s.draining() {
+		return nil, fail(CodeShuttingDown, "server is shutting down; no new sessions until it restarts")
+	}
 	var request struct {
 		SessionID string `json:"sessionId"`
 		Cwd       string `json:"cwd"`

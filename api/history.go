@@ -489,6 +489,9 @@ func (s *Service) edit(args json.RawMessage) (any, error) {
 // fork answers session/fork: the child inherits an exact source prefix, is
 // marked seeded, and closes any turn the cut left open.
 func (s *Service) fork(args json.RawMessage) (any, error) {
+	if s.draining() {
+		return nil, fail(CodeShuttingDown, "server is shutting down; no new sessions until it restarts")
+	}
 	var request struct {
 		SessionID      string `json:"sessionId"`
 		AtSeq          *int64 `json:"atSeq"`

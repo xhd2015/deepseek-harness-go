@@ -26,6 +26,9 @@ type encodedImage struct {
 
 // createWithInput answers session/createWithInput.
 func (s *Service) createWithInput(args json.RawMessage) (any, error) {
+	if s.draining() {
+		return nil, fail(CodeShuttingDown, "server is shutting down; no new sessions until it restarts")
+	}
 	// The wire shape is `{request: {...}}`, the same envelope as every other
 	// method. The create fields are read out of that object rather than embedded in
 	// a struct, because an embedded struct cannot also carry the outer `request`

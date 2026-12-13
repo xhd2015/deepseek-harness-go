@@ -324,6 +324,15 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// because the step was cancelled.
 		r.answerMissingToolResults(sess, turn, step, calls)
 		r.endStep(sess, turn, step)
+		// A graceful shutdown suspends the turn here, at the only point where
+		// nothing is in flight: every tool call has its result, the response is
+		// committed, and the step is closed. The history is sendable and the next
+		// resume continues from exactly this line -- which is what "paused" means
+		// in this codebase, so the durable record needs no new vocabulary.
+		if r.pauseAtCheckpoint(sess.ID()) {
+			r.endTurn(sess, turn, haltReason(errPaused))
+			return
+		}
 		// A prompt steered during this step joins the turn at this boundary: it
 		// becomes a user message the next request carries, without cancelling the
 		// turn that produced the tool results above.

@@ -28,6 +28,7 @@ import (
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/server"
 	"github.com/xhd2015/deepseek-harness-go/session"
+	"github.com/xhd2015/deepseek-harness-go/version"
 	"github.com/xhd2015/deepseek-harness-go/workspace"
 )
 
@@ -58,9 +59,9 @@ const (
 	// EnvQuestionTimeout is the timed schema's default window, in seconds. Empty keeps
 	// DSH's 120.
 	EnvQuestionTimeout = "DSH_GO_QUESTION_TIMEOUT"
-	EnvAssetsDir    = "DSH_GO_ASSETS_DIR"
-	EnvBaseURL      = "DEEPSEEK_BASE_URL"
-	EnvAPIKey       = "DEEPSEEK_API_KEY"
+	EnvAssetsDir       = "DSH_GO_ASSETS_DIR"
+	EnvBaseURL         = "DEEPSEEK_BASE_URL"
+	EnvAPIKey          = "DEEPSEEK_API_KEY"
 )
 
 // Options configures one dsh-go process.
@@ -102,6 +103,11 @@ type Options struct {
 	DefaultCwd string
 	// UserHome is the operating-system home directory.
 	UserHome string
+	// DrainTimeout bounds how long a graceful shutdown waits for sessions to reach
+	// a checkpoint. Zero uses three minutes. It is a host option rather than a
+	// flag on purpose: the route has one behaviour, and a test shortens the wait
+	// rather than a caller choosing a different shutdown.
+	DrainTimeout time.Duration
 	// QuestionMode selects the model-facing ask_user_question schema: "legacy" (the
 	// default, and DSH's) blocks until the page answers, "timed" waits a foreground
 	// window and then keeps the questions answerable through userQuestions/answer.
@@ -303,6 +309,14 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		return nil, nil, err
 	}
 	logf := opts.logf()
+	// The boot report starts before anything else it reports on: its first record
+	// describes this process, and the file it writes is truncated here so a reader
+	// never sees two boots interleaved.
+	reporter := newBootReporter(opts.DataDir, logf, map[string]any{
+		"version": version.Version,
+		"port":    opts.Port,
+		"dataDir": opts.DataDir,
+	})
 	catalog, clients, err := buildModelSurface(opts, logf)
 	if err != nil {
 		_ = store.Close()
@@ -434,7 +448,15 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		}
 		serviceRef.WithdrawQuestion(request, reply)
 	})
+	// The drain controller is built before the service so the API can refuse new
+	// sessions the moment a shutdown is asked for, and before the server exists so
+	// its stop hook can be filled in below.
+	drain := &drainController{
+		dataDir: opts.DataDir, runner: runner, store: store, logf: logf,
+		timeout: opts.drainTimeout(),
+	}
 	service := api.New(api.Config{
+		Draining:    drain.isDraining,
 		Store:       store,
 		Runner:      runner,
 		Catalog:     catalog,
@@ -480,6 +502,10 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		ListenRecord:    opts.ListenRecord,
 		ListenRecordDir: opts.DataDir,
 		PublishListenTo: opts.PublishListenTo,
+		Shutdown:        drain.begin,
+		ShutdownEvents:  drain.eventsPath,
+		StartupEvents:   reporter.path,
+		OnListening:     reporter.listeningOn,
 		Logf:            logf,
 	})
 	if err != nil {
@@ -500,6 +526,15 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		logf("frontend: %d responses", opts.Frontend.Responses())
 	}
 
+	drain.stop = srv.Shutdown
+	reporter.event("store", map[string]any{
+		"sessions": opts.SessionsRoot, "compression": string(store.Compression()),
+	})
+	// Restoring what the previous process paused is ordinary startup work, so it
+	// runs here whether or not anybody watches. It is a goroutine because a
+	// provider slow to answer must not delay the port.
+	go reporter.restoreFromHandoff(opts.DataDir, store, runner, drain.isDraining)
+
 	// Scheduled tasks deliver while the Host runs; the loop stops with the server.
 	loopCtx, stopLoop := context.WithCancel(context.Background())
 	go runScheduleLoop(loopCtx, runner, store, scheduleService, logf)
@@ -510,6 +545,7 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		}
 		runner.Close()
 		_ = store.Close()
+		reporter.log.Close()
 	}
 	return srv, cleanup, nil
 }
@@ -764,4 +800,12 @@ func timeContextConfig(patch *modelconfig.TimeContextPatch) agent.TimeContextCon
 		config.RefreshInterval = &interval
 	}
 	return config
+}
+
+// drainTimeout is the graceful-shutdown bound this host runs with.
+func (opts Options) drainTimeout() time.Duration {
+	if opts.DrainTimeout > 0 {
+		return opts.DrainTimeout
+	}
+	return defaultDrainTimeout
 }

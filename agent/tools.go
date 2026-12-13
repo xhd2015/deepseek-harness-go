@@ -82,7 +82,7 @@ type ToolExecutor struct {
 	// timed schema's default foreground window.
 	questionMode    QuestionMode
 	questionTimeout time.Duration
-	dshHome     string
+	dshHome         string
 	// pwshPath is the explicit PowerShell executable, when configured.
 	pwshPath string
 	// tempMu guards tempDirs, this executor's per-session private temp directories.
@@ -223,10 +223,15 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 				"properties": map[string]any{
 					"name": map[string]any{
 						"type":        "string",
-						"description": "The exact skill name from the available skills list.",
+						"description": "The skill's name from the available skills list. Required unless `optional_explicit_path` names the file.",
+					},
+					"optional_explicit_path": map[string]any{
+						"type":        "string",
+						"description": "A skill file to load by path, for a skill outside the session's skill directories. May start with `~/`. Must end with `.md`.",
 					},
 				},
-				"required": []string{"name"},
+				"required":             []any{},
+				"additionalProperties": false,
 			},
 		},
 		llm.ToolDef{

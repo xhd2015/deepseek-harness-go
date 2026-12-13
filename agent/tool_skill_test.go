@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -206,3 +207,152 @@ func namesOf(skills []SkillDefinition) []string {
 }
 
 var _ = context.Background
+
+// writeSkillAt writes one skill file at an explicit path and returns it.
+func writeSkillAt(t *testing.T, path, frontmatter, body string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	content := body
+	if frontmatter != "" {
+		content = "---\n" + frontmatter + "---\n\n" + body
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return path
+}
+
+// TestSkillLoadsByExplicitPath is the capability the catalog cannot offer: a skill
+// installed somewhere no skill root names.
+func TestSkillLoadsByExplicitPath(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	// The resolved path is what resolvePath reports on macOS, where /var is a link
+	// to /private/var.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "elsewhere", "SKILL.md")
+	writeSkillAt(t, outside, "name: remote-skill\ndescription: Lives outside.\n", "# Remote\n\nDo the thing.")
+
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "explicit"}, "skill", map[string]any{
+		"optional_explicit_path": outside,
+	})
+	if isError {
+		t.Fatalf("skill by path failed: %s", output)
+	}
+	for _, want := range []string{`<skill_content name="remote-skill">`, "Referenced files resolve against: " + filepath.Dir(outside), "Do the thing."} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output is missing %q:\n%s", want, output)
+		}
+	}
+	_ = root
+}
+
+// TestSkillExplicitPathExpandsHome: a skill under the person's home is named the
+// way they would write it.
+func TestSkillExplicitPathExpandsHome(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	writeSkillAt(t, filepath.Join(home, "skills", "home-skill", "SKILL.md"), "name: home-skill\n", "From home.")
+	executor, _ := newToolTestExecutor(t)
+
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "home-skill"}, "skill", map[string]any{
+		"optional_explicit_path": "~/skills/home-skill/SKILL.md",
+	})
+	if isError || !strings.Contains(output, "From home.") {
+		t.Fatalf("~/ path = %q, %v", output, isError)
+	}
+}
+
+// TestSkillExplicitPathRules covers the four ways a path is refused, so a caller
+// learns which one it hit.
+func TestSkillExplicitPathRules(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	writeSkillAt(t, filepath.Join(root, "notes.txt"), "", "not a skill")
+
+	cases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"not markdown", map[string]any{"optional_explicit_path": filepath.Join(root, "notes.txt")},
+			"optional_explicit_path must name a .md file"},
+		{"missing", map[string]any{"optional_explicit_path": "~/no/such/SKILL.md"},
+			`cannot read "~/no/such/SKILL.md": not found`},
+		{"neither argument", map[string]any{},
+			"name or optional_explicit_path is required"},
+		{"misspelled path", map[string]any{"explicit_path": "x.md"},
+			`unknown argument "explicit_path"; did you mean optional_explicit_path?`},
+	}
+	for _, testCase := range cases {
+		output, isError := callTool(t, executor, ToolInvocation{SessionID: "rules"}, "skill", testCase.args)
+		if !isError || !strings.Contains(output, testCase.want) {
+			t.Fatalf("%s = %q, %v; want %q", testCase.name, output, isError, testCase.want)
+		}
+	}
+}
+
+// TestSkillExplicitPathHonoursUserOnly keeps the frontmatter flag meaningful: a
+// skill a person reserved for themselves is not reachable through a path either.
+func TestSkillExplicitPathHonoursUserOnly(t *testing.T) {
+	executor, _ := newToolTestExecutor(t)
+	path := writeSkillAt(t, filepath.Join(t.TempDir(), "secret", "SKILL.md"),
+		"name: secret\ndisable-model-invocation: true\n", "body")
+
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "secret"}, "skill", map[string]any{
+		"optional_explicit_path": path,
+	})
+	if !isError || !strings.Contains(output, "not available for model invocation") {
+		t.Fatalf("user-only skill by path = %q, %v", output, isError)
+	}
+}
+
+// TestSkillExplicitPathRefusesAnOversizedBody: the body goes into the context, so
+// a file that would crowd out the work is refused rather than half-read.
+func TestSkillExplicitPathRefusesAnOversizedBody(t *testing.T) {
+	executor, _ := newToolTestExecutor(t)
+	big := strings.Repeat("x", skillExplicitMaxBytes+1)
+	path := writeSkillAt(t, filepath.Join(t.TempDir(), "big", "SKILL.md"), "name: big\n", big)
+
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "big"}, "skill", map[string]any{
+		"optional_explicit_path": path,
+	})
+	if !isError || !strings.Contains(output, "the limit for a skill file is") {
+		t.Fatalf("oversized skill = %q, %v", output, isError)
+	}
+}
+
+// TestSkillExplicitPathWinsOverAName: the file is the authority when both are
+// given, and the result says where it came from.
+func TestSkillExplicitPathWinsOverAName(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "brainstorm", "name: brainstorm\n", "catalog body")
+	skills, err := LoadSkills([]SkillRoot{{Path: root, Source: "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := NewToolExecutor(root)
+	executor.SetSkills(skills)
+	path := writeSkillAt(t, filepath.Join(t.TempDir(), "other", "SKILL.md"), "name: other-skill\n", "other body")
+
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "both"}, "skill", map[string]any{
+		"name": "brainstorm", "optional_explicit_path": path,
+	})
+	if isError || !strings.Contains(output, `name="other-skill"`) || !strings.Contains(output, "other body") {
+		t.Fatalf("both arguments = %q (error=%v)", output, isError)
+	}
+	outcome := executor.ExecuteOutcome(context.Background(), ToolInvocation{
+		SessionID: "both", Name: "skill",
+		Arguments: `{"name":"brainstorm","optional_explicit_path":` + strconv.Quote(path) + `}`,
+	})
+	meta, _ := outcome.Meta.(map[string]any)
+	if meta == nil || meta["source"] != "explicit" || meta["path"] == "" {
+		t.Fatalf("meta = %+v", outcome.Meta)
+	}
+}

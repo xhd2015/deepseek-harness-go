@@ -44,7 +44,49 @@ var outOfScopeToolNames = []string{
 // it here keeps the comparison honest -- any other added, removed or retyped
 // property still fails -- while recording that this difference is deliberate.
 var addedToolProperties = map[string][]string{
-	"edit": {"file_digest"},
+	"edit":  {"file_digest"},
+	"skill": {"optional_explicit_path"},
+}
+
+// optionalToolFields are fields the web preset requires and this backend makes
+// optional, per tool.
+//
+// The one entry is skill's name: this backend also accepts a file path for a skill
+// that lives outside the catalog, so neither argument alone is required. The
+// comparison drops these names from both sides and still fails on any other
+// difference in the required list.
+var optionalToolFields = map[string][]string{
+	"skill": {"name"},
+}
+
+// withoutRequired drops the named fields from a shape's required list, on both
+// sides of the comparison.
+func withoutRequired(shape string, fields []string) string {
+	if len(fields) == 0 {
+		return shape
+	}
+	const marker = " required="
+	index := strings.Index(shape, marker)
+	if index < 0 {
+		return shape
+	}
+	head, tail := shape[:index], shape[index+len(marker):]
+	if tail == "" {
+		return shape
+	}
+	kept := make([]string, 0, len(fields))
+	for _, name := range strings.Split(tail, ",") {
+		drop := false
+		for _, field := range fields {
+			if name == field {
+				drop = true
+			}
+		}
+		if !drop {
+			kept = append(kept, name)
+		}
+	}
+	return head + marker + strings.Join(kept, ",")
 }
 
 // withoutAddedProperties drops the deliberate additions from one shape, so the
@@ -124,8 +166,9 @@ func TestCoreToolSchemasMatchTheWebPreset(t *testing.T) {
 			t.Errorf("%s is a core tool but is not offered", name)
 			continue
 		}
-		gotShape := withoutAddedProperties(schemaShape(t, got), addedToolProperties[name])
-		if wantShape := schemaShape(t, string(want)); gotShape != wantShape {
+		gotShape := withoutRequired(withoutAddedProperties(schemaShape(t, got), addedToolProperties[name]), optionalToolFields[name])
+		wantShape := withoutRequired(schemaShape(t, string(want)), optionalToolFields[name])
+		if gotShape != wantShape {
 			t.Errorf("%s schema differs from the web preset\n got: %s\nwant: %s", name, gotShape, wantShape)
 		}
 	}

@@ -35,6 +35,39 @@ var outOfScopeToolNames = []string{
 	"subagent", "subagent_fork", "workflow",
 }
 
+// addedToolProperties are the model-facing fields this backend offers that the
+// web preset does not, per tool.
+//
+// The one entry is the file digest a read hands back and an edit carries forward:
+// DSH keeps its observed-state guard inside a plugin and has no field for it, so
+// this backend's edit takes one more optional argument (agent/digest.go). Naming
+// it here keeps the comparison honest -- any other added, removed or retyped
+// property still fails -- while recording that this difference is deliberate.
+var addedToolProperties = map[string][]string{
+	"edit": {"file_digest"},
+}
+
+// withoutAddedProperties drops the deliberate additions from one shape, so the
+// rest of the schema is still compared exactly.
+func withoutAddedProperties(shape string, added []string) string {
+	if len(added) == 0 {
+		return shape
+	}
+	kept := make([]string, 0, len(added))
+	for _, entry := range strings.Split(shape, " ") {
+		drop := false
+		for _, property := range added {
+			if strings.HasPrefix(entry, property+":") {
+				drop = true
+			}
+		}
+		if !drop {
+			kept = append(kept, entry)
+		}
+	}
+	return strings.Join(kept, " ")
+}
+
 // dshToolSchemas reads the web preset's schema list, keyed by tool name.
 func dshToolSchemas(t *testing.T) map[string]json.RawMessage {
 	t.Helper()
@@ -91,7 +124,8 @@ func TestCoreToolSchemasMatchTheWebPreset(t *testing.T) {
 			t.Errorf("%s is a core tool but is not offered", name)
 			continue
 		}
-		if gotShape, wantShape := schemaShape(t, got), schemaShape(t, string(want)); gotShape != wantShape {
+		gotShape := withoutAddedProperties(schemaShape(t, got), addedToolProperties[name])
+		if wantShape := schemaShape(t, string(want)); gotShape != wantShape {
 			t.Errorf("%s schema differs from the web preset\n got: %s\nwant: %s", name, gotShape, wantShape)
 		}
 	}

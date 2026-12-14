@@ -26,7 +26,7 @@ func TestEveryCommittedToolCallGetsAResult(t *testing.T) {
 	}
 	// Only the first one got a result before the step ended.
 	for _, call := range calls[:1] {
-		runner.runTool(context.Background(), opened, 1, 1, call)
+		runner.appendToolResult(opened, 1, 1, call, runner.executeTool(context.Background(), opened, call))
 	}
 	runner.answerMissingToolResults(opened, 1, 1, calls)
 

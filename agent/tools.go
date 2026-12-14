@@ -555,6 +555,24 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 	return outcome
 }
 
+// toolParallelLimit is DSH's DEFAULT_MAX_PARALLEL_TOOL_CALLS: how many
+// concurrency-safe calls of one step may overlap.
+const toolParallelLimit = 10
+
+// toolRunsConcurrently reports whether a call may overlap its neighbours.
+//
+// DSH declares exactly four tools concurrency-safe -- read, read-image, glob and
+// grep -- because each only reads. Everything else, every writer and bash
+// included, is a barrier: two overlapping writers would make the log's order a
+// lie about what happened.
+func toolRunsConcurrently(name string) bool {
+	switch name {
+	case "read", "read_image", "glob", "grep":
+		return true
+	}
+	return false
+}
+
 // toolTimeout reads one tool's declared budget, from the definitions once, so a
 // dispatch does not rebuild every schema to find one number.
 func (e *ToolExecutor) toolTimeout(name string) time.Duration {

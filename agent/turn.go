@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -317,9 +318,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.endTurn(sess, turn, map[string]any{"kind": "completed"})
 			return
 		}
-		for _, call := range calls {
-			r.runTool(ctx, sess, turn, step, call)
-		}
+		r.runToolCalls(ctx, sess, turn, step, calls)
 		// Every committed call must be answered, including one whose tool never ran
 		// because the step was cancelled.
 		r.answerMissingToolResults(sess, turn, step, calls)
@@ -463,27 +462,86 @@ func (r *Runner) appendToolCalls(sess *session.Session, turn, step int, blocks [
 	return calls, nil
 }
 
-func (r *Runner) runTool(ctx context.Context, sess *session.Session, turn, step int, call pendingCall) {
-	outcome := ToolOutcome{Text: "cancelled", IsError: true}
-	if ctx.Err() == nil {
-		outcome = r.tools.ExecuteOutcome(ctx, ToolInvocation{
-			SessionID:  sess.ID(),
-			SessionDir: sess.Dir(),
-			Cwd:        sess.Cwd(),
-			Name:       call.block.Name,
-			Arguments:  call.block.Arguments,
-			CallID:     call.block.ID,
-			RootCallID: call.block.ID,
-			Emit: func(eventType string, data any) error {
-				_, err := sess.Append(eventType, data)
-				return err
-			},
-			Notify: func(text string) {
-				r.notifyCompletion(sess, text)
-			},
-			Session: sess,
-		})
+// runToolCalls runs one step's calls and commits their results in the model's
+// order.
+//
+// A call whose tool declares itself concurrency-safe joins a group of neighbours
+// that all declare it; the group runs overlapped and its results commit in the
+// order the model wrote them, which is what DSH's batch scheduler does with a
+// rolling pool bounded by DEFAULT_MAX_PARALLEL_TOOL_CALLS. A call that must run
+// alone is a barrier: no group crosses it, so two writers never overlap.
+func (r *Runner) runToolCalls(ctx context.Context, sess *session.Session, turn, step int, calls []pendingCall) {
+	for next := 0; next < len(calls); {
+		if !toolRunsConcurrently(calls[next].block.Name) {
+			r.appendToolResult(sess, turn, step, calls[next], r.executeTool(ctx, sess, calls[next]))
+			next++
+			continue
+		}
+		limit := next
+		for limit < len(calls) && toolRunsConcurrently(calls[limit].block.Name) {
+			limit++
+		}
+		group := calls[next:limit]
+		for index, outcome := range r.executeOverlapping(ctx, sess, group) {
+			r.appendToolResult(sess, turn, step, group[index], outcome)
+		}
+		next = limit
 	}
+}
+
+// executeOverlapping runs one group of concurrency-safe calls, at most
+// toolParallelLimit at a time, and returns their outcomes in the group's order.
+func (r *Runner) executeOverlapping(ctx context.Context, sess *session.Session, calls []pendingCall) []ToolOutcome {
+	outcomes := make([]ToolOutcome, len(calls))
+	slots := make(chan struct{}, toolParallelLimit)
+	var wait sync.WaitGroup
+	for index, call := range calls {
+		wait.Add(1)
+		go func(index int, call pendingCall) {
+			defer wait.Done()
+			// A panic in one tool must not take the process with it: the turn's own
+			// recover only covers the goroutine that drives it.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					outcomes[index] = ToolOutcome{Text: fmt.Sprintf("tool %s panicked: %v", call.block.Name, recovered), IsError: true}
+				}
+			}()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			outcomes[index] = r.executeTool(ctx, sess, call)
+		}(index, call)
+	}
+	wait.Wait()
+	return outcomes
+}
+
+// executeTool runs one call without committing its result.
+func (r *Runner) executeTool(ctx context.Context, sess *session.Session, call pendingCall) ToolOutcome {
+	if ctx.Err() != nil {
+		return ToolOutcome{Text: "cancelled", IsError: true}
+	}
+	return r.tools.ExecuteOutcome(ctx, ToolInvocation{
+		SessionID:  sess.ID(),
+		SessionDir: sess.Dir(),
+		Cwd:        sess.Cwd(),
+		Name:       call.block.Name,
+		Arguments:  call.block.Arguments,
+		CallID:     call.block.ID,
+		RootCallID: call.block.ID,
+		Emit: func(eventType string, data any) error {
+			_, err := sess.Append(eventType, data)
+			return err
+		},
+		Notify: func(text string) {
+			r.notifyCompletion(sess, text)
+		},
+		Session: sess,
+	})
+}
+
+// appendToolResult commits one call's outcome as its tool/result event, in the
+// order the model wrote the calls.
+func (r *Runner) appendToolResult(sess *session.Session, turn, step int, call pendingCall, outcome ToolOutcome) {
 	content := toolResultContent(outcome, call.block.ID)
 	data := map[string]any{
 		"turn": turn,

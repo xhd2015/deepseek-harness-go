@@ -204,7 +204,16 @@ type Request struct {
 	// SessionID lets a proxy bill and route per conversation. It is attribution,
 	// not state: a provider that ignores it still answers correctly.
 	SessionID string
+	// Purpose classifies an auxiliary call, DSH's `GenerateOptions.purpose`. An
+	// ordinary conversation request leaves it empty; a compaction sets
+	// `PurposeCompaction` so the deployment can see, bill and rate-limit the call
+	// that is nobody's turn. It is model-hidden: adapters turn it into transport
+	// metadata, never into prompt text.
+	Purpose string
 }
+
+// PurposeCompaction marks the summarization call one compaction makes.
+const PurposeCompaction = "compaction"
 
 // Usage is token accounting for one completion.
 type Usage struct {

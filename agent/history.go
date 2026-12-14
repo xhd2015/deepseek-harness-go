@@ -54,7 +54,7 @@ type transcriptMessage struct {
 // edit changes what the agent reads without changing any message's identity.
 func (r *Runner) history(sess *session.Session) []llm.Message {
 	messages, _ := r.buildHistory(sess, session.SeqRange{})
-	return limitHistory(messages, r.cfg.HistoryLimit)
+	return messages
 }
 
 // buildHistory is history() without the output cap, optionally restricted to one
@@ -496,27 +496,4 @@ func restoreSignatures(message *llm.Message) {
 			message.Blocks[i].Signature = envelope.Blocks[i].Signature
 		}
 	}
-}
-
-// limitHistory keeps the system prompt plus a trailing window that starts on a
-// user message, so tool calls and their results never enter a request
-// unpaired.
-func limitHistory(messages []llm.Message, limit int) []llm.Message {
-	if limit <= 0 || len(messages) <= limit {
-		return messages
-	}
-	if limit == 1 {
-		return messages[:1]
-	}
-	cut := len(messages) - (limit - 1)
-	for cut < len(messages) && messages[cut].Role != "user" {
-		cut++
-	}
-	if cut >= len(messages) {
-		return messages[:1]
-	}
-	out := make([]llm.Message, 0, 1+len(messages)-cut)
-	out = append(out, messages[0])
-	out = append(out, messages[cut:]...)
-	return out
 }

@@ -260,3 +260,33 @@ func TestSummaryReplayCharsFollowsTheRouteWindow(t *testing.T) {
 		t.Fatalf("a 32k window may send at least half of itself: %d", small)
 	}
 }
+
+// TestHistorySendsTheWholeSurface pins the removed message cap.
+//
+// `Config.HistoryLimit` used to drop the oldest messages from every request, and it
+// dropped exactly the ones a compaction exists to keep: the ask and the constraints
+// it carried. The surface is the request now -- system head plus every surface node,
+// in order -- so the summarizer's prefix and the request cannot disagree about what
+// the conversation is.
+func TestHistorySendsTheWholeSurface(t *testing.T) {
+	store := newTestStore(t)
+	runner := New(Config{Store: store})
+	opened := newTestSession(t, store)
+	nodes := 0
+	for i := 0; i < 40; i++ {
+		if _, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+			"role": "user", "id": session.NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "message " + string(rune('a'+i%26))}},
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+		nodes++
+	}
+	messages := runner.history(opened)
+	if len(messages) != nodes+1 {
+		t.Fatalf("request carried %d messages, want the system head plus all %d surface nodes", len(messages), nodes)
+	}
+	if messages[0].Role != "system" {
+		t.Fatalf("first message role = %q, want the system head", messages[0].Role)
+	}
+}

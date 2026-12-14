@@ -79,9 +79,6 @@ type Config struct {
 	SandboxMode      string
 	ApprovalPolicy   string
 	SystemPrompt     string
-	// HistoryLimit caps how many transcript messages are sent back; zero keeps
-	// the whole transcript.
-	HistoryLimit int
 	// Compaction configures the pressure-driven compaction of long sessions. Nil
 	// leaves it off, which is what a caller that manages its own window wants.
 	Compaction *CompactionConfig

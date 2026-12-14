@@ -142,6 +142,9 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		Tools:     r.lastRequestTools(opened),
 		MaxTokens: compactionSummaryMaxTokens,
 		SessionID: opened.ID(),
+		// Nobody's turn: the deployment may bill and rate-limit this call apart from
+		// the conversation it summarizes.
+		Purpose: llm.PurposeCompaction,
 	}, func(llm.Chunk) error { return nil })
 	if err != nil {
 		return SummaryCall{}, err

@@ -46,6 +46,7 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 | 17 | Failure codes | `MALFORMED_RESPONSE`, `PI_AI_ERROR` | renamed (were `BAD_RESPONSE`, `PROVIDER`) | ✓ v0.1.60 |
 | 18 | Missing `finish_reason` | `compat.supportsFinishReason` → `TRANSPORT` | `llm.Config.SupportsFinishReason` from the catalog, per-route clients | ✓ v0.1.61 |
 | 19 | Retry policy | per-model `retryPolicy` | `modelconfig.Model.RetryPolicy` → `Route.RetryPolicy` → `streamWithRetry` | ✓ v0.1.62 |
+| 20 | Summarizer request identity | `purpose:'compaction'` on the call; the deepseek adapter adds `x-deepseek-harness-compact: 1` | `llm.Request.Purpose` → `x-deepseek-harness-compact: 1` on every protocol | ✓ v0.1.130 |
 
 ## Where row 11 used to be wrong
 
@@ -63,3 +64,20 @@ still does not fit is cut in the MIDDLE: the head (the ask and its constraints) 
 the newest messages survive, and the gap is stated in the replay. The call records
 `inputChars` and `inputTruncated` on `compaction/summary`, so "the summary omits the
 request" is answered by the log instead of by reading the summarizer.
+
+## Known differences that are deliberate
+
+Rows 21–23 are not gaps to close; each one is a place where dsh-go serves the same
+result a different way, or where the difference cannot be observed on a deployment
+that does not declare the feature.
+
+| # | Item | Why it is not implemented |
+|---|---|---|
+| 21 | `toolHistory` / `toolUpdate` / `projectToolUpdates` | A route that declares nothing (`tool_update` absent from the listing, which is every model the local proxy publishes) makes DSH's projection a no-op: developer messages are dropped and the full tool list is sent — exactly what dsh-go does by not having the feature. It becomes real work only when a catalog starts declaring `tool_update`. |
+| 22 | `deferLoading`, file-id uploads, `systemPromptUpdate`, `stop` / `temperature` | These have no counterpart in dsh-go's request shape at all; implementing them would be aligning fields, not behavior. |
+| 23 | Token estimate accuracy | `estimateTokens` uses DSH's own constant (4 chars/token plus the same per-block and per-role overhead), so a frame estimate that reads low against the provider's bill reads low on DSH too. Not a difference. |
+
+What is aligned today: the summarizer replays the request's own projection with the
+request's tools (row 11), so its prompt is a genuine prefix of the last request and a
+provider's warm cache answers it. Measured on one session, v0.1.128 → v0.1.129:
+`inputTokens 33,011 / cacheRead 0` → `inputTokens 160 / cacheRead 37,760`.

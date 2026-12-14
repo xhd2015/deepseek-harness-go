@@ -51,7 +51,7 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 	// One attempt per call. The retry loop belongs to the caller, which owns the
 	// session and can record why an attempt was repeated; a retry decided down here
 	// would be invisible in the log. See agent/retry.go for that loop.
-	if _, err := c.streamOnce(ctx, encoded, req.SessionID, deliver); err != nil {
+	if _, err := c.streamOnce(ctx, encoded, req.SessionID, req.Purpose, deliver); err != nil {
 		if ctx.Err() != nil {
 			return acc.completion(), ctx.Err()
 		}
@@ -64,7 +64,7 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 	return completion, nil
 }
 
-func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID string, emit func(Chunk) error) (bool, error) {
+func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID, purpose string, emit func(Chunk) error) (bool, error) {
 	path := "/chat/completions"
 	switch c.cfg.Protocol {
 	case ProtocolAnthropicMessages:
@@ -90,6 +90,12 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID strin
 	}
 	if c.cfg.Protocol == ProtocolAnthropicMessages {
 		request.Header.Set("anthropic-version", "2023-06-01")
+	}
+	// An auxiliary call names itself on the wire, the way DSH's deepseek adapter
+	// does (`x-deepseek-harness-compact`). It is metadata only: the prompt is
+	// untouched, so a provider or proxy that ignores it behaves exactly as before.
+	if purpose == PurposeCompaction {
+		request.Header.Set("x-deepseek-harness-compact", "1")
 	}
 	for key, value := range c.cfg.Headers {
 		request.Header.Set(key, value)

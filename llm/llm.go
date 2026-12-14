@@ -111,6 +111,11 @@ type ToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
+	// Timeout budgets one call, the way DSH's `ToolDefinition.timeoutMs` does:
+	// enforced by the executor, never sent to the model (its JSON tag keeps it out
+	// of the recorded request frame), and declared only by a tool that can be slow
+	// and honours its context. Zero means no deadline.
+	Timeout time.Duration `json:"-"`
 }
 
 // ToolCall is one model-requested tool invocation. Arguments is the raw JSON

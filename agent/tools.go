@@ -22,12 +22,17 @@ import (
 const (
 	toolOutputLimit = 256 * 1024
 
-	readLineLimit      = 2000
-	readMaxLineLength  = 2000
-	readMaxBytes       = 50 * 1024
-	globResultLimit    = 100
-	grepMatchLimit     = 250
-	grepMaxLineBytes   = 2000
+	readLineLimit     = 2000
+	readMaxLineLength = 2000
+	readMaxBytes      = 50 * 1024
+	globResultLimit   = 100
+	grepMatchLimit    = 250
+	grepMaxLineBytes  = 2000
+	// searchToolTimeout bounds glob and grep, DSH's SEARCH_TIMEOUT_MS. Both shell
+	// out to ripgrep over a caller-chosen root, and a root like a home directory
+	// with `--no-ignore --hidden --sort=modified` can take minutes: without a
+	// budget the batch waits forever and the turn with it.
+	searchToolTimeout  = 30 * time.Second
 	bashMaxOutputBytes = 64 * 1000
 	bashDefaultTimeout = 120 * time.Second
 	bashMaxTimeout     = 600 * time.Second
@@ -90,8 +95,12 @@ type ToolExecutor struct {
 	tempDirs map[string]string
 	enabled  bool
 	initErr  error
-	schedule *schedule.Service
-	jobs     *jobManager
+	// timeouts is the name→budget table built from the definitions, and the once
+	// that fills it.
+	timeoutsOnce sync.Once
+	timeouts     map[string]time.Duration
+	schedule     *schedule.Service
+	jobs         *jobManager
 	// skills is the catalog this executor can load by name. It is resolved once
 	// per executor so a load does not walk the directories again.
 	skills []SkillDefinition
@@ -360,6 +369,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 		llm.ToolDef{
 			Name:        "glob",
 			Description: "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to 100 paths in modification-time order; a larger result is sampled across top-level entries and reports where the complete list was saved.",
+			Timeout:     searchToolTimeout,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -465,6 +475,7 @@ func (e *ToolExecutor) Definitions() []llm.ToolDef {
 		llm.ToolDef{
 			Name:        "grep",
 			Description: "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches; a larger result reports where the complete match list was saved.",
+			Timeout:     searchToolTimeout,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -515,10 +526,62 @@ func (e *ToolExecutor) Execute(ctx context.Context, inv ToolInvocation) (string,
 }
 
 // ExecuteOutcome runs one tool call and returns its structured result.
+//
+// A tool that declares a budget gets a deadline around its dispatch, the way DSH
+// wraps `tools/execute` with its timeout policy: the derived context travels to
+// the tool's children (ripgrep, bash), so the process dies at the deadline and the
+// caller is told why instead of waiting forever. Tools that declare no budget --
+// everything except the two searches today -- dispatch untouched.
 func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) ToolOutcome {
 	if !e.Enabled() {
 		return ToolOutcome{Text: "tools are not enabled", IsError: true}
 	}
+	budget := e.toolTimeout(inv.Name)
+	if budget <= 0 {
+		return e.dispatch(ctx, inv)
+	}
+	deadlineCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	outcome := e.dispatch(deadlineCtx, inv)
+	if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
+		// The replacement is the result, whatever the tool managed to return: a
+		// partial listing reported as a success would read as a complete one.
+		return ToolOutcome{
+			Text:    fmt.Sprintf("Error: tool call timed out after %dms", budget.Milliseconds()),
+			IsError: true,
+			Meta:    map[string]any{"code": "TOOL_TIMEOUT", "timeoutMs": budget.Milliseconds()},
+		}
+	}
+	return outcome
+}
+
+// toolTimeout reads one tool's declared budget, from the definitions once, so a
+// dispatch does not rebuild every schema to find one number.
+func (e *ToolExecutor) toolTimeout(name string) time.Duration {
+	e.timeoutsOnce.Do(func() {
+		e.timeouts = map[string]time.Duration{}
+		for _, definition := range e.Definitions() {
+			if definition.Timeout > 0 {
+				e.timeouts[definition.Name] = definition.Timeout
+			}
+		}
+	})
+	return e.timeouts[name]
+}
+
+// setToolTimeout overrides one budget. A test shortens the wait rather than
+// sleeping through the real one.
+func (e *ToolExecutor) setToolTimeout(name string, budget time.Duration) {
+	e.timeoutsOnce.Do(func() {
+		if e.timeouts == nil {
+			e.timeouts = map[string]time.Duration{}
+		}
+	})
+	e.timeouts[name] = budget
+}
+
+// dispatch routes one call to its implementation.
+func (e *ToolExecutor) dispatch(ctx context.Context, inv ToolInvocation) ToolOutcome {
 	var args map[string]any
 	if strings.TrimSpace(inv.Arguments) != "" {
 		if err := json.Unmarshal([]byte(inv.Arguments), &args); err != nil {

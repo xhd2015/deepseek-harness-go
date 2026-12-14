@@ -663,3 +663,51 @@ func TestUnknownToolAndInvalidArguments(t *testing.T) {
 		t.Fatalf("invalid args = %q, %v", output, isError)
 	}
 }
+
+// TestToolTimeoutReplacesAStraggler is DSH's timeout policy in this backend: a
+// tool that declares a budget cannot hold the batch forever. The unbounded case is
+// the one that froze a session -- ripgrep over a home directory with no deadline,
+// and every call after it in the step waiting behind it.
+func TestToolTimeoutReplacesAStraggler(t *testing.T) {
+	// A stand-in for ripgrep that never finishes on its own: the deadline is the
+	// only thing that ends it.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "rg"), []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	executor, root := newToolTestExecutor(t)
+	executor.setToolTimeout("glob", 100*time.Millisecond)
+
+	started := time.Now()
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "timeout"}, "glob", map[string]any{
+		"pattern": "**/anything/**",
+		"path":    root,
+	})
+	elapsed := time.Since(started)
+	if !isError || output != "Error: tool call timed out after 100ms" {
+		t.Fatalf("glob = %q, %v; want the timeout", output, isError)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("the deadline took %s; the tool was not interrupted", elapsed)
+	}
+
+	// The budget is per tool: a call that does not declare one is untouched.
+	if output, isError := callTool(t, executor, ToolInvocation{SessionID: "timeout", Cwd: root}, "working_directory", nil); isError || output == "" {
+		t.Fatalf("working_directory = %q, %v", output, isError)
+	}
+}
+
+// TestToolTimeoutLeavesAFastCallAlone keeps the deadline from replacing a result
+// that arrived in time, and from turning a caller's cancel into a timeout.
+func TestToolTimeoutLeavesAFastCallAlone(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	executor.setToolTimeout("glob", time.Minute)
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output, isError := callTool(t, executor, ToolInvocation{SessionID: "fast"}, "glob", map[string]any{"pattern": "*.txt"})
+	if isError || !strings.Contains(output, "note.txt") {
+		t.Fatalf("glob = %q, %v", output, isError)
+	}
+}

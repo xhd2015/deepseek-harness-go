@@ -53,6 +53,24 @@ type transcriptMessage struct {
 // message/edit records are folded before the model sees the transcript, so an
 // edit changes what the agent reads without changing any message's identity.
 func (r *Runner) history(sess *session.Session) []llm.Message {
+	messages, _ := r.buildHistory(sess, session.SeqRange{})
+	return limitHistory(messages, r.cfg.HistoryLimit)
+}
+
+// buildHistory is history() without the output cap, optionally restricted to one
+// seq span, and it reports where each message came from.
+//
+// A summarization call has to replay exactly what the request sent — the same
+// per-event projection, the same edits, the same signatures — or its prompt stops
+// being a prefix of the conversation and the provider's cache misses every time.
+// Writing a second projection for it is how dsh-go once dropped tool calls,
+// images and message edits from every checkpoint, so both callers share this one:
+// `history()` adds the cap, the summarizer adds the instruction.
+//
+// A zero span means the whole surface. The sources are the surface seqs the
+// request is derived from, in order, with -1 standing for the system head; they
+// are what lets a caller select a prefix without guessing at message counts.
+func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]llm.Message, []int64) {
 	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(sess)}}
 	offloaded := offloadedImageIndexes(sess)
 	sources := []int64{-1}
@@ -61,6 +79,9 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 	// the history the compaction exists to remove, which is why a session could
 	// "compact successfully" and still exceed the window on the next request.
 	for _, event := range sess.Surface() {
+		if span.End > 0 && (event.Seq < span.Start || event.Seq > span.End) {
+			continue
+		}
 		switch event.Type {
 		case session.EventCompactionSummary:
 			// The replacement text stands in for the span it shadowed. Without this
@@ -171,7 +192,7 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 	}
 	messages = applyMessageEdits(messages, sources, sess.Events())
 	messages, _ = r.bindThinkingToPrefix(sess, messages)
-	return limitHistory(messages, r.cfg.HistoryLimit)
+	return messages, sources
 }
 
 // applyMessageEdits applies every committed message/edit record. A target that

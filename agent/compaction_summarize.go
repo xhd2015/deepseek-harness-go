@@ -120,8 +120,8 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		return SummaryCall{}, err
 	}
 	_ = selection
-	replayed, truncated, replayedChars := spanReplay(opened.Events(), span, int64(route.ContextWindow))
-	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(opened)}}
+	replayed, truncated, replayedChars := r.spanReplay(opened, span, int64(route.ContextWindow))
+	messages := make([]llm.Message, 0, len(replayed)+1)
 	messages = append(messages, replayed...)
 	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
 	// A replay bigger than the old fixed cap is a request that prefill takes much
@@ -137,8 +137,11 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		Model:           route.Model,
 		ReasoningEffort: route.ReasoningEffort,
 		Messages:        messages,
-		MaxTokens:       compactionSummaryMaxTokens,
-		SessionID:       opened.ID(),
+		// The request's own schema, so this call is a prefix of the last one and the
+		// provider's cache can answer most of it.
+		Tools:     r.lastRequestTools(opened),
+		MaxTokens: compactionSummaryMaxTokens,
+		SessionID: opened.ID(),
 	}, func(llm.Chunk) error { return nil })
 	if err != nil {
 		return SummaryCall{}, err
@@ -215,22 +218,31 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 
 // spanReplay is the conversation prefix one summarization call replays.
 //
-// The whole span goes in whenever the routed window can hold it, which is what
-// DSH does (compaction-basic/src/region.ts: buildSummarizationInput replays every
-// shadowed node) and what keeps the request that started the work inside the
-// summary. Only a span too large for the route is cut, and then it is cut in the
-// MIDDLE: the head holds the ask and its constraints, the newest messages continue
-// into the retained tail, and the gap is stated in the replay so the model does
-// not read a hole as continuity.
-func spanReplay(events []session.Event, span session.SeqRange, window int64) (replayed []llm.Message, truncated bool, chars int) {
-	all := spanMessages(events, span)
+// It is the request's own projection (`buildHistory`) restricted to the span, not
+// a second rendering of the same events: the prefix has to be byte-identical to
+// what the last routed request sent, or the provider's warm cache is never
+// reused. DSH builds its summarization input exactly this way
+// (compaction-basic/src/region.ts: `buildSummarizationInput` replays every
+// shadowed node through the request's own `deriveEventMessage`).
+//
+// The whole span goes in whenever the routed window can hold it. Only a span too
+// large for the route is cut, and then it is cut in the MIDDLE: the head holds the
+// ask and its constraints, the newest messages continue into the retained tail,
+// and the gap is stated in the replay so the model does not read a hole as
+// continuity. The system head is replayed verbatim and is not part of that budget.
+func (r *Runner) spanReplay(opened *session.Session, span session.SeqRange, window int64) (replayed []llm.Message, truncated bool, chars int) {
+	prefix, _ := r.buildHistory(opened, span)
+	if len(prefix) == 0 {
+		return nil, false, 0
+	}
+	system, conversation := prefix[0], prefix[1:]
 	total := 0
-	for _, message := range all {
+	for _, message := range conversation {
 		total += messageChars(message)
 	}
 	budget := summaryReplayChars(window)
 	if total <= budget {
-		return all, false, total
+		return prefix, false, total
 	}
 	head := budget / compactionSummaryHeadShare
 	if head < compactionSummaryHeadMinChars {
@@ -239,12 +251,15 @@ func spanReplay(events []session.Event, span session.SeqRange, window int64) (re
 	if head > budget {
 		head = budget
 	}
-	kept, _ := splitSpan(all, head, budget-head)
+	kept, _ := splitSpan(conversation, head, budget-head)
 	used := 0
 	for _, message := range kept {
 		used += messageChars(message)
 	}
-	return kept, true, used
+	out := make([]llm.Message, 0, len(kept)+1)
+	out = append(out, system)
+	out = append(out, kept...)
+	return out, true, used
 }
 
 // summaryReplayChars is how much conversation a summary call may carry on one
@@ -304,63 +319,33 @@ func splitSpan(messages []llm.Message, head, tail int) ([]llm.Message, int) {
 	return kept, omitted
 }
 
-// spanMessages replays the span as conversation messages, so the summarizer reads
-// the same turns the model did instead of one flattened transcript.
-//
-// Tool results travel as user text: keeping them as tool messages would require
-// the matching calls, and the summary call carries no tools.
-func spanMessages(events []session.Event, span session.SeqRange) []llm.Message {
-	messages := make([]llm.Message, 0, span.End-span.Start+1)
-	for _, event := range events {
-		if event.Seq < span.Start || event.Seq > span.End {
-			continue
-		}
-		message, ok := spanMessage(event)
-		if !ok || strings.TrimSpace(message.Content) == "" {
-			continue
-		}
-		messages = append(messages, message)
-	}
-	return messages
-}
-
 // messageChars prices one replayed message the way the estimator does, in
 // characters: the budget is a character count, so the two have to agree.
 func messageChars(message llm.Message) int {
 	return int(estimateMessageTokens(message)) * charsPerToken
 }
 
-// spanMessage renders one event as the message the conversation held.
-func spanMessage(event session.Event) (llm.Message, bool) {
-	switch event.Type {
-	case session.EventUserMessage:
-		var stored transcriptMessage
-		if json.Unmarshal(event.Data, &stored) != nil {
-			return llm.Message{}, false
-		}
-		return llm.Message{Role: "user", Content: assistantText(stored.Content)}, true
-	case session.EventAssistantMessage:
-		var stored struct {
-			Message transcriptMessage `json:"message"`
-		}
-		if json.Unmarshal(event.Data, &stored) != nil {
-			return llm.Message{}, false
-		}
-		return llm.Message{Role: "assistant", Content: assistantText(stored.Message.Content)}, true
-	case session.EventToolResult:
-		var stored struct {
-			Message transcriptMessage `json:"message"`
-		}
-		if json.Unmarshal(event.Data, &stored) != nil {
-			return llm.Message{}, false
-		}
-		text := assistantText(stored.Message.Content)
-		if strings.TrimSpace(text) == "" {
-			return llm.Message{}, false
-		}
-		return llm.Message{Role: "user", Content: "Tool result:\n" + text}, true
+// lastRequestTools is the tool schema the last routed request actually sent.
+//
+// The schema is part of the cacheable prefix: a summarization call that omits it
+// diverges from the request before the first message, which is why every summary
+// used to be billed as a cold prompt. The header is the durable record of what was
+// sent, so a toolset that changed since the last step cannot silently reshape the
+// replay.
+func (r *Runner) lastRequestTools(opened *session.Session) []llm.ToolDef {
+	header, ok := lastRequestHeader(opened.Events())
+	if !ok {
+		return nil
 	}
-	return llm.Message{}, false
+	raw, err := json.Marshal(header["tools"])
+	if err != nil {
+		return nil
+	}
+	var tools []llm.ToolDef
+	if json.Unmarshal(raw, &tools) != nil || len(tools) == 0 {
+		return nil
+	}
+	return tools
 }
 
 // SummarizeSpan is the summarizer an embedder installs through CompactionConfig.

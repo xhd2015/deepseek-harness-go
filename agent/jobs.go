@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +24,12 @@ const (
 	jobWaitDefault      = 30 * time.Second
 	jobWaitMax          = 600 * time.Second
 )
+
+// jobSpillLimit bounds one stream's spill file. The ring keeps 256 KiB; the file
+// keeps the whole stream, because that is what the notice promises -- up to a size
+// a runaway loop cannot use to fill the disk. A variable, not a constant, so a test
+// can prove the truncation marker without writing 64 MiB.
+var jobSpillLimit int64 = 64 << 20
 
 type jobManager struct {
 	mu   sync.Mutex
@@ -50,6 +58,13 @@ type backgroundJob struct {
 	stderrRead    int
 	stdoutDropped bool
 	stderrDropped bool
+	// The complete stream, on disk, so a reader that fell behind is told where the
+	// rest is instead of "(unavailable)". DSH does the same with the shell's
+	// per-stream spill file.
+	spillOut, spillErr                   *os.File
+	spillOutPath, spillErrPath           string
+	spillOutBytes, spillErrBytes         int64
+	spillOutTruncated, spillErrTruncated bool
 
 	cancel          func()
 	cancelRequested bool
@@ -81,6 +96,10 @@ func (m *jobManager) register(inv ToolInvocation, kind, label string) (*backgrou
 	if inv.SessionID != "" {
 		owner = "session-" + inv.SessionID
 	}
+	id := randomJobID(kind)
+	// Opened before the registry lock: creating two small files must not hold the
+	// manager while a filesystem is slow.
+	spill := openJobSpill(inv.SessionDir, id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.seq++
@@ -95,9 +114,9 @@ func (m *jobManager) register(inv ToolInvocation, kind, label string) (*backgrou
 		}
 	}
 	if live >= jobOwnerLimit {
+		spill.close()
 		return nil, fmt.Errorf("background job limit reached for this owner (limit: %d); use job_kill to stop an unneeded job, wait for it to finish, then retry", jobOwnerLimit)
 	}
-	id := randomJobID(kind)
 	job := &backgroundJob{
 		id:        id,
 		kind:      kind,
@@ -111,6 +130,8 @@ func (m *jobManager) register(inv ToolInvocation, kind, label string) (*backgrou
 		notify:    inv.Notify,
 		emit:      inv.Emit,
 	}
+	job.spillOut, job.spillOutPath = spill.out, spill.outPath
+	job.spillErr, job.spillErrPath = spill.err, spill.errPath
 	if inv.CallID != "" {
 		job.toolCall = map[string]any{"callId": inv.CallID, "rootCallId": inv.RootCallID}
 	}
@@ -128,6 +149,7 @@ func (m *jobManager) register(inv ToolInvocation, kind, label string) (*backgrou
 		}
 		if err := inv.Emit(session.EventJobRegistered, data); err != nil {
 			delete(m.jobs, id)
+			spill.close()
 			return nil, fmt.Errorf("failed to register background job: %v", err)
 		}
 	}
@@ -227,6 +249,7 @@ func (j *backgroundJob) appendOutput(channel string, data []byte) {
 	defer j.mu.Unlock()
 	if channel == "stderr" {
 		j.stderr = append(j.stderr, data...)
+		j.spillWriteLocked(j.spillErr, &j.spillErrBytes, &j.spillErrTruncated, data)
 		if len(j.stderr) > jobLiveRetention {
 			drop := len(j.stderr) - jobLiveRetention
 			j.stderr = append([]byte(nil), j.stderr[drop:]...)
@@ -240,6 +263,7 @@ func (j *backgroundJob) appendOutput(channel string, data []byte) {
 		return
 	}
 	j.stdout = append(j.stdout, data...)
+	j.spillWriteLocked(j.spillOut, &j.spillOutBytes, &j.spillOutTruncated, data)
 	if len(j.stdout) > jobLiveRetention {
 		drop := len(j.stdout) - jobLiveRetention
 		j.stdout = append([]byte(nil), j.stdout[drop:]...)
@@ -299,6 +323,9 @@ func (j *backgroundJob) settle(status, detail string, producerReported bool) {
 	j.detail = detail
 	j.finishedAt = time.Now().UnixMilli()
 	j.settleCause = cause
+	// The stream is complete, so its file is complete: release the handle and keep
+	// the path the notice names.
+	j.closeSpillLocked()
 	suppress := j.suppressNotice
 	notify := j.notify
 	waiters := make([]chan struct{}, 0, len(j.waiters))
@@ -419,6 +446,7 @@ func (j *backgroundJob) read() string {
 	j.stdoutRead = len(j.stdout)
 	j.stderrRead = len(j.stderr)
 	lossy := j.stdoutDropped || j.stderrDropped
+	droppedOut, droppedErr := j.stdoutDropped, j.stderrDropped
 	j.stdoutDropped = false
 	j.stderrDropped = false
 	body := out
@@ -432,7 +460,7 @@ func (j *backgroundJob) read() string {
 		if body != "" && !strings.HasSuffix(body, "\n") {
 			body += "\n"
 		}
-		body += "[some output was dropped from memory; full output: (unavailable)]"
+		body += "[some output was dropped from memory; full output: " + j.spillNoticeLocked(droppedOut, droppedErr) + "]"
 	}
 	return body
 }
@@ -650,4 +678,103 @@ func (m *jobManager) remove(id, owner string) error {
 	m.mu.Unlock()
 	_ = status
 	return nil
+}
+
+// jobSpillFiles is the pair of files one job writes its complete streams to.
+type jobSpillFiles struct {
+	out, err         *os.File
+	outPath, errPath string
+}
+
+// openJobSpill creates the two spill files for one job, or returns empty paths
+// when the session has no directory to write into (an old record, or a binding
+// without a home). The caller keeps the paths either way.
+func openJobSpill(sessionDir, id string) jobSpillFiles {
+	dir := strings.TrimSpace(sessionDir)
+	if dir == "" {
+		return jobSpillFiles{}
+	}
+	spillDir := filepath.Join(dir, "spill")
+	if err := os.MkdirAll(spillDir, 0o755); err != nil {
+		return jobSpillFiles{}
+	}
+	open := func(suffix string) (*os.File, string) {
+		path := filepath.Join(spillDir, "job-"+id+"-"+suffix+".log")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return nil, ""
+		}
+		return file, path
+	}
+	files := jobSpillFiles{}
+	files.out, files.outPath = open("stdout")
+	files.err, files.errPath = open("stderr")
+	return files
+}
+
+// close releases both files.
+func (f jobSpillFiles) close() {
+	if f.out != nil {
+		_ = f.out.Close()
+	}
+	if f.err != nil {
+		_ = f.err.Close()
+	}
+}
+
+// spillWriteLocked mirrors one chunk into the job's spill file, up to the limit.
+//
+// A write that fails disables the file for the rest of the job: the ring still
+// answers reads, and the notice falls back to naming only the stream it has.
+func (j *backgroundJob) spillWriteLocked(file *os.File, written *int64, truncated *bool, data []byte) {
+	if file == nil || *truncated || len(data) == 0 {
+		return
+	}
+	remaining := int64(jobSpillLimit) - *written
+	if remaining <= 0 {
+		*truncated = true
+		return
+	}
+	if int64(len(data)) > remaining {
+		data = data[:remaining]
+		*truncated = true
+	}
+	n, err := file.Write(data)
+	*written += int64(n)
+	if err != nil {
+		*truncated = true
+	}
+}
+
+// spillNoticeLocked renders the paths a lossy read points at. The dropped flags
+// are passed in because the read clears them before it renders.
+func (j *backgroundJob) spillNoticeLocked(droppedOut, droppedErr bool) string {
+	paths := make([]string, 0, 2)
+	if droppedOut && j.spillOutPath != "" {
+		paths = append(paths, j.spillOutPath)
+	}
+	if droppedErr && j.spillErrPath != "" {
+		paths = append(paths, j.spillErrPath)
+	}
+	if len(paths) == 0 {
+		return "(unavailable)"
+	}
+	notice := strings.Join(paths, ", ")
+	if j.spillOutTruncated || j.spillErrTruncated {
+		notice += " (truncated at " + fileDigestSizeText(jobSpillLimit) + ")"
+	}
+	return notice
+}
+
+// closeSpillLocked releases the spill files. Settlement keeps the paths: the
+// notice names them, and a reader may still arrive afterwards.
+func (j *backgroundJob) closeSpillLocked() {
+	if j.spillOut != nil {
+		_ = j.spillOut.Close()
+		j.spillOut = nil
+	}
+	if j.spillErr != nil {
+		_ = j.spillErr.Close()
+		j.spillErr = nil
+	}
 }

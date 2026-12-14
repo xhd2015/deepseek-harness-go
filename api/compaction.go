@@ -62,12 +62,21 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 
 	type span struct {
 		CompactionID string `json:"compactionId"`
-		StartSeq     int64  `json:"startSeq"`
-		SummarySeq   int64  `json:"summarySeq,omitempty"`
-		EndSeq       int64  `json:"endSeq,omitempty"`
-		Range        any    `json:"shadowedRange,omitempty"`
-		TokenCount   int64  `json:"shadowedTokenCount,omitempty"`
-		Error        string `json:"error,omitempty"`
+		// SourceCommandID names the manual /compact that asked for this fold, so a
+		// reader holding the command row (whose identity is the command, not the
+		// compaction) can still reach the summary this span points at. Absent for
+		// an automatic compaction, which no one typed.
+		SourceCommandID string `json:"sourceCommandId,omitempty"`
+		StartSeq        int64  `json:"startSeq"`
+		SummarySeq      int64  `json:"summarySeq,omitempty"`
+		EndSeq          int64  `json:"endSeq,omitempty"`
+		Range           any    `json:"shadowedRange,omitempty"`
+		TokenCount      int64  `json:"shadowedTokenCount,omitempty"`
+		// InputTruncated says the summarization call did not replay the whole span.
+		// A reader asking "why does this summary not mention the request" answers it
+		// here instead of by reading the summarizer.
+		InputTruncated bool   `json:"inputTruncated,omitempty"`
+		Error          string `json:"error,omitempty"`
 	}
 	spans := make([]span, 0, 4)
 	open := map[string]*span{}
@@ -89,8 +98,10 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 				continue
 			}
 			var payload struct {
-				ShadowedRange      any   `json:"shadowedRange"`
-				ShadowedTokenCount int64 `json:"shadowedTokenCount"`
+				ShadowedRange      any    `json:"shadowedRange"`
+				ShadowedTokenCount int64  `json:"shadowedTokenCount"`
+				SourceCommandID    string `json:"sourceCommandId"`
+				InputTruncated     bool   `json:"inputTruncated"`
 			}
 			if json.Unmarshal(event.Data, &payload) != nil {
 				continue
@@ -98,6 +109,8 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 			entry.SummarySeq = event.Seq
 			entry.Range = payload.ShadowedRange
 			entry.TokenCount = payload.ShadowedTokenCount
+			entry.SourceCommandID = payload.SourceCommandID
+			entry.InputTruncated = payload.InputTruncated
 		case session.EventCompactionEnd:
 			entry := open[header.CompactionID]
 			if entry == nil {
@@ -121,6 +134,128 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 		"active":        state.Started,
 		"lastEndSeq":    state.LastEndSeq,
 	}, nil
+}
+
+// compactionSummary answers session/compactionSummary: one fold's summary text.
+//
+// A page cannot serve this. `session/page` widens to the turn that holds the seq,
+// so asking it for the single message at a fold's summarySeq on a real session
+// returned ~4.7 MB — of which the summary was 6 KB — and a caller with a bounded
+// read got no answer at all. This method reads the log itself and returns only what
+// a reader asked for: the text, the seq it sits at, and whether the summarizer saw
+// the whole span.
+//
+// Either identity resolves the fold. An automatic compaction's visible row carries
+// the compaction id; a manual /compact row carries the command that asked for it,
+// and both point at one summary.
+func (s *Service) compactionSummary(args json.RawMessage) (any, error) {
+	var request struct {
+		SessionID       string `json:"sessionId"`
+		CompactionID    string `json:"compactionId"`
+		SourceCommandID string `json:"sourceCommandId"`
+	}
+	if err := decodeRequest(args, &request); err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
+	compactionID := strings.TrimSpace(request.CompactionID)
+	commandID := strings.TrimSpace(request.SourceCommandID)
+	if compactionID == "" && commandID == "" {
+		return nil, fail(CodeBadRequest, "compactionId or sourceCommandId is required")
+	}
+	opened, err := s.openSession(request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	summary, found, ok := readCompactionSummaryEvent(opened.Events(), compactionID, commandID)
+	if !ok {
+		// The fold is not in this log at all: the reader's row and this session
+		// disagree, which is a different answer from "it wrote no text".
+		return nil, fail(CodeNotFound, "this session's log has no compaction matching that row")
+	}
+	if !found {
+		return nil, fail(CodeNotFound, "that compaction wrote no summary")
+	}
+	return summary, nil
+}
+
+// compactionSummaryEvent is what one fold's summary reads as.
+type compactionSummaryEvent struct {
+	CompactionID    string `json:"compactionId"`
+	SourceCommandID string `json:"sourceCommandId,omitempty"`
+	SummarySeq      int64  `json:"summarySeq"`
+	Summary         string `json:"summary"`
+	InputTruncated  bool   `json:"inputTruncated,omitempty"`
+}
+
+// readCompactionSummaryEvent finds one fold's summary in a log.
+//
+// `found` says the summary event is there and carries text; `ok` says the fold is
+// there at all — its start event is enough. The two are separate so a caller can
+// tell "a fold this log does not know" from "a fold that produced no text".
+func readCompactionSummaryEvent(events []session.Event, compactionID, commandID string) (compactionSummaryEvent, bool, bool) {
+	known := false
+	for _, event := range events {
+		switch event.Type {
+		case session.EventCompactionStart:
+			var payload struct {
+				CompactionID    string `json:"compactionId"`
+				SourceCommandID string `json:"sourceCommandId"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil || !compactionMatches(payload.CompactionID, payload.SourceCommandID, compactionID, commandID) {
+				continue
+			}
+			known = true
+		case session.EventCompactionSummary:
+			var payload struct {
+				CompactionID    string `json:"compactionId"`
+				SourceCommandID string `json:"sourceCommandId"`
+				InputTruncated  bool   `json:"inputTruncated"`
+				Summary         []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"summary"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil || !compactionMatches(payload.CompactionID, payload.SourceCommandID, compactionID, commandID) {
+				continue
+			}
+			known = true
+			text := compactionSummaryTextOf(payload.Summary)
+			if text == "" {
+				continue
+			}
+			return compactionSummaryEvent{
+				CompactionID:    payload.CompactionID,
+				SourceCommandID: payload.SourceCommandID,
+				SummarySeq:      event.Seq,
+				Summary:         text,
+				InputTruncated:  payload.InputTruncated,
+			}, true, true
+		}
+	}
+	return compactionSummaryEvent{}, false, known
+}
+
+// compactionMatches reports whether one fold's identities name the row asked for.
+func compactionMatches(eventCompactionID, eventCommandID, compactionID, commandID string) bool {
+	if compactionID != "" && eventCompactionID == compactionID {
+		return true
+	}
+	return commandID != "" && eventCommandID == commandID
+}
+
+// compactionSummaryTextOf joins the text blocks a summary was written as.
+func compactionSummaryTextOf(blocks []struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}) string {
+	var out strings.Builder
+	for _, block := range blocks {
+		if block.Type != "" && block.Type != "text" {
+			continue
+		}
+		out.WriteString(block.Text)
+	}
+	return strings.TrimSpace(out.String())
 }
 
 // compactIntoNew answers session/compactIntoNew: compact the source, then fork

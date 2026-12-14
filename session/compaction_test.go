@@ -162,6 +162,50 @@ func TestCompactionSummaryRecordsThePressure(t *testing.T) {
 	t.Fatal("no compaction/summary row")
 }
 
+// TestCompactionSummaryRecordsWhatTheSummarizerRead makes the checkpoint's own
+// coverage a durable fact. A summary that cannot name the request is either a
+// summarizer bug or a replay that was cut, and only the log can tell which.
+func TestCompactionSummaryRecordsWhatTheSummarizerRead(t *testing.T) {
+	opened := newProjectionSession(t)
+	for i := 0; i < 4; i++ {
+		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
+			"role": "user", "id": NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "message"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events := opened.Events()
+	if err := opened.Compact(CompactionInput{
+		CompactionID:       "c-input",
+		Summary:            "sum",
+		Range:              SeqRange{Start: events[0].Seq, End: events[3].Seq},
+		ShadowedTokenCount: 10,
+		Provider:           "p", Model: "m",
+		InputChars:     240_000,
+		InputTruncated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range opened.Events() {
+		if event.Type != EventCompactionSummary {
+			continue
+		}
+		var stored struct {
+			InputChars     int  `json:"inputChars"`
+			InputTruncated bool `json:"inputTruncated"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.InputChars != 240_000 || !stored.InputTruncated {
+			t.Fatalf("replay facts = %+v", stored)
+		}
+		return
+	}
+	t.Fatal("no compaction/summary row")
+}
+
 // TestCompactRefusesAnAlreadyShadowedRange: the range is chosen from a surface,
 // and the write must refuse if that surface changed under it. Replacing a node a
 // previous compaction shadowed would lose the summary standing in for it.

@@ -425,6 +425,8 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		Usage:              call.Usage,
 		RawOutput:          call.RawOutput,
 		LLMStreamCall:      call.Streamed,
+		InputChars:         call.InputChars,
+		InputTruncated:     call.InputTruncated,
 	}); err != nil {
 		return false, err
 	}
@@ -497,10 +499,11 @@ func summarizerRetainTokens(totalTokens, contextWindow, surfaceTokens, firstComp
 //
 // The fit is a *lower* bound on the tail in DSH, because its summarizer replays
 // the selected range and that range has to fit the window. dsh-go's summarizer
-// caps its own input (compactionSummaryInputChars), so the bound is already met
-// there; what the tail still decides is how much recent history survives. Keeping
-// more than the pressure share would retain more than the window itself on a
-// session far over it, and the result check would then report
+// budgets its replay from the same window (summaryReplayChars), so the bound is
+// met there too -- by cutting the middle of a range that is still too large, which
+// the summary event records. What the tail still decides is how much recent
+// history survives: keeping more than the pressure share would retain more than the
+// window itself on a session far over it, and the result check would then report
 // `compaction/ineffective` -- a forced compaction that freed nothing usable. So
 // the forced paths take the smaller of the two budgets DSH defines: the
 // summarizer fit, and the pressure share.

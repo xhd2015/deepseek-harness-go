@@ -378,11 +378,124 @@ func TestOrdinarySlashMessagesStillReachTheModel(t *testing.T) {
 	}
 }
 
+// TestCompactionSummaryAnswersOneFoldsText is what a reader's "show me the
+// summary" press asks for. It must be one small answer: the page read that this
+// replaced returned the whole turn that held the seq (~4.7 MB on a real session)
+// where the text itself is 6 KB.
+func TestCompactionSummaryAnswersOneFoldsText(t *testing.T) {
+	f := newFixture(t)
+	f.runner.SetCompactionWindow(8000)
+	opened := f.createSession(t)
+	fillPressured(t, opened)
+	if _, err := f.runner.CompactCommand(opened.ID(), "cmd-9"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	// What the log itself wrote, so the method is measured against the truth
+	// rather than against its own projection.
+	want, wantSeq, wantID := "", int64(0), ""
+	for _, event := range opened.Events() {
+		if event.Type != session.EventCompactionSummary {
+			continue
+		}
+		var payload struct {
+			CompactionID string `json:"compactionId"`
+			Summary      []struct {
+				Text string `json:"text"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal(event.Data, &payload); err != nil {
+			t.Fatalf("decode summary event: %v", err)
+		}
+		for _, block := range payload.Summary {
+			want += block.Text
+		}
+		wantSeq, wantID = event.Seq, payload.CompactionID
+	}
+	if strings.TrimSpace(want) == "" {
+		t.Fatal("the fixture wrote no summary")
+	}
+
+	for _, query := range []map[string]any{
+		{"compactionId": wantID},
+		{"sourceCommandId": "cmd-9"},
+	} {
+		request := map[string]any{"sessionId": opened.ID()}
+		for key, value := range query {
+			request[key] = value
+		}
+		value := f.invoke(t, "session/compactionSummary", map[string]any{"request": request}).mustSucceed(t)
+		var answer struct {
+			CompactionID string `json:"compactionId"`
+			SummarySeq   int64  `json:"summarySeq"`
+			Summary      string `json:"summary"`
+		}
+		if err := json.Unmarshal(value, &answer); err != nil {
+			t.Fatalf("decode %s: %v", value, err)
+		}
+		if answer.CompactionID != wantID || answer.SummarySeq != wantSeq {
+			t.Fatalf("%v answered %+v, want %s at seq %d", query, answer, wantID, wantSeq)
+		}
+		if answer.Summary != strings.TrimSpace(want) {
+			t.Fatalf("%v summary = %q, want the log's own text", query, answer.Summary)
+		}
+	}
+}
+
+// TestCompactionSummarySaysWhenTheLogHasNoSuchFold keeps the two absences apart:
+// a fold this log does not know is not the same answer as a fold that wrote
+// nothing, and a reader shows a different sentence for each.
+func TestCompactionSummarySaysWhenTheLogHasNoSuchFold(t *testing.T) {
+	f := newFixture(t)
+	f.runner.SetCompactionWindow(8000)
+	opened := f.createSession(t)
+	fillPressured(t, opened)
+	f.invoke(t, "session/compactionSummary", map[string]any{
+		"request": map[string]any{"sessionId": opened.ID(), "compactionId": "compaction-never-happened"},
+	}).mustFail(t, CodeNotFound)
+}
+
 // fillPressured writes a history that exceeds the fixture model's window, so a
 // compaction has something to replace.
 func fillPressured(t *testing.T, opened *session.Session) {
 	t.Helper()
 	fillHistorySized(t, opened, 16, strings.Repeat("q", 40000), strings.Repeat("a", 40000))
+}
+
+// TestCompactionSpansNameTheCommandThatAsked: a manual fold's visible row is the
+// command, so its identity on the transcript is the command id. A reader holding
+// that row can only reach the summary this span points at if the span carries the
+// command it was asked by.
+func TestCompactionSpansNameTheCommandThatAsked(t *testing.T) {
+	f := newFixture(t)
+	f.runner.SetCompactionWindow(8000)
+	opened := f.createSession(t)
+	fillPressured(t, opened)
+	if _, err := f.runner.CompactCommand(opened.ID(), "cmd-7"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	value := f.invoke(t, "session/compaction", map[string]any{
+		"request": map[string]any{"sessionId": opened.ID()},
+	}).mustSucceed(t)
+	var report struct {
+		Compactions []struct {
+			CompactionID    string `json:"compactionId"`
+			SourceCommandID string `json:"sourceCommandId"`
+			SummarySeq      int64  `json:"summarySeq"`
+		} `json:"compactions"`
+	}
+	if err := json.Unmarshal(value, &report); err != nil {
+		t.Fatalf("decode %s: %v", value, err)
+	}
+	if len(report.Compactions) != 1 {
+		t.Fatalf("compactions = %+v", report.Compactions)
+	}
+	span := report.Compactions[0]
+	if span.SourceCommandID != "cmd-7" {
+		t.Fatalf("sourceCommandId = %q, want the command that asked", span.SourceCommandID)
+	}
+	if span.SummarySeq == 0 {
+		t.Fatal("the span was reported without the seq its summary sits at")
+	}
 }
 
 // TestServedEventsDropAnInvalidSurfaceOp: a log written before the write-side

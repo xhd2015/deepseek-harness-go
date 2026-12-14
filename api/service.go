@@ -278,6 +278,8 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.compact(args)
 	case "session/compaction":
 		return s.compaction(args)
+	case "session/compactionSummary":
+		return s.compactionSummary(args)
 	case "session/compactIntoNew":
 		return s.compactIntoNew(args)
 	case "workspace/archiveSession":

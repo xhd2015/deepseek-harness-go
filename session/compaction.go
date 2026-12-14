@@ -77,6 +77,14 @@ type CompactionInput struct {
 	// LLMStreamCall says the output came from one call through this backend's
 	// model seam, DSH's `llmStreamCall`.
 	LLMStreamCall bool
+	// InputChars is how much of the span the summarization call replayed, and
+	// InputTruncated says the middle of the span was cut to fit the routed window.
+	// DSH replays the whole range and records neither; a backend that budgets the
+	// replay has to write down which kind of checkpoint this is, because "the
+	// summary does not mention the request" is answered here rather than by reading
+	// the implementation.
+	InputChars     int
+	InputTruncated bool
 	// Range is the span being replaced.
 	Range SeqRange
 	// ShadowedSeqs lists every replaced surface node, in surface order.
@@ -203,6 +211,12 @@ func (s *Session) Compact(input CompactionInput) error {
 	}
 	if input.LLMStreamCall {
 		summary["llmStreamCall"] = true
+	}
+	if input.InputChars > 0 {
+		summary["inputChars"] = input.InputChars
+	}
+	if input.InputTruncated {
+		summary["inputTruncated"] = true
 	}
 	if _, err := s.Append(EventCompactionSummary, summary); err != nil {
 		return err

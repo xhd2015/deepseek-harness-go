@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -21,6 +22,11 @@ import (
 const (
 	// compactionSummaryTimeout caps one summarization call.
 	compactionSummaryTimeout = 45 * time.Second
+	// compactionSummaryLongTimeout is what a replay far larger than the old fixed
+	// cap gets. Prefilling a million tokens is not a 45-second job, and a timeout
+	// would silently turn "the summarizer read the whole span" back into "the
+	// summarizer read a fraction of it".
+	compactionSummaryLongTimeout = 180 * time.Second
 	// compactionSummaryMaxTokens caps what the summary may cost. DSH leaves this
 	// at its headroom default (compaction-basic/src/config.ts: `maxTokens ??
 	// headroomTokens`), and a smaller cap truncates the checkpoint mid-structure:
@@ -28,11 +34,22 @@ const (
 	// summary stopped inside its first section and the next turn resumed from a
 	// half-written checkpoint.
 	compactionSummaryMaxTokens = 65_536
-	// compactionSummaryInputChars caps how much history is handed to the model.
-	// The span being replaced can be tens of megabytes; a summary of it does not
-	// need all of that in the prompt, and sending it would recreate the very
-	// overflow the compaction exists to fix.
+	// compactionSummaryInputChars is the replay budget when the routed window is
+	// unknown. It is the cap that used to apply everywhere, and on a 1M-window
+	// session it was the whole bug: a 575k-token span reached the summarizer as
+	// its last 120k characters, so every human turn in that span -- including the
+	// request that started the work -- was never sent, and the checkpoint the
+	// model wrote reported that the ask was lost.
 	compactionSummaryInputChars = 120_000
+	// compactionSummaryHeadShare and compactionSummaryHeadMinChars decide how much
+	// of a capped replay is spent on the BEGINNING of the span. A span that has to
+	// be cut is cut in the middle, never at the head: the request that started the
+	// work, and the constraints it carried, live in the first messages, while the
+	// recent end is what the retained tail already continues from. DSH never hits
+	// this case because it replays the whole range; a window-derived cap has to
+	// keep both ends to be a smaller version of the same read.
+	compactionSummaryHeadShare    = 5
+	compactionSummaryHeadMinChars = 20_000
 )
 
 // The summarization directive, delivered as the FINAL user message after the
@@ -86,6 +103,13 @@ type SummaryCall struct {
 	Usage     *session.CompactionUsage
 	RawOutput []map[string]any
 	Streamed  bool
+	// InputChars is how much of the span this call replayed.
+	InputChars int
+	// InputTruncated says the replay dropped the middle of the span to fit the
+	// routed window. A checkpoint written from a cut replay is a different claim
+	// from one written from the whole span, and the log has to be able to say
+	// which it holds.
+	InputTruncated bool
 }
 
 // summarizeSpanCall is summarizeSpan plus the call envelope the durable summary
@@ -96,10 +120,18 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		return SummaryCall{}, err
 	}
 	_ = selection
+	replayed, truncated, replayedChars := spanReplay(opened.Events(), span, int64(route.ContextWindow))
 	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(opened)}}
-	messages = append(messages, spanMessages(opened.Events(), span, compactionSummaryInputChars)...)
+	messages = append(messages, replayed...)
 	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
-	callCtx, cancel := context.WithTimeout(ctx, compactionSummaryTimeout)
+	// A replay bigger than the old fixed cap is a request that prefill takes much
+	// longer over; keeping the 45s edge there would abort the very call the budget
+	// was raised for.
+	timeout := compactionSummaryTimeout
+	if replayedChars > compactionSummaryInputChars {
+		timeout = compactionSummaryLongTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	completion, err := client.Stream(callCtx, llm.Request{
 		Model:           route.Model,
@@ -120,6 +152,11 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		MaxTokens: compactionSummaryMaxTokens,
 		RawOutput: []map[string]any{{"type": "text", "text": text}},
 		Streamed:  true,
+		// What this call actually read, recorded beside the summary so a checkpoint
+		// that cannot name the request is diagnosable from the log instead of from
+		// the implementation.
+		InputChars:     replayedChars,
+		InputTruncated: truncated,
 	}
 	if completion.Usage != (llm.Usage{}) {
 		call.Usage = &session.CompactionUsage{
@@ -176,17 +213,105 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 	return fallback, resolved, resolvedClient, nil
 }
 
+// spanReplay is the conversation prefix one summarization call replays.
+//
+// The whole span goes in whenever the routed window can hold it, which is what
+// DSH does (compaction-basic/src/region.ts: buildSummarizationInput replays every
+// shadowed node) and what keeps the request that started the work inside the
+// summary. Only a span too large for the route is cut, and then it is cut in the
+// MIDDLE: the head holds the ask and its constraints, the newest messages continue
+// into the retained tail, and the gap is stated in the replay so the model does
+// not read a hole as continuity.
+func spanReplay(events []session.Event, span session.SeqRange, window int64) (replayed []llm.Message, truncated bool, chars int) {
+	all := spanMessages(events, span)
+	total := 0
+	for _, message := range all {
+		total += messageChars(message)
+	}
+	budget := summaryReplayChars(window)
+	if total <= budget {
+		return all, false, total
+	}
+	head := budget / compactionSummaryHeadShare
+	if head < compactionSummaryHeadMinChars {
+		head = compactionSummaryHeadMinChars
+	}
+	if head > budget {
+		head = budget
+	}
+	kept, _ := splitSpan(all, head, budget-head)
+	used := 0
+	for _, message := range kept {
+		used += messageChars(message)
+	}
+	return kept, true, used
+}
+
+// summaryReplayChars is how much conversation a summary call may carry on one
+// route, in characters.
+//
+// The answer is reserved first (the same maxTokens the call sends), then DSH's 8%
+// safety slack. A window smaller than its own answer budget still gets half of
+// itself: summarizing half a prompt beats refusing to summarize at all.
+func summaryReplayChars(window int64) int {
+	if window <= 0 {
+		return compactionSummaryInputChars
+	}
+	spare := window - compactionSummaryMaxTokens - window/8
+	if floor := window / 2; spare < floor {
+		spare = floor
+	}
+	return int(spare) * charsPerToken
+}
+
+// splitSpan keeps `head` characters from the front and `tail` from the back, whole
+// messages on both ends, and states how many messages fell out of the middle.
+func splitSpan(messages []llm.Message, head, tail int) ([]llm.Message, int) {
+	if len(messages) == 0 {
+		return nil, 0
+	}
+	start, used := 0, 0
+	for start < len(messages) {
+		size := messageChars(messages[start])
+		if used+size > head && start > 0 {
+			break
+		}
+		used += size
+		start++
+	}
+	if start > len(messages) {
+		start = len(messages)
+	}
+	end, tailUsed := len(messages), 0
+	for end > start {
+		size := messageChars(messages[end-1])
+		if tailUsed+size > tail && end < len(messages) {
+			break
+		}
+		tailUsed += size
+		end--
+	}
+	kept := make([]llm.Message, 0, start+1+len(messages)-end)
+	kept = append(kept, messages[:start]...)
+	omitted := end - start
+	if omitted > 0 {
+		kept = append(kept, llm.Message{Role: "user", Content: fmt.Sprintf(
+			"[%d messages of this span are omitted here: the span was larger than this model's window. "+
+				"Summarize what is shown, and say in the checkpoint that the middle of the span was not replayed.]",
+			omitted)})
+	}
+	kept = append(kept, messages[end:]...)
+	return kept, omitted
+}
+
 // spanMessages replays the span as conversation messages, so the summarizer reads
 // the same turns the model did instead of one flattened transcript.
 //
-// The cap is applied from the END: the newest part of the span is what the summary
-// has to carry forward. Tool results travel as user text: keeping them as tool
-// messages would require the matching calls, and the summary call carries no tools.
-func spanMessages(events []session.Event, span session.SeqRange, maxChars int) []llm.Message {
-	messages := make([]llm.Message, 0)
-	used := 0
-	for i := len(events) - 1; i >= 0; i-- {
-		event := events[i]
+// Tool results travel as user text: keeping them as tool messages would require
+// the matching calls, and the summary call carries no tools.
+func spanMessages(events []session.Event, span session.SeqRange) []llm.Message {
+	messages := make([]llm.Message, 0, span.End-span.Start+1)
+	for _, event := range events {
 		if event.Seq < span.Start || event.Seq > span.End {
 			continue
 		}
@@ -194,17 +319,15 @@ func spanMessages(events []session.Event, span session.SeqRange, maxChars int) [
 		if !ok || strings.TrimSpace(message.Content) == "" {
 			continue
 		}
-		if used+len(message.Content) > maxChars && len(messages) > 0 {
-			break
-		}
-		used += len(message.Content)
 		messages = append(messages, message)
 	}
-	// Reversed back to conversation order.
-	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
-		messages[left], messages[right] = messages[right], messages[left]
-	}
 	return messages
+}
+
+// messageChars prices one replayed message the way the estimator does, in
+// characters: the budget is a character count, so the two have to agree.
+func messageChars(message llm.Message) int {
+	return int(estimateMessageTokens(message)) * charsPerToken
 }
 
 // spanMessage renders one event as the message the conversation held.

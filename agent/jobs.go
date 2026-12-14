@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -610,7 +611,36 @@ func (e *ToolExecutor) jobOutput(ctx context.Context, inv ToolInvocation, args m
 		body += "\n"
 	}
 	body += job.statusLine()
-	return ToolOutcome{Text: body}
+	// The harness truncates a result by keeping its head, and this result's
+	// answer lives in its tail: the dropped-output notice, the spill path, the
+	// status. A 256 KiB ring fills the result limit exactly, so without this the
+	// model would receive 256 KiB of the stream and nothing else.
+	return ToolOutcome{Text: fitToolResultText(body)}
+}
+
+// fitToolResultText keeps a result under the durable limit from its tail, with a
+// marker saying how much of the head went missing.
+func fitToolResultText(text string) string {
+	if len(text) <= toolOutputLimit {
+		return text
+	}
+	const marker = "[output truncated: the earlier %d bytes of this result were dropped, keeping the end]\n"
+	// The number is formatted twice: its width is fixed once the length is known,
+	// so a second pass keeps the total inside the limit.
+	dropped := len(text) - toolOutputLimit + len(fmt.Sprintf(marker, len(text)))
+	if dropped < 0 {
+		dropped = 0
+	}
+	head := fmt.Sprintf(marker, dropped)
+	budget := toolOutputLimit - len(head)
+	if budget <= 0 {
+		return truncateUTF8(head, toolOutputLimit)
+	}
+	tail := text[len(text)-budget:]
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	return head + tail
 }
 
 func (e *ToolExecutor) jobList(inv ToolInvocation) ToolOutcome {

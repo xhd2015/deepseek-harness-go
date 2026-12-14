@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -153,6 +154,49 @@ func TestJobSpillLeavesAWellBehavedReaderAlone(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("job did not complete: %q", output)
+		}
+	}
+}
+
+// TestJobSpillNoticeSurvivesTheResultLimit is the path the model actually reads:
+// job_output fills the 256 KiB result limit, and the harness truncation that
+// follows keeps the head. The notice, the spill path and the status sit at the
+// tail, so the tool has to keep its own result from there -- otherwise the model
+// receives 256 KiB of the stream and is told nothing about what it lost.
+func TestJobSpillNoticeSurvivesTheResultLimit(t *testing.T) {
+	executor, root := newToolTestExecutor(t)
+	executor.dshHome = t.TempDir()
+	inv := ToolInvocation{SessionID: "spill-limit", SessionDir: root, Cwd: root}
+	jobID := startBackgroundJob(t, executor, inv, "yes x | head -c 500000")
+	awaitJobStatus(t, executor, inv, jobID, "completed")
+
+	outcome := executor.ExecuteOutcome(context.Background(), ToolInvocation{
+		SessionID: "spill-limit", SessionDir: root, Cwd: root, Name: "job_output",
+		Arguments: `{"job_id":"` + jobID + `"}`,
+	})
+	if outcome.IsError {
+		t.Fatalf("job_output: %s", outcome.Text)
+	}
+	// What the model sees is the content blocks after the durable truncation.
+	visible := ""
+	for _, raw := range toolResultContent(outcome, "call-1") {
+		block, ok := raw.(map[string]any)
+		if !ok || block["type"] != "text" {
+			continue
+		}
+		visible += block["text"].(string)
+	}
+	if len(visible) > toolOutputLimit {
+		t.Fatalf("the visible result is %d bytes, over the %d limit", len(visible), toolOutputLimit)
+	}
+	spillPath := filepath.Join(root, "spill", "job-"+jobID+"-stdout.log")
+	for _, want := range []string{
+		"full output: " + spillPath,
+		"[status: completed",
+		"[output truncated: the earlier ",
+	} {
+		if !strings.Contains(visible, want) {
+			t.Fatalf("the visible result lost %q:\nhead: %q\ntail: %q", want, visible[:120], visible[len(visible)-200:])
 		}
 	}
 }

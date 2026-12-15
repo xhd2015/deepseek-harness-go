@@ -432,7 +432,13 @@ func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQue
 	r.endStep(sess, turn, step)
 	// Continue the turn the handoff left open: the model sees the answer it was
 	// waiting for, and nothing else in the history changed.
-	r.run(context.Background(), PromptRequest{Session: sess, Continuation: true})
+	//
+	// It goes through Start rather than run so the resumed turn is registered like
+	// any other: Busy reports it, a shutdown can pause or terminate it, and Close
+	// can cancel it. Driving run directly would leave a turn nothing could stop.
+	if !r.Start(context.Background(), PromptRequest{Session: sess, Continuation: true}) {
+		r.logf("session %s: the resumed turn did not start", sess.ID())
+	}
 }
 
 // openStepOf reports the turn and step the log leaves open, if any.

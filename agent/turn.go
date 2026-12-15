@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"strings"
@@ -318,7 +319,14 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			r.endTurn(sess, turn, map[string]any{"kind": "completed"})
 			return
 		}
-		r.runToolCalls(ctx, sess, turn, step, calls)
+		handedOff := r.runToolCalls(ctx, sess, turn, step, calls)
+		// A handoff stops here, before anything else touches the log: no missing
+		// results are filled in, the step is not closed and the turn is not ended.
+		// The log is left exactly as a crash leaves it -- an open turn whose
+		// question has no result -- which is the shape the next process resumes.
+		if handedOff || errors.Is(context.Cause(ctx), errHandoff) {
+			return
+		}
 		// Every committed call must be answered, including one whose tool never ran
 		// because the step was cancelled.
 		r.answerMissingToolResults(sess, turn, step, calls)
@@ -475,10 +483,19 @@ func (r *Runner) appendToolCalls(sess *session.Session, turn, step int, blocks [
 // order the model wrote them, which is what DSH's batch scheduler does with a
 // rolling pool bounded by DEFAULT_MAX_PARALLEL_TOOL_CALLS. A call that must run
 // alone is a barrier: no group crosses it, so two writers never overlap.
-func (r *Runner) runToolCalls(ctx context.Context, sess *session.Session, turn, step int, calls []pendingCall) {
+// It reports whether it stopped because a call was handed to the next process; the
+// caller must then leave the step open instead of closing it.
+func (r *Runner) runToolCalls(ctx context.Context, sess *session.Session, turn, step int, calls []pendingCall) bool {
 	for next := 0; next < len(calls); {
 		if !toolRunsConcurrently(calls[next].block.Name) {
-			r.appendToolResult(sess, turn, step, calls[next], r.executeTool(ctx, sess, calls[next]))
+			outcome := r.executeTool(ctx, sess, calls[next])
+			if outcome.Handoff {
+				// A decided handoff: record nothing for this call, and none of the
+				// calls after it either. The log keeps the step open, which is what
+				// the next process resumes.
+				return true
+			}
+			r.appendToolResult(sess, turn, step, calls[next], outcome)
 			next++
 			continue
 		}
@@ -487,11 +504,29 @@ func (r *Runner) runToolCalls(ctx context.Context, sess *session.Session, turn, 
 			limit++
 		}
 		group := calls[next:limit]
-		for index, outcome := range r.executeOverlapping(ctx, sess, group) {
+		outcomes := r.executeOverlapping(ctx, sess, group)
+		// A group is all-or-nothing. Every member is concurrency-safe, which DSH
+		// restricts to read-only tools, so discarding a finished member costs no
+		// side effect: the next process re-runs it safely.
+		if handoffIn(outcomes) {
+			return true
+		}
+		for index, outcome := range outcomes {
 			r.appendToolResult(sess, turn, step, group[index], outcome)
 		}
 		next = limit
 	}
+	return false
+}
+
+// handoffIn reports whether any outcome in one group is a handoff.
+func handoffIn(outcomes []ToolOutcome) bool {
+	for _, outcome := range outcomes {
+		if outcome.Handoff {
+			return true
+		}
+	}
+	return false
 }
 
 // executeOverlapping runs one group of concurrency-safe calls, at most
@@ -523,6 +558,11 @@ func (r *Runner) executeOverlapping(ctx context.Context, sess *session.Session, 
 // executeTool runs one call without committing its result.
 func (r *Runner) executeTool(ctx context.Context, sess *session.Session, call pendingCall) ToolOutcome {
 	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errHandoff) {
+			// The shutdown took this call over before it ran. Nothing is recorded:
+			// the next process decides from the log that no result exists.
+			return ToolOutcome{Handoff: true}
+		}
 		return ToolOutcome{Text: "cancelled", IsError: true}
 	}
 	return r.tools.ExecuteOutcome(ctx, ToolInvocation{
@@ -579,7 +619,16 @@ func (r *Runner) appendToolResult(sess *session.Session, turn, step int, call pe
 	// The call this answers belongs to the envelope, not to the payload.
 	if _, err := sess.AppendWithSource(session.EventToolResult, data, []int64{call.seq}); err != nil {
 		r.logf("session %s: append tool result: %v", sess.ID(), err)
+		// Deliberately no retry and no rollback: an append that returns an error may
+		// still have written some (or all) of the frame, so the outcome is unknown
+		// rather than failed. The ask keeps its accepted answer -- it is not offered
+		// again -- and a shutdown that cannot see a confirmed result reports itself
+		// as failed instead of writing a handoff that would drop the answer.
+		return
 	}
+	// The answer this result records is now on disk, so the question can leave the
+	// in-flight table a graceful shutdown waits on.
+	r.ConfirmQuestionResult(sess.ID(), call.block.ID)
 }
 
 // toolResultContent returns the durable content blocks for one result. A
@@ -899,6 +948,12 @@ func toolNamesOf(tools any) []string {
 // is narrower -- a call whose tool never ran, or whose result could not be written,
 // still needs an answer.
 func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int, calls []pendingCall) {
+	// A handoff is the one case where a call deliberately has no result: filling
+	// one in would record the question as ended and lose the wait the next process
+	// is supposed to inherit.
+	if r.handoffFor(sess.ID()) {
+		return
+	}
 	if len(calls) == 0 {
 		return
 	}

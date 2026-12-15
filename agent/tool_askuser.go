@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -118,9 +119,10 @@ func askUserQuestionParameters() map[string]any {
 // without holding a turn open, and the blocking form is what a deployment that
 // wants a hard stop chooses.
 func (e *ToolExecutor) askUserQuestion(ctx context.Context, inv ToolInvocation, args map[string]any) ToolOutcome {
-	// ctx is unused on purpose: cancelling the turn closes the wait through the
-	// gate, which is the same path a page that closed its panel takes.
-	_ = ctx
+	// ctx is not consulted here, but it is what the wait observes: a graceful
+	// shutdown cancels the turn and askQuestion seals the wait as a handoff, which
+	// comes back as errQuestionHandoff below. A user cancel still lands as an
+	// ordinary cancelled reply.
 	items, err := decodeQuestions(args)
 	if err != nil {
 		return ToolOutcome{Text: err.Error(), IsError: true}
@@ -159,6 +161,12 @@ func (e *ToolExecutor) askUserQuestion(ctx context.Context, inv ToolInvocation, 
 	}
 	reply, askErr := e.askQuestion(inv, items, timed, timeout)
 	if askErr != nil {
+		if errors.Is(askErr, errQuestionHandoff) {
+			// A handoff is not a failure. Recording an error result here would end
+			// the question on disk, and the next process could never restore the
+			// wait it was supposed to inherit.
+			return ToolOutcome{Handoff: true}
+		}
 		return ToolOutcome{Text: askErr.Error(), IsError: true}
 	}
 	switch reply.Kind {

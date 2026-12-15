@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -124,33 +127,83 @@ type errorString string
 
 func (e errorString) Error() string { return string(e) }
 
+// errQuestionHandoff reports that a graceful shutdown took the wait over.
+//
+// It is deliberately NOT a failure: a tool that turned it into an error result
+// would record the question as ended, and the next process could never restore it.
+// The tool adapter maps it to ToolOutcome.Handoff instead.
+var errQuestionHandoff = errorString("question handed off to the next process")
+
+// qFate is how one wait ended. It is sealed once, under the gate's lock, before the
+// waiter is woken; nothing rewrites it afterwards.
+type qFate int
+
+const (
+	// qFatePending is a wait nothing has ended yet.
+	qFatePending qFate = iota
+	// qFateAnswered is a wait whose answer was accepted. Its result may not be
+	// written yet, which is why the entry stays in the gate until it is.
+	qFateAnswered
+	// qFateHandoff is a wait a graceful shutdown took over. No result is recorded
+	// for it: the next process rebuilds the question from the handoff snapshot.
+	qFateHandoff
+	// qFateCancelled is a wait the person (or its window) ended.
+	qFateCancelled
+)
+
 // pendingQuestion is one ask in flight.
+//
+// Its fate is immutable once sealed. A caller that needs to ask the same question
+// again after a handoff builds a NEW one; reviving a sealed wait would close its
+// done channel twice and race a reader that has already left.
 type pendingQuestion struct {
 	session string
 	callID  string
 	// deadline is the host-clock instant the wait expires, or the zero time for a
 	// wait with no host deadline (the blocking schema, and the timed one's -1).
 	deadline time.Time
-	reply    chan QuestionReply
-	// done closes when the ask ends, which is what releases an attached page.
+	// done closes exactly once, when the fate is sealed. It is the only wake-up a
+	// waiter has.
 	done chan struct{}
 	// claims counts the answer UIs currently holding this wait. DSH stops the host
 	// clock while one is attached: the page owns the countdown, and expiring a
 	// question under the reader's eyes would answer a decision they are still
 	// making.
-	claims  int
-	timer   *time.Timer
-	settled bool
+	claims int
+	timer  *time.Timer
+
+	// sealed is set in the same critical section that writes fate and closes done.
+	// A second attempt is a no-op, which is what makes sealing idempotent.
+	sealed bool
+	fate   qFate
+	reply  QuestionReply
+	err    error
 }
 
 // questionGate carries asks in flight between a tool call and the answer route.
+//
+// Two tables, and the move between them is one-way:
+//
+//	pending  -> a wait no answer has reached; a settle can still land.
+//	inFlight -> an answer was accepted and its result is not written yet.
+//
+// inFlight is what lets a graceful shutdown wait for an accepted answer instead of
+// losing it: an entry leaves that table only when the turn confirms the append.
 type questionGate struct {
-	mu      sync.Mutex
-	pending map[string]*pendingQuestion
+	mu       sync.Mutex
+	pending  map[string]*pendingQuestion
+	inFlight map[string]*pendingQuestion
+	// handoff reports that a graceful shutdown has claimed the gate. While it is
+	// set no new settle is accepted: the answers already inside are the only ones
+	// that can still land.
+	handoff bool
 }
 
 func newQuestionGate() *questionGate {
-	return &questionGate{pending: map[string]*pendingQuestion{}}
+	return &questionGate{
+		pending:  map[string]*pendingQuestion{},
+		inFlight: map[string]*pendingQuestion{},
+	}
 }
 
 // questionKey identifies one ask. The session is part of the key because call ids
@@ -164,7 +217,6 @@ func (g *questionGate) ask(sessionID, callID string, timeout time.Duration) *pen
 	q := &pendingQuestion{
 		session: strings.TrimSpace(sessionID),
 		callID:  strings.TrimSpace(callID),
-		reply:   make(chan QuestionReply, 1),
 		done:    make(chan struct{}),
 	}
 	if timeout >= 0 {
@@ -179,7 +231,7 @@ func (g *questionGate) ask(sessionID, callID string, timeout time.Duration) *pen
 
 // armLocked installs the host deadline, unless an answer UI holds the wait.
 func (g *questionGate) armLocked(q *pendingQuestion) {
-	if q == nil || q.settled || q.timer != nil || q.claims > 0 || q.deadline.IsZero() {
+	if q == nil || q.sealed || q.timer != nil || q.claims > 0 || q.deadline.IsZero() {
 		return
 	}
 	key := questionKey(q.session, q.callID)
@@ -188,39 +240,69 @@ func (g *questionGate) armLocked(q *pendingQuestion) {
 	})
 }
 
+// disarmLocked stops the host deadline. A nil timer is a no-op.
 func (g *questionGate) disarmLocked(q *pendingQuestion) {
-	if q.timer == nil {
+	if q == nil || q.timer == nil {
 		return
 	}
 	q.timer.Stop()
 	q.timer = nil
 }
 
-// settle ends one wait with a reply, reporting whether one was waiting.
-func (g *questionGate) settle(key string, reply QuestionReply) bool {
-	g.mu.Lock()
-	q, ok := g.pending[key]
-	if !ok || q.settled {
-		g.mu.Unlock()
+// sealLocked fixes one wait's fate and wakes its waiter.
+//
+// It is the ONLY place that closes done, and it is idempotent: a second call is a
+// no-op rather than a double close. Callers must hold g.mu.
+func (g *questionGate) sealLocked(q *pendingQuestion, fate qFate, reply QuestionReply, err error) bool {
+	if q == nil || q.sealed {
 		return false
 	}
-	q.settled = true
+	q.sealed = true
+	q.fate = fate
+	q.reply = reply
+	q.err = err
 	g.disarmLocked(q)
-	delete(g.pending, key)
 	close(q.done)
-	g.mu.Unlock()
-	q.reply <- reply
 	return true
+}
+
+// settle ends one wait with a reply, reporting whether one was waiting.
+//
+// An accepted answer moves to inFlight instead of being forgotten: the result it
+// produces is still owed, and a shutdown that could not see it would drop the
+// answer.
+func (g *questionGate) settle(key string, reply QuestionReply) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.handoff {
+		return false
+	}
+	q, ok := g.pending[key]
+	if !ok {
+		return false
+	}
+	if !g.sealLocked(q, qFateAnswered, reply, nil) {
+		return false
+	}
+	delete(g.pending, key)
+	g.inFlight[key] = q
+	return true
+}
+
+// confirmResult forgets an accepted answer whose result is on disk.
+func (g *questionGate) confirmResult(key string) {
+	g.mu.Lock()
+	delete(g.inFlight, key)
+	g.mu.Unlock()
 }
 
 // drop forgets one wait without answering it.
 func (g *questionGate) drop(key string) {
 	g.mu.Lock()
-	if q, ok := g.pending[key]; ok && !q.settled {
-		q.settled = true
-		g.disarmLocked(q)
-		delete(g.pending, key)
-		close(q.done)
+	if q, ok := g.pending[key]; ok {
+		if g.sealLocked(q, qFateCancelled, QuestionReply{Kind: QuestionCancelled}, nil) {
+			delete(g.pending, key)
+		}
 	}
 	g.mu.Unlock()
 }
@@ -233,7 +315,7 @@ func (g *questionGate) drop(key string) {
 func (g *questionGate) attach(key string) (time.Duration, <-chan struct{}, func(), bool) {
 	g.mu.Lock()
 	q, ok := g.pending[key]
-	if !ok || q.settled {
+	if !ok || q.sealed {
 		g.mu.Unlock()
 		return 0, nil, nil, false
 	}
@@ -264,13 +346,264 @@ func (g *questionGate) pendingQuestionFor(sessionID, callID string) (time.Durati
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	q, ok := g.pending[questionKey(sessionID, callID)]
-	if !ok || q.settled {
+	if !ok || q.sealed {
 		return 0, false
 	}
 	if q.deadline.IsZero() {
 		return -1, true
 	}
 	return time.Until(q.deadline), true
+}
+
+// RestoreWaitingQuestions puts a handed-off session back into its wait.
+//
+// A restored question is a NEW pendingQuestion, never a revived one: the previous
+// process sealed its own and dropped it, and its done channel must not be closed
+// twice. Nothing is executed here -- no turn is started and no tool runs -- so the
+// model stays exactly where it stopped until the answer arrives.
+func (r *Runner) RestoreWaitingQuestions(sess *session.Session, callIDs []string) error {
+	if r == nil {
+		return errQuestionHandoff
+	}
+	if sess == nil {
+		return ErrNoSuchQuestion
+	}
+	sessionID := sess.ID()
+	questions := questionItemsFromLog(sess.Events())
+	for _, callID := range callIDs {
+		callID = strings.TrimSpace(callID)
+		if callID == "" {
+			continue
+		}
+		items := questions[callID]
+		if len(items) == 0 {
+			// Without the recorded items there is nothing to show, and a card with no
+			// question would be worse than none: the person would be asked to answer
+			// they cannot read.
+			r.logf("session %s: question %s has no recorded items to restore", sessionID, callID)
+			continue
+		}
+		// Re-register the wait first, then publish: a page that answered the instant
+		// the card appeared must find a wait to land in.
+		wait := r.questions.ask(sessionID, callID, -1)
+		if r.notifyQuestion != nil {
+			go r.notifyQuestion(QuestionRequest{Session: sessionID, CallID: callID, Items: items})
+		}
+		// Something must be reading the wait, or the answer lands nowhere: the
+		// goroutine that waited before is gone with the previous process. It runs in
+		// the background so a boot is never blocked on a person answering.
+		go r.resumeHandedOffQuestion(sess, wait, callID)
+	}
+	return nil
+}
+
+// resumeHandedOffQuestion waits for the answer to a restored question and lets the
+// model continue from exactly the step that stopped.
+//
+// It rebuilds the turn/step and the committed calls from the log instead of taking
+// them from a caller: the log is the only record of where the previous process
+// stopped, and an in-memory copy would be a second source of truth.
+func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQuestion, callID string) {
+	<-wait.done
+	if wait.fate != qFateAnswered {
+		// The restored wait was sealed again (a second shutdown, or a cancel). The
+		// session stays parked, which is what the handoff record describes.
+		return
+	}
+	turn, step, ok := openStepOf(sess.Events())
+	if !ok {
+		r.logf("session %s: question %s answered with no open step to resume", sess.ID(), callID)
+		return
+	}
+	call, found := pendingCallOf(sess.Events(), turn, step, callID)
+	if !found {
+		r.logf("session %s: question %s has no recorded tool call", sess.ID(), callID)
+		return
+	}
+	r.appendToolResult(sess, turn, step, call, ToolOutcome{Text: QuestionAnswerText(wait.reply)})
+	// The rest of the batch still needs an answer before the model can be asked
+	// again: a request carries the whole step, and a gap makes it invalid.
+	calls, err := pendingCallsOf(sess.Events(), turn, step)
+	if err != nil {
+		r.logf("session %s: rebuild step calls: %v", sess.ID(), err)
+		return
+	}
+	r.answerMissingToolResults(sess, turn, step, calls)
+	r.endStep(sess, turn, step)
+	// Continue the turn the handoff left open: the model sees the answer it was
+	// waiting for, and nothing else in the history changed.
+	r.run(context.Background(), PromptRequest{Session: sess, Continuation: true})
+}
+
+// openStepOf reports the turn and step the log leaves open, if any.
+func openStepOf(events []session.Event) (turn, step int, ok bool) {
+	turn, step = -1, -1
+	for _, event := range events {
+		switch event.Type {
+		case session.EventTurnStart:
+			turn, step = -1, -1
+			var data struct {
+				Turn int `json:"turn"`
+			}
+			if json.Unmarshal(event.Data, &data) == nil {
+				turn = data.Turn
+			}
+		case session.EventTurnEnd:
+			turn, step = -1, -1
+		case session.EventStepStart:
+			var data struct {
+				Step int `json:"step"`
+			}
+			if json.Unmarshal(event.Data, &data) == nil {
+				step = data.Step
+			}
+		case session.EventStepEnd:
+			step = -1
+		}
+	}
+	return turn, step, turn >= 0 && step >= 0
+}
+
+// pendingCallOf rebuilds one committed call from the log.
+func pendingCallOf(events []session.Event, turn, step int, callID string) (pendingCall, bool) {
+	for _, call := range committedCalls(events, turn, step) {
+		if call.block.ID == callID {
+			return call, true
+		}
+	}
+	return pendingCall{}, false
+}
+
+// pendingCallsOf rebuilds every call committed by one step, in model order.
+func pendingCallsOf(events []session.Event, turn, step int) ([]pendingCall, error) {
+	return committedCalls(events, turn, step), nil
+}
+
+// committedCalls reads one step's tool calls back out of the log.
+//
+// The tool/call event carries the id, name and arguments the model wrote, which is
+// everything a pendingCall needs to append a result for it.
+func committedCalls(events []session.Event, turn, step int) []pendingCall {
+	var calls []pendingCall
+	for _, event := range events {
+		if event.Type != session.EventToolCall {
+			continue
+		}
+		var call struct {
+			Turn      int    `json:"turn"`
+			Step      int    `json:"step"`
+			CallID    string `json:"callId"`
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		}
+		if json.Unmarshal(event.Data, &call) != nil {
+			continue
+		}
+		if call.Turn != turn || call.Step != step || call.CallID == "" {
+			continue
+		}
+		calls = append(calls, pendingCall{
+			block: llm.ContentBlock{
+				Type: "tool-call", ID: call.CallID, Name: call.Name, Arguments: call.Arguments,
+			},
+			seq: event.Seq,
+		})
+	}
+	return calls
+}
+
+// questionItemsFromLog recovers each ask's questions from the session's own log.
+//
+// The tool/call event records the arguments the model wrote, which is the same text
+// the original card showed. Restoring from the log -- rather than carrying the items
+// in the handoff record -- keeps one authority for what was asked.
+func questionItemsFromLog(events []session.Event) map[string][]QuestionItem {
+	out := map[string][]QuestionItem{}
+	for _, event := range events {
+		if event.Type != session.EventToolCall {
+			continue
+		}
+		var call struct {
+			CallID    string `json:"callId"`
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		}
+		if json.Unmarshal(event.Data, &call) != nil || call.Name != askUserQuestionToolName || call.CallID == "" {
+			continue
+		}
+		var args map[string]any
+		if json.Unmarshal([]byte(call.Arguments), &args) != nil {
+			continue
+		}
+		items, err := decodeQuestions(args)
+		if err != nil {
+			continue
+		}
+		out[call.CallID] = items
+	}
+	return out
+}
+
+// QuestionHandoff is one ask a graceful shutdown left for the next process.
+type QuestionHandoff struct {
+	Session string
+	CallID  string
+}
+
+// beginHandoff claims the gate for a graceful shutdown and splits the asks in two.
+//
+//   - accepted lists answers that already landed: their results are still owed, so
+//     they are NOT closed here. The caller waits for each to be confirmed.
+//   - waiting lists asks nobody answered: they are sealed as handoffs, which wakes
+//     their waiter on the handoff path without withdrawing the card.
+//
+// Everything happens in one critical section with settle, so an answer either lands
+// before this call and appears in accepted, or is refused afterwards. There is no
+// interleaving in between.
+func (g *questionGate) beginHandoff() (accepted, waiting []QuestionHandoff) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.handoff = true
+	for _, q := range g.inFlight {
+		accepted = append(accepted, QuestionHandoff{Session: q.session, CallID: q.callID})
+	}
+	for key, q := range g.pending {
+		if g.sealLocked(q, qFateHandoff, QuestionReply{}, nil) {
+			delete(g.pending, key)
+			waiting = append(waiting, QuestionHandoff{Session: q.session, CallID: q.callID})
+		}
+	}
+	sort.Slice(accepted, func(i, j int) bool {
+		if accepted[i].Session != accepted[j].Session {
+			return accepted[i].Session < accepted[j].Session
+		}
+		return accepted[i].CallID < accepted[j].CallID
+	})
+	sort.Slice(waiting, func(i, j int) bool {
+		if waiting[i].Session != waiting[j].Session {
+			return waiting[i].Session < waiting[j].Session
+		}
+		return waiting[i].CallID < waiting[j].CallID
+	})
+	return accepted, waiting
+}
+
+// endHandoff gives the gate back when the shutdown could not complete.
+//
+// It re-opens settle for the asks still pending. It deliberately does NOT revive a
+// sealed wait: a rebuilt question is a new pendingQuestion, created by the caller.
+func (g *questionGate) endHandoff() {
+	g.mu.Lock()
+	g.handoff = false
+	g.mu.Unlock()
+}
+
+// inFlightCount reports how many accepted answers are still waiting for their
+// result, for the shutdown barrier.
+func (g *questionGate) inFlightCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.inFlight)
 }
 
 // askQuestion runs one ask to its reply.
@@ -293,13 +626,32 @@ func (r *Runner) askQuestion(sess *session.Session, callID string, items []Quest
 		return QuestionReply{}, ErrQuestionNoPage
 	}
 	go r.notifyQuestion(request)
-	reply := <-q.reply
-	// Whatever ended the wait, the question is over for the page: withdrawing it is
-	// what keeps a card from offering an answer that can no longer take effect.
-	if r.withdrawQuestion != nil {
-		r.withdrawQuestion(request, reply)
+	<-q.done
+	// The fate is sealed before done closes, so this read is ordered without a lock
+	// and cannot see a half-written answer.
+	switch q.fate {
+	case qFateAnswered:
+		// Whatever ended the wait, the question is over for the page: withdrawing it
+		// is what keeps a card from offering an answer that can no longer take
+		// effect.
+		if r.withdrawQuestion != nil {
+			r.withdrawQuestion(request, q.reply)
+		}
+		return q.reply, nil
+	case qFateHandoff:
+		// Deliberately no withdraw: the next process publishes the question again
+		// from the handoff snapshot, and a cancel here would take the card away from
+		// a person who is still being asked.
+		return QuestionReply{}, errQuestionHandoff
+	default:
+		if r.withdrawQuestion != nil {
+			r.withdrawQuestion(request, q.reply)
+		}
+		if q.err != nil {
+			return QuestionReply{}, q.err
+		}
+		return q.reply, nil
 	}
-	return reply, nil
 }
 
 // SettleQuestion ends one in-flight ask with the reply its waterfall produced.

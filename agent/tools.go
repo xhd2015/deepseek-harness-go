@@ -64,6 +64,11 @@ type ToolOutcome struct {
 	Content []any
 	Meta    any
 	Present any
+	// Handoff reports a call a graceful shutdown took over before it produced a
+	// result. It is not an outcome: nothing is recorded for it, and the turn stops
+	// without closing its step, so the next process can resume the work. Reporting
+	// it as an error would end the call on disk and lose what it was waiting for.
+	Handoff bool
 }
 
 // ToolExecutor hosts the core tools this backend exposes. Every call resolves
@@ -543,6 +548,11 @@ func (e *ToolExecutor) ExecuteOutcome(ctx context.Context, inv ToolInvocation) T
 	deadlineCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	outcome := e.dispatch(deadlineCtx, inv)
+	if outcome.Handoff {
+		// A handoff outranks the timeout rewrite below: the call did not time out,
+		// the process is passing it on, and an error result would end it on disk.
+		return outcome
+	}
 	if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 		// The replacement is the result, whatever the tool managed to return: a
 		// partial listing reported as a success would read as a complete one.

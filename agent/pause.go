@@ -46,6 +46,14 @@ var (
 	// is going away and this turn could not stop in time" is something a reader
 	// (and the restart that follows) can act on, while a disposal is a teardown.
 	errShutdown = &cancelCause{kind: "shutdown", reason: "timeout"}
+	// errHandoff is the cause a turn is given when a graceful shutdown is handing
+	// its work to the next process on purpose.
+	//
+	// It is a fourth word because the log it leaves must differ from every other
+	// stop: a call taken over this way records NO result, and the question it was
+	// waiting on stays open. Reading it as a cancel (or as a shutdown timeout)
+	// would end the call on disk and the next process could not resume it.
+	errHandoff = &cancelCause{kind: "handoff", reason: "graceful"}
 )
 
 // causeOf reads the cancel cause of a turn.
@@ -223,6 +231,65 @@ func (r *Runner) TerminateForShutdown(sessionID string) bool {
 	}
 	cancel(errShutdown)
 	return true
+}
+
+// BeginQuestionHandoff claims every open question for a graceful shutdown and
+// reports what the next process has to do with them.
+//
+// accepted answers already landed and their results are still owed: the caller must
+// wait for each before writing the handoff record, or the answer is lost. waiting
+// asks nobody answered: their waiter is woken on the handoff path, no result is
+// recorded, and the next process publishes the question again.
+func (r *Runner) BeginQuestionHandoff() (accepted, waiting []QuestionHandoff) {
+	if r == nil {
+		return nil, nil
+	}
+	accepted, waiting = r.questions.beginHandoff()
+	if len(waiting) > 0 {
+		r.mu.Lock()
+		if r.handingOff == nil {
+			r.handingOff = map[string]bool{}
+		}
+		for _, item := range waiting {
+			r.handingOff[item.Session] = true
+		}
+		r.mu.Unlock()
+	}
+	return accepted, waiting
+}
+
+// EndQuestionHandoff gives the questions back when the shutdown could not complete.
+func (r *Runner) EndQuestionHandoff() {
+	if r == nil {
+		return
+	}
+	r.questions.endHandoff()
+	r.mu.Lock()
+	r.handingOff = nil
+	r.mu.Unlock()
+}
+
+// handoffFor reports whether this session's turn is being handed to the next process.
+func (r *Runner) handoffFor(sessionID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.handingOff[sessionID]
+}
+
+// UnconfirmedAnswers reports how many accepted answers still have no result on disk.
+func (r *Runner) UnconfirmedAnswers() int {
+	if r == nil {
+		return 0
+	}
+	return r.questions.inFlightCount()
+}
+
+// ConfirmQuestionResult records that one accepted answer's result is on disk.
+func (r *Runner) ConfirmQuestionResult(sessionID, callID string) {
+	if r == nil || r.questions == nil {
+		return
+	}
+	r.questions.confirmResult(questionKey(sessionID, callID))
 }
 
 // RunningSessions lists the sessions with a turn in flight, in the order the

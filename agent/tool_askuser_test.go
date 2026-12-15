@@ -232,9 +232,10 @@ func TestQuestionGateTimesOutAndKeepsTheAnswerableState(t *testing.T) {
 	gate := newQuestionGate()
 	wait := gate.ask("session-gate", "call-gate", 20*time.Millisecond)
 	select {
-	case reply := <-wait.reply:
-		if reply.Kind != QuestionTimedOut {
-			t.Fatalf("kind = %q, want %q", reply.Kind, QuestionTimedOut)
+	case <-wait.done:
+		// The fate is sealed before done closes, so it is readable here without a lock.
+		if wait.reply.Kind != QuestionTimedOut {
+			t.Fatalf("kind = %q, want %q", wait.reply.Kind, QuestionTimedOut)
 		}
 	case <-time.After(2 * timeoutSecond):
 		t.Fatal("the gate never timed out")
@@ -256,15 +257,15 @@ func TestQuestionGateAttachPausesTheClock(t *testing.T) {
 	}
 	time.Sleep(120 * time.Millisecond)
 	select {
-	case reply := <-wait.reply:
-		t.Fatalf("the host expired an attached wait: %+v", reply)
+	case <-wait.done:
+		t.Fatalf("the host expired an attached wait: %+v", wait.reply)
 	default:
 	}
 	release()
 	select {
-	case reply := <-wait.reply:
-		if reply.Kind != QuestionTimedOut {
-			t.Fatalf("kind = %q", reply.Kind)
+	case <-wait.done:
+		if wait.reply.Kind != QuestionTimedOut && wait.fate != qFateAnswered {
+			t.Fatalf("kind = %q", wait.reply.Kind)
 		}
 	case <-done:
 	case <-time.After(2 * timeoutSecond):

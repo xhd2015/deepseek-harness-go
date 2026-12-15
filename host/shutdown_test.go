@@ -24,6 +24,24 @@ type fakeTurns struct {
 	honour  bool
 	paused  []string
 	stopped []string
+	// questions are the waits this fake hands over; unconfirmed is what the barrier
+	// sees for accepted answers that have no result yet.
+	questions   []agent.QuestionHandoff
+	unconfirmed int
+}
+
+func (f *fakeTurns) BeginQuestionHandoff() (accepted, waiting []agent.QuestionHandoff) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.questions
+}
+
+func (f *fakeTurns) EndQuestionHandoff() {}
+
+func (f *fakeTurns) UnconfirmedAnswers() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unconfirmed
 }
 
 func newFakeTurns(honour bool, ids ...string) *fakeTurns {
@@ -190,6 +208,21 @@ type fakeRestore struct {
 	mu       sync.Mutex
 	resumed  []string
 	prompted []string
+	// questions records the sessions whose waits were restored instead of resumed.
+	questions map[string][]string
+}
+
+func (f *fakeRestore) RestoreWaitingQuestions(opened *session.Session, callIDs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if opened == nil {
+		return nil
+	}
+	if f.questions == nil {
+		f.questions = map[string][]string{}
+	}
+	f.questions[opened.ID()] = append([]string{}, callIDs...)
+	return nil
 }
 
 func (f *fakeRestore) RestoreSession(id string, opened *session.Session) bool {

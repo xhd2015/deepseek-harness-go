@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xhd2015/deepseek-harness-go/agent"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -164,8 +165,18 @@ type ShutdownRecord struct {
 	PID        int               `json:"pid"`
 	Reason     string            `json:"reason"`
 	Sessions   []ShutdownSession `json:"sessions"`
-	RestoredAt *time.Time        `json:"restoredAt,omitempty"`
-	Restored   []RestoreMark     `json:"restored,omitempty"`
+	// Questions is what the next process has to ask again: waits that were open when
+	// this one stopped. It holds no answer and no result -- a question listed here has
+	// deliberately none on disk, which is why it can be restored at all.
+	Questions  []ShutdownQuestion `json:"questions,omitempty"`
+	RestoredAt *time.Time         `json:"restoredAt,omitempty"`
+	Restored   []RestoreMark      `json:"restored,omitempty"`
+}
+
+// ShutdownQuestion is one ask a graceful shutdown handed to the next process.
+type ShutdownQuestion struct {
+	Session string `json:"session"`
+	CallID  string `json:"callId"`
 }
 
 // readShutdownRecord reads the handoff, or nil when there is none to read.
@@ -209,6 +220,13 @@ type turnController interface {
 	RequestPauseAtCheckpoint(sessionID string) bool
 	Busy(sessionID string) bool
 	TerminateForShutdown(sessionID string) bool
+	// BeginQuestionHandoff claims the open questions and reports the answers that are
+	// still owed and the asks the next process has to publish again.
+	BeginQuestionHandoff() (accepted, waiting []agent.QuestionHandoff)
+	// EndQuestionHandoff gives them back when this shutdown cannot complete.
+	EndQuestionHandoff()
+	// UnconfirmedAnswers counts accepted answers whose result is not on disk yet.
+	UnconfirmedAnswers() int
 }
 
 // drainController runs one graceful shutdown and reports it.
@@ -281,6 +299,16 @@ func (d *drainController) eventsPath() string {
 // run waits for the sessions to suspend, stops the ones that did not, writes the
 // record, and ends the process's serving.
 func (d *drainController) run(running []string, deadline time.Time) {
+	// Questions first: claiming them is what turns an open ask into a handoff
+	// instead of a cancel. It runs before any pause request so a turn that reaches
+	// its checkpoint cannot close a step whose question is still owed to the next
+	// process.
+	accepted, waiting := d.runner.BeginQuestionHandoff()
+	if len(waiting) > 0 {
+		d.events.Emit("questions", map[string]any{
+			"waiting": len(waiting), "accepted": len(accepted),
+		})
+	}
 	placement := map[string]string{}
 	for _, id := range running {
 		placement[id] = "paused"
@@ -294,6 +322,22 @@ func (d *drainController) run(running []string, deadline time.Time) {
 			continue
 		}
 		pending[id] = true
+	}
+	// The sessions that own a handed-off question are terminated rather than paused:
+	// their turn stops at the handoff point, which is not a checkpoint, so waiting for
+	// one would only burn the deadline.
+	handoffSessions := map[string]bool{}
+	for _, item := range waiting {
+		handoffSessions[item.Session] = true
+		if pending[item.Session] {
+			delete(pending, item.Session)
+			placement[item.Session] = "handoff"
+			d.runner.TerminateForShutdown(item.Session)
+			d.events.Emit("handoff", map[string]any{
+				"id": item.Session, "state": "handoff", "callId": item.CallID,
+				"elapsedMs": time.Since(d.record.StartedAt).Milliseconds(),
+			})
+		}
 	}
 	for len(pending) > 0 {
 		advanced := false
@@ -324,11 +368,46 @@ func (d *drainController) run(running []string, deadline time.Time) {
 			"elapsedMs": time.Since(d.record.StartedAt).Milliseconds(),
 		})
 	}
-	d.persist(placement)
+	// Barrier: an accepted answer whose result is not on disk cannot be handed over.
+	// Writing the record now would drop it -- the next process would find a question
+	// with no result and no note that one was ever accepted.
+	if !d.awaitAcceptedAnswers(deadline) {
+		d.events.Emit("refused", map[string]any{
+			"reason":      "an accepted answer was not recorded",
+			"unconfirmed": d.runner.UnconfirmedAnswers(),
+		})
+		d.logf("graceful shutdown refused: %d accepted answer(s) had no recorded result",
+			d.runner.UnconfirmedAnswers())
+		// Give the questions back and leave the process serving: a handoff that
+		// cannot be trusted is worse than no handoff, because it would silently
+		// drop an answer a person already gave.
+		d.runner.EndQuestionHandoff()
+		d.mu.Lock()
+		d.draining = false
+		d.mu.Unlock()
+		return
+	}
+	d.persist(placement, waiting)
+}
+
+// awaitAcceptedAnswers waits until every accepted answer has its result on disk.
+//
+// It never treats the deadline as success: running out of time means this process
+// cannot prove the answer is durable, and the caller refuses the shutdown instead.
+func (d *drainController) awaitAcceptedAnswers(deadline time.Time) bool {
+	for {
+		if d.runner.UnconfirmedAnswers() == 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(drainPoll)
+	}
 }
 
 // persist writes the handoff and ends the serve loop.
-func (d *drainController) persist(placement map[string]string) {
+func (d *drainController) persist(placement map[string]string, waiting []agent.QuestionHandoff) {
 	ids := make([]string, 0, len(placement))
 	for id := range placement {
 		ids = append(ids, id)
@@ -340,13 +419,18 @@ func (d *drainController) persist(placement map[string]string) {
 			ID: id, State: placement[id], At: time.Now(),
 		})
 	}
+	questions := make([]ShutdownQuestion, 0, len(waiting))
+	for _, item := range waiting {
+		questions = append(questions, ShutdownQuestion{Session: item.Session, CallID: item.CallID})
+	}
 	d.mu.Lock()
 	d.record.Sessions = sessions
+	d.record.Questions = questions
 	record := d.record
 	d.mu.Unlock()
 
 	path := filepath.Join(d.dataDir, shutdownRecordFile)
-	if len(sessions) > 0 {
+	if len(sessions) > 0 || len(questions) > 0 {
 		if err := writeShutdownRecord(path, record); err != nil {
 			d.events.Emit("record.failed", map[string]any{"error": err.Error()})
 			d.logf("shutdown record: %v", err)

@@ -190,7 +190,16 @@ func (b *bootReporter) restoreFromHandoff(dataDir string, store *session.Store, 
 			break
 		}
 		item := sessionByID(record.Sessions, id)
-		mark := b.restoreOne(store, runner, item)
+		var mark RestoreMark
+		// A session whose turn was handed over with an open question must not be
+		// continued or prompted: it has to sit exactly where it stopped, waiting for
+		// the same answer, or the person's reply would arrive for a question the
+		// model has already abandoned.
+		if questions := questionsForSession(record.Questions, id); len(questions) > 0 {
+			mark = b.restoreQuestions(store, runner, item, questions)
+		} else {
+			mark = b.restoreOne(store, runner, item)
+		}
 		if mark.State == "ok" {
 			restored++
 		} else {
@@ -223,6 +232,46 @@ func (b *bootReporter) restoreFromHandoff(dataDir string, store *session.Store, 
 type restoreTarget interface {
 	RestoreSession(sessionID string, opened *session.Session) bool
 	Start(ctx context.Context, req agent.PromptRequest) bool
+	// RestoreWaitingQuestions re-publishes the questions a previous process handed
+	// over and parks a new wait for each, without running the model.
+	RestoreWaitingQuestions(opened *session.Session, callIDs []string) error
+}
+
+// questionsForSession lists the handed-off asks one session owns.
+func questionsForSession(questions []ShutdownQuestion, sessionID string) []string {
+	var out []string
+	for _, item := range questions {
+		if item.Session == sessionID {
+			out = append(out, item.CallID)
+		}
+	}
+	return out
+}
+
+// restoreQuestions puts a handed-off session back into its wait.
+//
+// It deliberately does not start, resume or prompt: the model must stay exactly
+// where it stopped until the person answers the question it was asking.
+func (b *bootReporter) restoreQuestions(store *session.Store, runner restoreTarget, item ShutdownSession, callIDs []string) RestoreMark {
+	mark := RestoreMark{ID: item.ID, At: time.Now()}
+	mark.Action = "questions"
+	opened, err := store.Open(item.ID)
+	if err != nil {
+		mark.State, mark.Error = "error", err.Error()
+		b.event("restore.questions", map[string]any{
+			"id": item.ID, "action": "open", "state": mark.State, "error": mark.Error,
+		})
+		return mark
+	}
+	if err := runner.RestoreWaitingQuestions(opened, callIDs); err != nil {
+		mark.State, mark.Error = "error", err.Error()
+	} else {
+		mark.State = "ok"
+	}
+	b.event("restore.questions", map[string]any{
+		"id": item.ID, "action": "questions", "state": mark.State, "callIds": callIDs,
+	})
+	return mark
 }
 
 // restoreOne continues one session and reports what happened.

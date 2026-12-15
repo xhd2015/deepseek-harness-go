@@ -238,6 +238,11 @@ type Runner struct {
 	// rather than immediately: a graceful shutdown waits for the tool it cannot
 	// interrupt and for the response it cannot un-read.
 	pausePending map[string]bool
+	// handingOff marks a session whose turn a graceful shutdown is passing to the
+	// next process. The turn stops without closing its step, and the tool-result
+	// backfill skips it: a result written there would end the call on disk and the
+	// next process could not resume the wait it inherits.
+	handingOff map[string]bool
 	// maintenance marks a session whose agent is busy with work that opens no turn.
 	maintenance        map[string]bool
 	maintenanceCancels map[string]context.CancelCauseFunc

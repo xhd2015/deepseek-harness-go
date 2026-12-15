@@ -80,7 +80,7 @@ const (
 // anything. Approvals are absent because a decision is not the model's to defer.
 func yieldPolicyFor(name string) yieldPolicy {
 	switch name {
-	case "bash", "pwsh", "grep", "glob", "read_image", "web_search", "web_fetch":
+	case "bash", "pwsh", "grep", "glob", "web_search", "web_fetch":
 		// These either own a process with an output stream or can keep a goroutine
 		// running to completion; both survive losing their foreground reader.
 		return yieldToBackground

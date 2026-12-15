@@ -27,6 +27,10 @@ const (
 	ApprovalCancelled   ApprovalOutcome = "cancelled"
 	// ApprovalUnavailable is the fail-closed answer when nobody can decide.
 	ApprovalUnavailable ApprovalOutcome = "unavailable"
+	// ApprovalInterrupted is a decision a user message ended before it was made.
+	// It is not a cancellation: the person did not decline, they said something
+	// else first, and the board shows that difference after a reload.
+	ApprovalInterrupted ApprovalOutcome = "interrupted"
 )
 
 // ApprovalRequest is what the page is shown.
@@ -71,6 +75,34 @@ func (g *approvalGate) ask(request ApprovalRequest) chan ApprovalOutcome {
 	g.pending[request.ID] = &pendingApproval{request: request, answer: answer}
 	g.mu.Unlock()
 	return answer
+}
+
+// interrupt ends one approval because a user message arrived.
+//
+// Like settle, it decides under the gate's lock, so an answer and a steer cannot
+// both win: whichever takes the entry owns the outcome. The caller must have written
+// the interruption to the log first when it wants the record to survive a reload.
+func (g *approvalGate) interrupt(id string) bool {
+	g.mu.Lock()
+	entry, ok := g.pending[id]
+	if ok {
+		delete(g.pending, id)
+	}
+	g.mu.Unlock()
+	if !ok {
+		return false
+	}
+	entry.answer <- ApprovalInterrupted
+	return true
+}
+
+// take removes one entry without delivering an outcome. It is what the steer branch
+// uses: the wait already knows its outcome, and sending on the answer channel it is
+// no longer reading would block.
+func (g *approvalGate) take(id string) {
+	g.mu.Lock()
+	delete(g.pending, id)
+	g.mu.Unlock()
 }
 
 // settle delivers one answer, reporting whether the question was still open.
@@ -187,12 +219,24 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 			// showed no pending item. Publishing asynchronously and waiting here
 			// keeps one wait, owned by the caller.
 			go r.notifyApproval(request)
-			// The wait is bounded by the same window the page is given: a decision
-			// that never arrives must release the call, not hold the turn open.
-			select {
-			case outcome = <-answer:
-			case <-time.After(r.approvalWindow()):
-				outcome = ApprovalUnavailable
+			// A user message ends the wait without a decision: the person said
+			// something else first, and the board keeps the card to say so.
+			steer, steerPending := r.registerYieldWait(sess.ID())
+			if steerPending {
+				outcome = ApprovalInterrupted
+				r.approvals.take(id)
+			} else {
+				// The wait is bounded by the same window the page is given: a
+				// decision that never arrives must release the call, not hold the
+				// turn open.
+				select {
+				case outcome = <-answer:
+				case <-steer:
+					outcome = ApprovalInterrupted
+					r.approvals.take(id)
+				case <-time.After(r.approvalWindow()):
+					outcome = ApprovalUnavailable
+				}
 			}
 			// Whatever ends the wait — a timeout, a cancellation, another answerer —
 			// the question is over. Withdrawing it is what keeps a consumer from

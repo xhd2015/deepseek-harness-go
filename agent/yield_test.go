@@ -121,7 +121,7 @@ func TestQuestionInterruptIgnoresAnUnknownCall(t *testing.T) {
 // A steer chooses the background policy only for tools that can survive losing their
 // foreground; the rest keep their old behaviour.
 func TestYieldPolicyNamesOnlyInterruptibleTools(t *testing.T) {
-	for _, name := range []string{"bash", "pwsh", "grep", "glob", "read_image", "web_search", "web_fetch"} {
+	for _, name := range []string{"bash", "pwsh", "grep", "glob", "web_search", "web_fetch"} {
 		if got := yieldPolicyFor(name); got != yieldToBackground {
 			t.Fatalf("%s policy = %v, want background", name, got)
 		}
@@ -132,7 +132,7 @@ func TestYieldPolicyNamesOnlyInterruptibleTools(t *testing.T) {
 	if got := yieldPolicyFor(askUserQuestionToolName); got != yieldToCancel {
 		t.Fatalf("ask policy = %v, want cancel", got)
 	}
-	for _, name := range []string{"write", "edit", applyPatchToolName, "read", "todo_write", "job_kill"} {
+	for _, name := range []string{"write", "edit", applyPatchToolName, "read", "read_image", "todo_write", "job_kill", "skill"} {
 		if got := yieldPolicyFor(name); got != yieldNotAllowed {
 			t.Fatalf("%s policy = %v, want not allowed", name, got)
 		}
@@ -145,5 +145,63 @@ func TestNoSteerLeavesTheCallAlone(t *testing.T) {
 	executor := &ToolExecutor{}
 	if _, yielded := executor.yieldToJob(context.Background(), ToolInvocation{Name: "grep"}, map[string]any{}); yielded {
 		t.Fatal("a call yielded with no steer and no session")
+	}
+}
+
+// A steer ends an approval, and the log records the outcome that says so.
+func TestApprovalInterruptWinsAndRecordsTheOutcome(t *testing.T) {
+	gate := newApprovalGate()
+	answer := gate.ask(ApprovalRequest{ID: "approval-1", Session: "s1", ToolName: "bash"})
+
+	if !gate.interrupt("approval-1") {
+		t.Fatal("the steer lost an unanswered approval")
+	}
+	select {
+	case outcome := <-answer:
+		if outcome != ApprovalInterrupted {
+			t.Fatalf("outcome = %q, want %q", outcome, ApprovalInterrupted)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the wait was never released")
+	}
+	// The entry is gone, so a decision arriving afterwards cannot win it.
+	if gate.settle("approval-1", ApprovalAllowedOnce) {
+		t.Fatal("a decision landed on an approval the steer already ended")
+	}
+}
+
+// Whichever arrives first owns the approval; both cannot win.
+func TestApprovalInterruptRacesADecisionDeterministically(t *testing.T) {
+	for attempt := 0; attempt < 100; attempt++ {
+		gate := newApprovalGate()
+		gate.ask(ApprovalRequest{ID: "approval-r", Session: "s1", ToolName: "bash"})
+
+		done := make(chan struct{})
+		var decided, interrupted bool
+		go func() {
+			defer close(done)
+			decided = gate.settle("approval-r", ApprovalAllowedOnce)
+		}()
+		interrupted = gate.interrupt("approval-r")
+		<-done
+
+		if decided && interrupted {
+			t.Fatalf("attempt %d: a decision and a steer both won", attempt)
+		}
+		if !decided && !interrupted {
+			t.Fatalf("attempt %d: neither won an unanswered approval", attempt)
+		}
+	}
+}
+
+// An interrupt for an approval that already ended changes nothing.
+func TestApprovalInterruptIgnoresASettledApproval(t *testing.T) {
+	gate := newApprovalGate()
+	gate.ask(ApprovalRequest{ID: "approval-2", Session: "s1", ToolName: "bash"})
+	if !gate.settle("approval-2", ApprovalRejected) {
+		t.Fatal("the decision was refused")
+	}
+	if gate.interrupt("approval-2") {
+		t.Fatal("a steer won an approval the person already decided")
 	}
 }

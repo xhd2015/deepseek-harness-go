@@ -217,7 +217,12 @@ type Runner struct {
 	cancels        map[string]context.CancelCauseFunc
 	onStatus       func(sessionID string, running bool)
 	pendingNotices map[string][]string
-	waking         map[string]bool
+	// compactionBackoff holds one session's retry state after a summarizer failure.
+	// A failure per step turns into a failure per second, and the log grows by two
+	// events each time; this is what stops a broken summarizer from writing that
+	// forever.
+	compactionBackoff map[string]*compactionRetry
+	waking            map[string]bool
 	// pendingFollowup marks a session whose next turn is already committed to the
 	// log. The follow-up must start only after the current turn has fully unwound,
 	// because Start refuses a session that is still running.
@@ -364,6 +369,7 @@ func New(cfg Config) *Runner {
 		maintenance:        map[string]bool{},
 		maintenanceCancels: map[string]context.CancelCauseFunc{},
 		pendingNotices:     map[string][]string{},
+		compactionBackoff:  map[string]*compactionRetry{},
 		pendingFollowup:    map[string]bool{},
 		approvals:          newApprovalGate(),
 		approvalWait:       5 * time.Minute,

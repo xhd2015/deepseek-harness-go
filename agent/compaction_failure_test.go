@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -341,5 +342,119 @@ func TestAnsweredRouteKeepsReadingLegacyLogs(t *testing.T) {
 	// own selection rather than failing the compaction.
 	if route.Provider == "" || route.Model == "" {
 		t.Fatalf("answeredRoute = %+v, want a usable route", selection)
+	}
+}
+
+// One failing summarizer must not be called once per step.
+//
+// The pressure check runs per step, and a failure used to be logged and forgotten:
+// one real session recorded 366 attempts, 363 of them the same provider error, two
+// events each. The retry bought nothing and buried the log.
+func TestAFailedSummarizerIsNotRetriedOnTheNextStep(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	calls := 0
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		calls++
+		return "", errors.New("provider error")
+	})
+	seedAnchoredPressure(t, runner, opened, 455_118)
+	turn := int64(1)
+
+	runner.compactUnderPressure(context.Background(), opened, &turn)
+	if calls != 1 {
+		t.Fatalf("summarizer calls = %d after one step, want 1", calls)
+	}
+	// The next steps happen while the window is still open.
+	for step := 0; step < 5; step++ {
+		runner.compactUnderPressure(context.Background(), opened, &turn)
+	}
+	if calls != 1 {
+		t.Fatalf("summarizer calls = %d after six steps, want the suppression to hold at 1", calls)
+	}
+
+	var ends int
+	for _, event := range opened.Events() {
+		if event.Type == session.EventCompactionEnd {
+			ends++
+		}
+	}
+	if ends != 1 {
+		t.Fatalf("compaction/end = %d, want one: a suppressed step must not write a pair", ends)
+	}
+}
+
+// The failure is readable without scanning the log for the newest compaction/end.
+func TestCompactionFailureReportsWhatWentWrong(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "", errors.New("summarizer call failed on llm-proxy-codex/gpt-6.2-sol")
+	})
+	seedAnchoredPressure(t, runner, opened, 455_118)
+	turn := int64(1)
+
+	if reason, consecutive, retryIn := runner.CompactionFailure(opened.ID()); reason != "" || consecutive != 0 || retryIn != 0 {
+		t.Fatalf("a fresh session reported a failure: %q %d %v", reason, consecutive, retryIn)
+	}
+
+	runner.compactUnderPressure(context.Background(), opened, &turn)
+	reason, consecutive, retryIn := runner.CompactionFailure(opened.ID())
+	if reason == "" {
+		t.Fatal("the failure was not reported")
+	}
+	if consecutive != 1 {
+		t.Fatalf("consecutive = %d, want 1", consecutive)
+	}
+	if retryIn <= 0 {
+		t.Fatalf("retryIn = %v, want a pending window", retryIn)
+	}
+}
+
+// A window that has passed lets the attempt through again, so an outage recovers.
+func TestTheSuppressionWindowExpires(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	calls := 0
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		calls++
+		return "", errors.New("provider error")
+	})
+	seedAnchoredPressure(t, runner, opened, 455_118)
+	turn := int64(1)
+
+	runner.compactUnderPressure(context.Background(), opened, &turn)
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	// Rewind the window instead of sleeping: the door is time, and the test owns it.
+	runner.mu.Lock()
+	runner.compactionBackoff[opened.ID()].until = time.Now().Add(-time.Second)
+	runner.mu.Unlock()
+
+	runner.compactUnderPressure(context.Background(), opened, &turn)
+	if calls != 2 {
+		t.Fatalf("calls = %d after the window passed, want the retry to be allowed", calls)
+	}
+}
+
+// A successful compaction clears the suppression, so the doubling starts over.
+func TestASuccessfulCompactionClearsTheSuppression(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "a summary", nil
+	})
+	seedAnchoredPressure(t, runner, opened, 455_118)
+	// A failure first, so there is something to clear.
+	runner.noteCompactionFailure(opened, errors.New("provider error"))
+	if _, consecutive, _ := runner.CompactionFailure(opened.ID()); consecutive != 1 {
+		t.Fatalf("consecutive = %d, want 1 before the success", consecutive)
+	}
+
+	runner.mu.Lock()
+	runner.compactionBackoff[opened.ID()].until = time.Now().Add(-time.Second)
+	runner.mu.Unlock()
+	turn := int64(1)
+	runner.compactUnderPressure(context.Background(), opened, &turn)
+
+	if reason, consecutive, retryIn := runner.CompactionFailure(opened.ID()); reason != "" || consecutive != 0 || retryIn != 0 {
+		t.Fatalf("a successful compaction left state behind: %q %d %v", reason, consecutive, retryIn)
 	}
 }

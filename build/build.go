@@ -221,23 +221,41 @@ func goCommand(override string) (string, error) {
 	return found, nil
 }
 
-// CopyFile copies src over dst.
+// CopyFile replaces dst with the contents of src atomically.
+//
+// Writing through dst (O_TRUNC) keeps the same inode. On macOS a binary is
+// ad-hoc signed, and overwriting it in place while it is mapped invalidates
+// its code pages: the kernel kills the running process with SIGKILL (Code
+// Signature Invalid) and a launch that catches the file mid-copy fails with
+// "Taskgated Invalid Signature". A sibling temp file renamed over dst gives
+// every reader either the complete old binary (still mapped by the old
+// process) or the complete new one, never a partial file.
 func CopyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }

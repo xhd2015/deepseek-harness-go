@@ -258,6 +258,22 @@ data: {"kind":"finished","restored":2,"failed":0}
 	if !d.ran("local-agent service restart dsh-go") {
 		t.Fatalf("the service was not restarted: %v", d.commandList())
 	}
+	if !d.ran("local-agent service stop dsh-go") {
+		t.Fatalf("the supervisor was not held stopped before the build: %v", d.commandList())
+	}
+	commands := d.commandList()
+	stopIdx, installIdx := -1, -1
+	for i, command := range commands {
+		if command == "local-agent service stop dsh-go" {
+			stopIdx = i
+		}
+		if strings.Contains(command, "script/install") {
+			installIdx = i
+		}
+	}
+	if stopIdx < 0 || installIdx < 0 || stopIdx > installIdx {
+		t.Fatalf("supervisor stop (%d) must precede the build (%d): %v", stopIdx, installIdx, commands)
+	}
 	if !strings.Contains(out, "pid 9123, was 4411") {
 		t.Fatalf("summary does not name both pids:\n%s", out)
 	}
@@ -296,6 +312,9 @@ func TestLegacyServerFallsBack(t *testing.T) {
 	}
 	if !d.ran("local-agent service restart dsh-go") {
 		t.Fatalf("the fallback did not restart: %v", d.commandList())
+	}
+	if d.ran("local-agent service stop dsh-go") {
+		t.Fatalf("a legacy server was stopped before the build: %v", d.commandList())
 	}
 }
 

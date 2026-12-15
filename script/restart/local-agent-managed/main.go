@@ -189,6 +189,7 @@ func run(args []string, d *deps) error {
 	say(d, "restarting %s on port %d", opts.service, port)
 	if opts.dryRun {
 		say(d, "would: POST %s", d.urlFor(port, shutdownPath))
+		say(d, "would: local-agent service stop %s after the drain, so the supervisor does not restart during the build", opts.service)
 		if !opts.noBuild {
 			say(d, "would: (cd %s && go run ./script/install --dir %s)", root, binDir)
 		}
@@ -214,6 +215,15 @@ func run(args []string, d *deps) error {
 		if drained, err := d.serviceByName(opts.service); err == nil &&
 			strings.EqualFold(drained.Status, "running") && drained.PID == before.PID {
 			return fmt.Errorf("the drain finished but the service still runs pid %s; something else is keeping it alive", before.PID)
+		}
+		// The drain ended the process on its own, so the supervisor saw an
+		// unexpected exit and its crash ladder is about to start a replacement
+		// while the build replaces the binary that replacement would execute.
+		// Keep it stopped until the new build is installed; the explicit
+		// restart below is what starts it.
+		say(d, "holding the supervisor stopped while the binary is replaced")
+		if err := d.run("", d.stdout, d.stderr, "local-agent", "service", "stop", opts.service); err != nil {
+			return fmt.Errorf("local-agent service stop %s: %w", opts.service, err)
 		}
 	}
 

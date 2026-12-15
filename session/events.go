@@ -8,7 +8,12 @@ const (
 	EventApprovalPolicy   = "approval/policy"
 	EventApprovalAsked    = "approval/asked"
 	EventApprovalDecided  = "approval/decided"
-	EventModelSelection   = "model/selection"
+	// EventQuestionInterrupted records that a steer ended one ask before anyone
+	// answered it. It exists because the call's own result cannot say so: an
+	// interrupted ask and a cancelled one both record an error result, and the
+	// board has to tell them apart after a reload.
+	EventQuestionInterrupted = "question/interrupted"
+	EventModelSelection      = "model/selection"
 	// EventAgentPreset records a preset switch the session made after creation.
 	EventAgentPreset    = "agent/preset"
 	EventRequestHeader  = "request/header"
@@ -58,23 +63,24 @@ var KnownEventTypes = map[string]bool{
 	EventPermissionPreset: true,
 	EventSandboxMode:      true,
 
-	EventApprovalPolicy:   true,
-	EventApprovalAsked:    true,
-	EventApprovalDecided:  true,
-	EventModelSelection:   true,
-	EventAgentPreset:      true,
-	EventRequestHeader:    true,
-	EventRequestContext:   true,
-	EventRequestFrame:     true,
-	EventTurnStart:        true,
-	EventTurnEnd:          true,
-	EventStepStart:        true,
-	EventStepEnd:          true,
-	EventUserMessage:      true,
-	EventSystemMessage:    true,
-	EventAssistantMessage: true,
-	EventAssistantAttempt: true,
-	EventToolCall:         true,
+	EventApprovalPolicy:      true,
+	EventApprovalAsked:       true,
+	EventQuestionInterrupted: true,
+	EventApprovalDecided:     true,
+	EventModelSelection:      true,
+	EventAgentPreset:         true,
+	EventRequestHeader:       true,
+	EventRequestContext:      true,
+	EventRequestFrame:        true,
+	EventTurnStart:           true,
+	EventTurnEnd:             true,
+	EventStepStart:           true,
+	EventStepEnd:             true,
+	EventUserMessage:         true,
+	EventSystemMessage:       true,
+	EventAssistantMessage:    true,
+	EventAssistantAttempt:    true,
+	EventToolCall:            true,
 
 	EventToolResult:              true,
 	EventMessageEdit:             true,

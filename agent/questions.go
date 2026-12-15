@@ -109,6 +109,11 @@ const (
 	QuestionCancelled = "cancelled"
 	// QuestionAborted means the turn itself was cancelled.
 	QuestionAborted = "aborted"
+	// QuestionInterrupted means a user message ended the wait before anyone
+	// answered. It is a separate word from Cancelled because the person did not
+	// decline: the board shows that difference, and a model that reads "cancelled"
+	// would take it for a refusal.
+	QuestionInterrupted = "interrupted"
 )
 
 // Errors the question paths report.
@@ -149,6 +154,10 @@ const (
 	qFateHandoff
 	// qFateCancelled is a wait the person (or its window) ended.
 	qFateCancelled
+	// qFateInterrupted is a wait a user message ended. It is not a cancel: the
+	// person did not decline, they said something else first, and the board shows
+	// the difference after a reload.
+	qFateInterrupted
 )
 
 // pendingQuestion is one ask in flight.
@@ -294,6 +303,26 @@ func (g *questionGate) confirmResult(key string) {
 	g.mu.Lock()
 	delete(g.inFlight, key)
 	g.mu.Unlock()
+}
+
+// interrupt ends one wait because a user message arrived.
+//
+// It reports whether this call won the arbitration. The comparison with settle and
+// drop happens under the same lock, so exactly one of "answered", "cancelled" and
+// "interrupted" can be sealed for one call — which is what keeps the log and the
+// card from disagreeing.
+func (g *questionGate) interrupt(key string) (*pendingQuestion, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	q, ok := g.pending[key]
+	if !ok {
+		return nil, false
+	}
+	if !g.sealLocked(q, qFateInterrupted, QuestionReply{Kind: QuestionInterrupted}, nil) {
+		return nil, false
+	}
+	delete(g.pending, key)
+	return q, true
 }
 
 // drop forgets one wait without answering it.
@@ -632,7 +661,35 @@ func (r *Runner) askQuestion(sess *session.Session, callID string, items []Quest
 		return QuestionReply{}, ErrQuestionNoPage
 	}
 	go r.notifyQuestion(request)
-	<-q.done
+	// The wait ends on an answer, a cancel, a handoff, or a user message. The last
+	// one is the only branch that needs the gate to arbitrate mid-wait, so the
+	// channel is read here rather than after the fact.
+	steer, already := r.registerYieldWait(sessionID)
+	if already {
+		// The message was queued before this wait existed. Yield now instead of
+		// blocking for a signal that already fired.
+		if r.interruptQuestion(sess, key, callID) {
+			r.withdrawQuestion(request, QuestionReply{Kind: QuestionInterrupted})
+			return QuestionReply{Kind: QuestionInterrupted}, nil
+		}
+	}
+	if steer != nil {
+		select {
+		case <-q.done:
+		case <-steer:
+			if r.interruptQuestion(sess, key, callID) {
+				if r.withdrawQuestion != nil {
+					r.withdrawQuestion(request, QuestionReply{Kind: QuestionInterrupted})
+				}
+				return QuestionReply{Kind: QuestionInterrupted}, nil
+			}
+			// The arbitration went to an answer or a cancel: fall through to the
+			// normal read, which is where that outcome is already waiting.
+			<-q.done
+		}
+	} else {
+		<-q.done
+	}
 	// The fate is sealed before done closes, so this read is ordered without a lock
 	// and cannot see a half-written answer.
 	switch q.fate {
@@ -649,6 +706,11 @@ func (r *Runner) askQuestion(sess *session.Session, callID string, items []Quest
 		// from the handoff snapshot, and a cancel here would take the card away from
 		// a person who is still being asked.
 		return QuestionReply{}, errQuestionHandoff
+	case qFateInterrupted:
+		if r.withdrawQuestion != nil {
+			r.withdrawQuestion(request, q.reply)
+		}
+		return q.reply, nil
 	default:
 		if r.withdrawQuestion != nil {
 			r.withdrawQuestion(request, q.reply)
@@ -658,6 +720,32 @@ func (r *Runner) askQuestion(sess *session.Session, callID string, items []Quest
 		}
 		return q.reply, nil
 	}
+}
+
+// interruptQuestion ends one wait because a user message arrived, and records it.
+//
+// The order is: arbitrate, then record. A call that lost the arbitration has already
+// been answered or cancelled, so nothing is written and nothing is claimed — the
+// answer that won keeps its result. A call that won is interrupted from this moment;
+// the event is the record of that, and a write that fails cannot undo it, which is
+// why the caller still yields.
+//
+// The reverse order would be worse: recording first would let an answer land between
+// the write and the arbitration, leaving a log that says "interrupted" about a call
+// the person actually answered.
+func (r *Runner) interruptQuestion(sess *session.Session, key, callID string) bool {
+	if r == nil || sess == nil {
+		return false
+	}
+	if _, won := r.questions.interrupt(key); !won {
+		return false
+	}
+	// The wait is sealed, so the person can no longer answer this call: the card
+	// must say so even if the next write fails.
+	if err := r.recordInterrupt(sess, callID, "steer"); err != nil {
+		r.logf("session %s: question %s interrupted but not recorded: %v", sess.ID(), callID, err)
+	}
+	return true
 }
 
 // SettleQuestion ends one in-flight ask with the reply its waterfall produced.

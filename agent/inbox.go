@@ -72,12 +72,21 @@ func (r *Runner) enqueue(sess *session.Session, req PromptRequest) error {
 	if req.Mode == QueueNextStep {
 		target, length = session.InboxNextStep, len(state.NextStep)
 	}
-	_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+	if _, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
 		Target:   target,
 		Start:    length,
 		Inserted: []session.InboxMessage{inboxMessageOf(req)},
-	})
-	return err
+	}); err != nil {
+		return err
+	}
+	// A steered message wakes the calls a running step is blocked in, so the
+	// correction reaches the model on the next request instead of after a tool that
+	// may run for many minutes. It is announced only after the queue row is
+	// durable: a wake-up for a message nobody can read would be a lie.
+	if req.Mode == QueueNextStep {
+		r.notifyYield(sess.ID())
+	}
+	return nil
 }
 
 // claimNextTurnPrompt takes the head of the next-turn queue, durably, and reports

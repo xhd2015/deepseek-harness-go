@@ -263,6 +263,9 @@ type Runner struct {
 	// entry lives exactly as long as its call, and a question that outlived its call
 	// is answered through the session's projection instead.
 	questions *questionGate
+	// yields wakes the calls blocked in this session when a steer arrives. It is
+	// the one signal a running step can act on mid-step; see agent/yield.go.
+	yields *yieldSignals
 	// notifyQuestion shows one ask to the page. Nil means this deployment cannot
 	// ask, so the call fails closed instead of waiting for nobody.
 	notifyQuestion func(QuestionRequest)
@@ -365,9 +368,13 @@ func New(cfg Config) *Runner {
 		approvals:          newApprovalGate(),
 		approvalWait:       5 * time.Minute,
 		questions:          newQuestionGate(),
+		yields:             newYieldSignals(),
 		waking:             map[string]bool{},
 	}
 	created.surface.Store(NewSurface(catalog, clients))
+	// The steer hook closes over the runner for the same reason the approval hook
+	// does: the signal belongs to the session's runner, not to the executor.
+	tools.yieldWait = created.registerYieldWait
 	runner = created
 	return created
 }

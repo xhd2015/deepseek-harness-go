@@ -589,10 +589,21 @@ func (e *ToolExecutor) jobOutput(ctx context.Context, inv ToolInvocation, args m
 		return ToolOutcome{Text: err.Error(), IsError: true}
 	}
 	if wait {
+		// A user message ends this wait without touching the job: the person has
+		// something to say now, and the job keeps producing output they can collect
+		// with another job_output.
+		steer, steerPending := e.yieldWaitFor(inv)
+		if steerPending {
+			return jobOutputResult(job, yieldReturned)
+		}
 		if waiter := job.registerWaiter(); waiter != nil {
 			timer := time.NewTimer(timeout)
+			stopped := false
 			select {
 			case <-waiter:
+			case <-steer:
+				stopped = true
+				job.removeWaiter(waiter)
 			case <-timer.C:
 				job.removeWaiter(waiter)
 			case <-ctx.Done():
@@ -601,6 +612,9 @@ func (e *ToolExecutor) jobOutput(ctx context.Context, inv ToolInvocation, args m
 				return ToolOutcome{Text: "[stopped: cancelled]", IsError: true}
 			}
 			timer.Stop()
+			if stopped {
+				return jobOutputResult(job, yieldReturned)
+			}
 		}
 	}
 	body := job.read()
@@ -616,6 +630,28 @@ func (e *ToolExecutor) jobOutput(ctx context.Context, inv ToolInvocation, args m
 	// status. A 256 KiB ring fills the result limit exactly, so without this the
 	// model would receive 256 KiB of the stream and nothing else.
 	return ToolOutcome{Text: fitToolResultText(body)}
+}
+
+// jobOutputResult renders what a job has produced so far, with a notice saying why
+// the wait ended. A wait that yields is not a failure: the job is still running and
+// its output is still readable.
+func jobOutputResult(job *backgroundJob, kind YieldKind) ToolOutcome {
+	body := job.read()
+	if body == "" {
+		body = "(no new output)"
+	}
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	return ToolOutcome{Text: fitToolResultText(body + job.statusLine() + "\n" + YieldNotice(kind, job.id))}
+}
+
+// yieldWaitFor reports the steer channel for one invocation.
+func (e *ToolExecutor) yieldWaitFor(inv ToolInvocation) (<-chan struct{}, bool) {
+	if e == nil || e.yieldWait == nil || inv.SessionID == "" {
+		return nil, false
+	}
+	return e.yieldWait(inv.SessionID)
 }
 
 // fitToolResultText keeps a result under the durable limit from its tail, with a

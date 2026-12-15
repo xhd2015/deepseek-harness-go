@@ -102,11 +102,25 @@ func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[st
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	// A steer can hand this command to a job without killing it, which is the
+	// point: the person's message arrives now, and the command keeps working.
+	steer, steerPending := r0YieldWait(e, inv)
+	if steerPending {
+		// The message was already queued when this call started: promote at once
+		// rather than running a command the model is about to be told to change.
+		if body, ok := e.promoteBash(inv, "bash", command, cmd, stdout, stderr, link, done); ok {
+			return YieldNotice(yieldPromoted, body), false
+		}
+	}
+
 	timedOut := false
 	cancelled := false
+	steered := false
 	var waitErr error
 	select {
 	case waitErr = <-done:
+	case <-steer:
+		steered = true
 	case <-timer.C:
 		timedOut = true
 		// Promote before killing: the command is still running, so a job can take
@@ -137,6 +151,13 @@ func (e *ToolExecutor) bash(ctx context.Context, inv ToolInvocation, args map[st
 		cancelled = true
 		_ = terminateProcessGroup(cmd)
 		waitErr = <-done
+	}
+	if steered {
+		// The same adoption a timeout uses: the process keeps running under a job,
+		// and the model collects the rest with job_output.
+		if body, ok := e.promoteBash(inv, "bash", command, cmd, stdout, stderr, link, done); ok {
+			return YieldNotice(yieldPromoted, body), false
+		}
 	}
 
 	exitCode := 0
@@ -208,6 +229,39 @@ func (w promotionWriter) Write(p []byte) (int, error) {
 	}
 	_, _ = w.tail.Write(p)
 	return len(p), nil
+}
+
+// promoteBash hands a running command to a background job and reports the job id.
+//
+// It is the one adoption path, used by both the timeout and the steer branch: a
+// second copy would drift, and the output seeding is exactly the part a copy gets
+// wrong — bytes produced before the hand-off must reach the job once, not twice.
+func (e *ToolExecutor) promoteBash(
+	inv ToolInvocation, kind, command string, cmd *exec.Cmd,
+	stdout, stderr *tailBuffer, link *promotionLink, done <-chan error,
+) (string, bool) {
+	if e.jobs == nil {
+		return "", false
+	}
+	job, err := e.jobs.adopt(inv, kind, command, stdout.String(), stderr.String(), done, func() {
+		_ = terminateProcessGroup(cmd)
+	})
+	if err != nil {
+		// A refused job (ownership cap) leaves the command running under its
+		// deadline, which is the behaviour before this path existed.
+		return "", false
+	}
+	link.linkWithSeed(job, "", "")
+	return job.id, true
+}
+
+// r0YieldWait reports the channel a tool should watch for a steer, and whether one
+// is already queued for this session.
+func r0YieldWait(e *ToolExecutor, inv ToolInvocation) (<-chan struct{}, bool) {
+	if e == nil || e.yieldWait == nil || inv.SessionID == "" {
+		return nil, false
+	}
+	return e.yieldWait(inv.SessionID)
 }
 
 // childEnvironment is the ambient environment minus credential-shaped names

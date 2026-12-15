@@ -88,6 +88,10 @@ type ToolExecutor struct {
 	// this deployment cannot show questions, so the call fails closed instead of
 	// waiting for a page that is not there.
 	askQuestion func(inv ToolInvocation, items []QuestionItem, timed bool, timeout time.Duration) (QuestionReply, error)
+	// yieldWait reports the channel a long call watches for a user message, and
+	// whether one is already queued. Nil means this executor cannot yield, which is
+	// the behaviour every tool had before steer could interrupt a step.
+	yieldWait func(sessionID string) (<-chan struct{}, bool)
 	// questionMode selects the model-facing schema, and questionTimeout is the
 	// timed schema's default foreground window.
 	questionMode    QuestionMode
@@ -619,6 +623,21 @@ func (e *ToolExecutor) dispatch(ctx context.Context, inv ToolInvocation) ToolOut
 	if args == nil {
 		args = map[string]any{}
 	}
+	// A steer reaches the calls that can lose their foreground without losing their
+	// work. bash and pwsh are intercepted inside their own wait because they will
+	// promote a running process; the rest are wrapped here, where the shape is the
+	// same for all of them: the computation keeps running and a job takes its result.
+	if yieldPolicyFor(inv.Name) == yieldToBackground && inv.Name != "bash" && inv.Name != "pwsh" {
+		if outcome, yielded := e.yieldToJob(ctx, inv, args); yielded {
+			return outcome
+		}
+	}
+	return e.runTool(ctx, inv, args)
+}
+
+// runTool runs one decoded call. The steer wrapper and the background job both come
+// here, so a tool body exists once.
+func (e *ToolExecutor) runTool(ctx context.Context, inv ToolInvocation, args map[string]any) ToolOutcome {
 	switch inv.Name {
 	case "bash":
 		text, failed := e.bash(ctx, inv, args)

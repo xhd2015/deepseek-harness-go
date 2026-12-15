@@ -174,6 +174,10 @@ func (e *ToolExecutor) askUserQuestion(ctx context.Context, inv ToolInvocation, 
 		return ToolOutcome{Text: QuestionAnswerText(reply)}
 	case QuestionTimedOut:
 		return ToolOutcome{Text: PendingQuestionText(callID)}
+	case QuestionInterrupted:
+		// Not an error: the question ended because the person said something else,
+		// and the model should read the message rather than treat this as a refusal.
+		return ToolOutcome{Text: YieldNotice(yieldSettled, "")}
 	case QuestionCancelled:
 		return ToolOutcome{Text: "the user cancelled ask_user_question", IsError: true}
 	case QuestionAborted:

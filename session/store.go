@@ -498,6 +498,32 @@ func (s *Store) Forget(id string) {
 	s.mu.Unlock()
 }
 
+// OpenIDs lists the sessions this process currently has loaded. It reads only
+// the in-memory handle table and never touches the disk: a status batch needs
+// the sessions the daemon can answer for, not every session under the root.
+func (s *Store) OpenIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]string, 0, len(s.open))
+	for id := range s.open {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// IsOpen reports whether one session is currently loaded in memory. It is the
+// in-memory counterpart of Exists: same id normalization, no disk I/O.
+func (s *Store) IsOpen(id string) bool {
+	normalized := NormalizeSessionID(id)
+	if strings.TrimSpace(normalized) == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.open[normalized]
+	return ok
+}
+
 // Exists reports whether the store holds any generation of one id, without
 // opening or activating it.
 func (s *Store) Exists(id string) bool {

@@ -79,13 +79,7 @@ func (s *Service) status(args json.RawMessage) (any, error) {
 	running := map[string]bool{}
 	ids := request.IDs
 	if ids == nil {
-		entries, err := s.cfg.Store.List()
-		if err != nil {
-			return nil, fail(CodeInternal, err.Error())
-		}
-		for _, entry := range entries {
-			ids = append(ids, entry.Header.ID)
-		}
+		ids = s.cfg.Store.OpenIDs()
 	}
 	for _, id := range ids {
 		id = session.NormalizeSessionID(id)
@@ -93,8 +87,10 @@ func (s *Service) status(args json.RawMessage) (any, error) {
 			continue
 		}
 		// An id this backend does not hold is unknown, not idle: absence from
-		// the answer is the only honest report.
-		if !s.cfg.Store.Exists(id) {
+		// the answer is the only honest report. Only loaded sessions are held
+		// in memory; asking the disk here would turn every status poll into a
+		// full scan of the sessions root.
+		if !s.cfg.Store.IsOpen(id) {
 			continue
 		}
 		if s.cfg.Runner == nil {

@@ -665,6 +665,50 @@ func TestStatusOmitsUnknownIDs(t *testing.T) {
 	}
 }
 
+// TestStatusReadsLoadedSessionsFromMemory proves session/status answers from
+// the loaded session table and never lists the persisted store: a session on
+// disk that this backend has not loaded is absent from both the unfiltered
+// answer and an explicit id query, while a loaded idle session still reports
+// false.
+func TestStatusReadsLoadedSessionsFromMemory(t *testing.T) {
+	f := newFixture(t)
+	loaded := f.createSession(t)
+	diskOnly := f.createSession(t)
+	if err := diskOnly.Close(); err != nil {
+		t.Fatalf("Close diskOnly: %v", err)
+	}
+	f.store.Forget(diskOnly.ID())
+	if !f.store.Exists(diskOnly.ID()) {
+		t.Fatalf("fixture: %s is not on disk", diskOnly.ID())
+	}
+
+	var filtered struct {
+		Running map[string]bool `json:"running"`
+	}
+	decode(t, f.invoke(t, "session/status", map[string]any{
+		"request": map[string]any{"ids": []string{loaded.ID(), diskOnly.ID()}},
+	}).mustSucceed(t), &filtered)
+	if running, ok := filtered.Running[loaded.ID()]; !ok || running {
+		t.Fatalf("loaded idle session = %v, %v", running, ok)
+	}
+	if _, ok := filtered.Running[diskOnly.ID()]; ok {
+		t.Fatalf("disk-only session %s reported as loaded", diskOnly.ID())
+	}
+
+	var all struct {
+		Running map[string]bool `json:"running"`
+	}
+	decode(t, f.invoke(t, "session/status", map[string]any{
+		"request": map[string]any{},
+	}).mustSucceed(t), &all)
+	if _, ok := all.Running[loaded.ID()]; !ok {
+		t.Fatalf("loaded session missing from unfiltered answer %v", all.Running)
+	}
+	if _, ok := all.Running[diskOnly.ID()]; ok {
+		t.Fatalf("unfiltered answer named disk-only session %s", diskOnly.ID())
+	}
+}
+
 // TestInjectPairingUsesAbsoluteSeqs is the agent-pro shape: a result names the seq
 // its call is about to occupy, which it cannot know from the reply yet.
 func TestInjectPairingUsesAbsoluteSeqs(t *testing.T) {

@@ -17,9 +17,27 @@ func newEventHub() *eventHub {
 }
 
 // subscribe registers one forwarded-event stream.
-func (h *eventHub) subscribe() chan []byte {
+//
+// `replay` is queued before the subscriber becomes visible, so a frame published
+// after this call cannot arrive before one published earlier: the whole point of a
+// replay is that the newcomer reads the same history an earlier subscriber saw.
+//
+// It exists because publishing to nobody is not the same as publishing to a client
+// that has not connected yet. A waterfall that opens while no page is attached
+// would otherwise be lost in that instant, and the question it names would stay
+// open for ever with no way for any later client to learn its eventId.
+func (h *eventHub) subscribe(replay [][]byte) chan []byte {
 	feed := make(chan []byte, eventBuffer)
 	h.mu.Lock()
+	for _, frame := range replay {
+		select {
+		case feed <- frame:
+		default:
+			// The replay alone overflows the buffer: the subscriber will read the
+			// prefix and the rest of the history is dropped, exactly like a live
+			// frame a slow reader could not keep up with.
+		}
+	}
 	h.subs[feed] = struct{}{}
 	h.mu.Unlock()
 	return feed

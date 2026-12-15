@@ -178,7 +178,9 @@ func (s *Service) Open(ctx context.Context, endpoint string, payload []byte, upl
 		if err != nil {
 			return nil, fail(CodeInternal, err.Error())
 		}
-		feed := s.events.subscribe()
+		// The replay is what makes a question asked before this page connected
+		// answerable: the frame carries the eventId `$events/result` must name.
+		feed := s.events.subscribe(s.waterfalls.pendingFrames())
 		return &eventsStream{
 			ready:  ready,
 			feed:   feed,

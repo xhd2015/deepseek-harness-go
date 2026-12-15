@@ -88,7 +88,7 @@ func newAskFixture(t *testing.T, question, mode string, timeout time.Duration) *
 	runner.SetQuestionWithdrawer(service.WithdrawQuestion)
 	return &askFixture{
 		fixture: &fixture{service: service, store: store, runner: runner, root: root},
-		feed:    service.events.subscribe(),
+		feed:    service.events.subscribe(nil),
 	}
 }
 

@@ -3,6 +3,9 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -38,15 +41,32 @@ type remoteEventRejection struct {
 }
 
 // waterfallGate carries pending questions between the host and the page.
+//
+// It keeps the frame as well as the answer channel. The frame is not decoration: a
+// page that connects while the question is still open has to be told what it is
+// looking at, and the frame is the only thing that names its eventId. Without it a
+// client that was not attached at publish time can never answer -- it opens the
+// event stream, receives nothing, and has no id to send `$events/result` for. That
+// is what made every dsh-go question unanswerable from a later connection, while
+// the same session answered normally in DSH, whose gateway re-delivers pending
+// events to each new owner stream.
 type waterfallGate struct {
 	mu      sync.Mutex
-	pending map[string]chan json.RawMessage
+	pending map[string]*pendingWaterfall
 	nextID  int64
+}
+
+// pendingWaterfall is one question the host is still waiting on.
+type pendingWaterfall struct {
+	// answer receives the client's decision; `$events/result` delivers through it.
+	answer chan json.RawMessage
+	// frame is the encoded waterfall, replayed to every new subscriber.
+	frame []byte
 }
 
 // newWaterfallGate builds an empty gate.
 func newWaterfallGate() *waterfallGate {
-	return &waterfallGate{pending: map[string]chan json.RawMessage{}}
+	return &waterfallGate{pending: map[string]*pendingWaterfall{}}
 }
 
 // ask registers a question and returns its id and the channel the answer arrives on.
@@ -54,19 +74,69 @@ func newWaterfallGate() *waterfallGate {
 // The id is minted here rather than by the caller: it is the correlation token both
 // frames carry, and one place to mint it means one place to get wrong.
 func (g *waterfallGate) ask() (string, chan json.RawMessage) {
-	answer := make(chan json.RawMessage, 1)
+	entry := &pendingWaterfall{answer: make(chan json.RawMessage, 1)}
 	g.mu.Lock()
 	g.nextID++
 	id := fmt.Sprintf("remote-event-%d", g.nextID)
-	g.pending[id] = answer
+	g.pending[id] = entry
 	g.mu.Unlock()
-	return id, answer
+	return id, entry.answer
+}
+
+// attach records the frame a registered question was published as.
+//
+// It is separate from ask because the id has to exist before the frame can carry
+// it, and a caller that fails to encode must not leave a frame-less entry behind.
+func (g *waterfallGate) attach(eventID string, frame []byte) {
+	g.mu.Lock()
+	if entry, ok := g.pending[eventID]; ok {
+		entry.frame = frame
+	}
+	g.mu.Unlock()
+}
+
+// pendingFrames is the encoded waterfall of every question still waiting, in the
+// order they were asked.
+//
+// A subscriber replays these on connect. Re-delivery is safe because the protocol
+// already defines a second decision on one eventId as an idempotent no-op, and
+// because each subscriber has its own channel: the same frame can be queued for
+// every one of them without any record of who has already seen it.
+func (g *waterfallGate) pendingFrames() [][]byte {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(g.pending))
+	for id, entry := range g.pending {
+		if len(entry.frame) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return waterfallSeq(ids[i]) < waterfallSeq(ids[j]) })
+	frames := make([][]byte, 0, len(ids))
+	for _, id := range ids {
+		frames = append(frames, g.pending[id].frame)
+	}
+	return frames
+}
+
+// waterfallSeq reads the sequence number out of a minted event id, so a replay is
+// ordered oldest-first. An unreadable id sorts first rather than failing.
+func waterfallSeq(eventID string) int64 {
+	suffix := strings.TrimPrefix(eventID, "remote-event-")
+	n, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // settle delivers one answer, reporting whether the question was still open.
 func (g *waterfallGate) settle(eventID string, value json.RawMessage) bool {
 	g.mu.Lock()
-	answer, ok := g.pending[eventID]
+	entry, ok := g.pending[eventID]
 	if ok {
 		delete(g.pending, eventID)
 	}
@@ -74,7 +144,7 @@ func (g *waterfallGate) settle(eventID string, value json.RawMessage) bool {
 	if !ok {
 		return false
 	}
-	answer <- value
+	entry.answer <- value
 	return true
 }
 
@@ -107,6 +177,9 @@ func (s *Service) requestWaterfall(event, agentID string, request map[string]any
 		s.logf("encode waterfall %q: %v", event, err)
 		return nil, false
 	}
+	// Keep the frame before publishing it: a client that connects after this call
+	// has to be told what it is answering, and only this frame names the eventId.
+	s.waterfalls.attach(eventID, frame)
 	s.events.publish(frame)
 	window := s.cfg.EventWait
 	if window <= 0 {
@@ -235,6 +308,11 @@ func (s *Service) publishWaterfall(event, agentID string, request map[string]any
 	// The answer channel is kept so the shared wait can settle; `$events/result`
 	// delivers through it.
 	_ = answer
+	// The frame is kept too, so a client that connects while this question is still
+	// open receives it on connect. Without that replay the question is answerable
+	// only by whoever happened to be attached at this instant, which is why a
+	// dsh-go ask could not be answered from the page that was opened later.
+	s.waterfalls.attach(eventID, frame)
 	s.events.publish(frame)
 	return eventID, nil
 }

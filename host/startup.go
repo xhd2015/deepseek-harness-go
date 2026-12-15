@@ -286,6 +286,17 @@ func (b *bootReporter) restoreOne(store *session.Store, runner restoreTarget, it
 		return mark
 	}
 	switch item.State {
+	case "handoff":
+		// A handed-off session is restored by restartFromQuestions above, which
+		// knows its call ids. Reaching here means the record claimed the state but
+		// carried no question, so there is nothing to publish and continuing would
+		// run the model against a step whose tool call has no result.
+		mark.Action, mark.State = "questions", "error"
+		mark.Error = "the handoff names no question to restore"
+		b.event("restore.session", map[string]any{
+			"id": item.ID, "action": mark.Action, "state": mark.State, "error": mark.Error,
+		})
+		return mark
 	case "aborted":
 		// The turn was stopped mid-flight, so continuing needs a prompt: the
 		// person asked for the work, the process went away, and this is where it

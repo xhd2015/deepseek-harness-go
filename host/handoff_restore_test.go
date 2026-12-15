@@ -147,3 +147,47 @@ func TestRestoreReportsAQuestionItCannotOpen(t *testing.T) {
 		t.Fatalf("the failure names no cause: %+v", restored.Restored[0])
 	}
 }
+
+// A session recorded as handed off but carrying no question is an error, not a
+// silent continue: continuing would ask the model to proceed on a step whose tool
+// call never got a result.
+func TestRestoreRefusesAHandoffWithNoQuestion(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewStore(filepath.Join(dir, "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	waiting, err := store.Create(t.TempDir(), "standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &ShutdownRecord{
+		StartedAt: time.Now().Add(-time.Minute), DeadlineAt: time.Now(),
+		PID: 1, Reason: "api",
+		Sessions: []ShutdownSession{{ID: waiting.ID(), State: "handoff", At: time.Now()}},
+		// No Questions: the state claims a handoff that has nothing to restore.
+	}
+	path := filepath.Join(dir, shutdownRecordFile)
+	if err := writeShutdownRecord(path, record); err != nil {
+		t.Fatal(err)
+	}
+
+	boot := newBootReporter(dir, func(string, ...any) {}, map[string]any{})
+	runner := &fakeRestore{}
+	boot.restoreFromHandoff(dir, store, runner, nil)
+
+	if len(runner.resumed) != 0 || len(runner.prompted) != 0 {
+		t.Fatalf("a handoff with no question was continued: %v / %v", runner.resumed, runner.prompted)
+	}
+	restored, err := readShutdownRecord(path)
+	if err != nil || restored == nil {
+		t.Fatalf("record = %v, %v", restored, err)
+	}
+	if len(restored.Restored) != 1 || restored.Restored[0].State != "error" {
+		t.Fatalf("marks = %+v, want one error mark", restored.Restored)
+	}
+	if restored.Restored[0].Error == "" {
+		t.Fatalf("the error names no cause: %+v", restored.Restored[0])
+	}
+}

@@ -146,3 +146,62 @@ func TestApprovalDecisionBeatsALaterSteer(t *testing.T) {
 		t.Fatalf("recorded outcome = %q, want %q: a later steer overwrote a decision", got, ApprovalRejected)
 	}
 }
+
+// The real wait arbitrates a decision and a steer through the gate, so exactly one
+// outcome is ever recorded — whichever of the two arrives first.
+//
+// These drive askApproval, not the gate in isolation: the defect this pins was in the
+// wait's own branch, which deleted the entry and assumed it had won.
+func TestApprovalWaitArbitratesADecisionAgainstASteer(t *testing.T) {
+	for attempt := 0; attempt < 60; attempt++ {
+		runner := New(Config{})
+		runner.SetApprovalWindow(2 * time.Second)
+		// The page is present but never answers on its own; the test does.
+		runner.SetApprovalNotifier(func(ApprovalRequest) {})
+		sess := newApprovalSession(t)
+		sess.SetBusy(true)
+
+		type result struct {
+			outcome ApprovalOutcome
+		}
+		done := make(chan result, 1)
+		go func() {
+			done <- result{runner.RequestEscalationForTest(sess, "bash", "call-a",
+				"danger-full-access", "workspace-write", "npm run build")}
+		}()
+
+		// A decision and a steer land in the same instant. Whichever takes the entry
+		// decides; the other must read that decision rather than overwrite it.
+		go runner.notifyYield(sess.ID())
+		time.Sleep(time.Duration(attempt%3) * time.Millisecond)
+		go func() {
+			id := waitForApprovalID(t, runner)
+			if id != "" {
+				runner.AnswerApproval(id, ApprovalAllowedOnce)
+			}
+		}()
+
+		got := <-done
+		if got.outcome != ApprovalInterrupted && got.outcome != ApprovalAllowedOnce {
+			t.Fatalf("attempt %d: outcome = %q, want an interruption or the decision", attempt, got.outcome)
+		}
+		// The record must agree with the outcome the wait reported.
+		if recorded := decidedOutcomeFor(t, sess, lastApprovalID(t, sess)); recorded != string(got.outcome) {
+			t.Fatalf("attempt %d: reported %q but recorded %q", attempt, got.outcome, recorded)
+		}
+		runner.Close()
+	}
+}
+
+// waitForApprovalID polls for the approval the runner is waiting on.
+func waitForApprovalID(t *testing.T, runner *Runner) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pending := runner.PendingApprovals(); len(pending) > 0 {
+			return pending[0].ID
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return ""
+}

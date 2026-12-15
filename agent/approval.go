@@ -96,13 +96,20 @@ func (g *approvalGate) interrupt(id string) bool {
 	return true
 }
 
-// take removes one entry without delivering an outcome. It is what the steer branch
-// uses: the wait already knows its outcome, and sending on the answer channel it is
-// no longer reading would block.
-func (g *approvalGate) take(id string) {
+// claim removes one entry and reports whether this caller owned it.
+//
+// It is the arbitration a steer takes against a decision: settle delivers and claims
+// in the same critical section, so whoever removes the entry decides the outcome.
+// The steer branch must use this rather than delete-and-assume, or a decision already
+// accepted would be reported as an interruption nobody made.
+func (g *approvalGate) claim(id string) bool {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.pending[id]; !ok {
+		return false
+	}
 	delete(g.pending, id)
-	g.mu.Unlock()
+	return true
 }
 
 // settle delivers one answer, reporting whether the question was still open.
@@ -221,10 +228,14 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 			go r.notifyApproval(request)
 			// A user message ends the wait without a decision: the person said
 			// something else first, and the board keeps the card to say so.
+			//
+			// The steer and a decision go through the same arbitration. Claiming the
+			// entry is what decides the winner: a decision that already took it owns
+			// the outcome, so a steer arriving at the same instant must read the
+			// decision rather than overwrite it with an interruption nobody made.
 			steer, steerPending := r.registerYieldWait(sess.ID())
-			if steerPending {
+			if steerPending && r.approvals.claim(id) {
 				outcome = ApprovalInterrupted
-				r.approvals.take(id)
 			} else {
 				// The wait is bounded by the same window the page is given: a
 				// decision that never arrives must release the call, not hold the
@@ -232,8 +243,13 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 				select {
 				case outcome = <-answer:
 				case <-steer:
-					outcome = ApprovalInterrupted
-					r.approvals.take(id)
+					if r.approvals.claim(id) {
+						outcome = ApprovalInterrupted
+					} else {
+						// The decision won the claim, so its outcome is the one that
+						// happened; read it rather than reporting an interruption.
+						outcome = <-answer
+					}
 				case <-time.After(r.approvalWindow()):
 					outcome = ApprovalUnavailable
 				}

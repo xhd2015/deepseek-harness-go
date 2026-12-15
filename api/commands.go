@@ -2,8 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
+	"github.com/xhd2015/deepseek-harness-go/agent"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -117,8 +119,19 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 		if s.cfg.Runner == nil {
 			return settle("error", "Compaction is unavailable: this backend has no runner.", 0)
 		}
-		compacted, compactErr := s.cfg.Runner.CompactNow(request.SessionID)
+		// The command's own identity travels with the fold: DSH passes
+		// `invocation.commandId` into `compactNow` and writes it on every event of
+		// the compaction (compaction-basic/src/index.ts, compaction/src/types.ts),
+		// which is how one `/compact` reads as one row whose summary a reader can
+		// resolve. Without it the checkpoint looked like an automatic fold and the
+		// command row pointed at a fold the log could not find.
+		compacted, compactErr := s.cfg.Runner.CompactCommand(request.SessionID, commandID)
 		if compactErr != nil {
+			if errors.Is(compactErr, agent.ErrCompactionSummary) {
+				// DSH's own wording (packages/compaction/command-compact): the row
+				// says what happened, the recorded attempt carries the reason.
+				return settle("error", "Compaction could not produce a useful summary. The attempt is recorded in the session log.", 0)
+			}
 			return settle("error", compactErr.Error(), 0)
 		}
 		if !compacted {

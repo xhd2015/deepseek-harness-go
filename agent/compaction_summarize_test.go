@@ -10,10 +10,10 @@ import (
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
-// TestSummaryFallsBackWhenTheModelFails keeps a compaction working even when the
-// summary call does not: refusing to compact would leave the session over its
-// window and unable to run at all.
-func TestSummaryFallsBackWhenTheModelFails(t *testing.T) {
+// TestSummarizerFailureKeepsHistoryAndRecordsTheAttempt is DSH's behaviour for a
+// summary the model could not write: the fold does not happen, every message
+// stays in place, and the attempt is in the log with its reason.
+func TestSummarizerFailureKeepsHistoryAndRecordsTheAttempt(t *testing.T) {
 	store := newTestStore(t)
 	runner := New(Config{
 		Catalog: budgetCatalog(), Provider: "big", Model: "big-model", Store: store,
@@ -30,26 +30,33 @@ func TestSummaryFallsBackWhenTheModelFails(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	before := len(opened.Events())
 	budget := &session.CompactionBudget{ContextWindowTokens: 100000, RetainTokens: 500, ThresholdTokens: 80000, WindowSource: "test"}
 	compacted, err := runner.compactSurface(context.Background(), opened, budget, nil, "")
-	if err != nil && !strings.Contains(err.Error(), "ineffective") {
-		t.Fatalf("a summarizer failure must not fail the compaction: %v", err)
+	if err == nil || !errors.Is(err, ErrCompactionSummary) {
+		t.Fatalf("a summarizer failure must surface as ErrCompactionSummary, got %v", err)
 	}
-	if !compacted {
-		t.Fatal("nothing was compacted after the summarizer failed")
+	if compacted {
+		t.Fatal("a failed summarizer must not report a compaction")
 	}
-	// The replacement is the model-free notice, not an empty summary.
-	var found bool
-	for _, event := range opened.Events() {
-		if event.Type == session.EventCompactionSummary {
-			found = true
-			if !strings.Contains(string(event.Data), "compacted") {
-				t.Fatalf("summary = %s", event.Data)
+	var start, end int
+	for _, event := range opened.Events()[before:] {
+		switch event.Type {
+		case session.EventCompactionSummary:
+			t.Fatalf("a failed attempt must not write a summary: %s", event.Data)
+		case session.EventUserMessage:
+			t.Fatalf("a failed attempt must not replace the span: %s", event.Data)
+		case session.EventCompactionStart:
+			start++
+		case session.EventCompactionEnd:
+			end++
+			if !strings.Contains(string(event.Data), "summarizer exploded") {
+				t.Fatalf("compaction/end must name the failure: %s", event.Data)
 			}
 		}
 	}
-	if !found {
-		t.Fatal("no summary event was written")
+	if start != 1 || end != 1 {
+		t.Fatalf("a failed attempt must record start+end, got start=%d end=%d", start, end)
 	}
 }
 

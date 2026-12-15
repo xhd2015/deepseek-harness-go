@@ -3,9 +3,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -18,6 +18,15 @@ import (
 // crosses the budget, and a manual `/compact` when the user asks for one. Both
 // write the same four events, so a reader cannot tell them apart except by the
 // reason recorded on the start event.
+
+// ErrCompactionSummary marks a compaction that produced no summary.
+//
+// The attempt is recorded in the session log and the history is untouched, so a
+// caller can tell this apart from a compaction that failed before it could pick
+// a range (no window, an empty result) and report DSH's own wording for it
+// (packages/compaction/command-compact: "Compaction could not produce a useful
+// summary. The attempt is recorded in the session log.").
+var ErrCompactionSummary = errors.New("compaction could not produce a useful summary")
 
 // Compaction defaults, matching DSH's basic backend.
 const (
@@ -50,9 +59,10 @@ type CompactionConfig struct {
 	RetainRatio float64
 	// HeadroomTokens overrides the default slack below the ratio.
 	HeadroomTokens int64
-	// Summarize writes the replacement text. Nil falls back to a model-free
-	// notice, because a compaction that cannot summarize should still free the
-	// window rather than refuse to run.
+	// Summarize writes the replacement text. A failure aborts this compaction and
+	// leaves the history untouched, the way DSH's summarize hook does: a fold
+	// without its summary would replace the model's actual history with a line
+	// that says a fold happened.
 	Summarize func(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error)
 	// SummarizeCall is Summarize plus the call facts the durable summary records
 	// (maxTokens, usage, rawOutput, llmStreamCall). Installed by SetSummarizer.
@@ -355,33 +365,29 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 			return false, err
 		}
 	}
-	summary := ""
-	call := SummaryCall{}
-	if cfg := r.cfg.Compaction; cfg != nil && cfg.SummarizeCall != nil {
-		produced, err := cfg.SummarizeCall(ctx, opened, *candidates)
-		if err != nil {
-			r.logf("session %s: summarize span: %v (falling back to the notice)", opened.ID(), err)
-		} else {
-			summary = strings.TrimSpace(produced.Text)
-			call = produced
+	// The fold's identity exists before the model is asked, so a failed attempt
+	// and a successful one describe the same span, route and command.
+	id := "compaction-" + session.NewID()
+	summary, call, err := r.summarizeForCompaction(ctx, opened, *candidates)
+	if err != nil {
+		// A summarizer failure is not a compaction. DSH records the attempt and
+		// closes it with an error, leaving every message in place
+		// (compaction-basic/src/region.ts: summarize throws, region appends
+		// `compaction/end` with `error`). Fabricating a notice instead replaced
+		// hundreds of messages with one line, and the log called it a success.
+		r.logf("session %s: summarize span: %v", opened.ID(), err)
+		if recordErr := opened.FailCompaction(session.CompactionFailureInput{
+			CompactionID:    id,
+			Turn:            turn,
+			Budget:          budget,
+			SourceCommandID: sourceCommandID,
+			Error:           err.Error(),
+		}); recordErr != nil {
+			r.logf("session %s: record failed compaction: %v", opened.ID(), recordErr)
 		}
-	} else if cfg != nil && cfg.Summarize != nil {
-		text, err := cfg.Summarize(ctx, opened, *candidates)
-		if err != nil {
-			// A summarizer failure must not fail the turn: the window still has to
-			// be freed, and the model-free notice is a usable replacement. The log
-			// keeps the reason so a summarizer that is always broken is visible.
-			r.logf("session %s: summarize span: %v (falling back to the notice)", opened.ID(), err)
-		} else {
-			summary = strings.TrimSpace(text)
-		}
+		return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
 	}
-	if summary == "" {
-		// A model-free replacement still frees the window, and saying so is more
-		// honest than a fabricated summary the next turn would read as history.
-		summary = fmt.Sprintf("(%d earlier messages were compacted.)", candidates.End-candidates.Start+1)
-	}
-	if summary != "" && budget != nil && budget.RetainTokens > 0 {
+	if budget != nil && budget.RetainTokens > 0 {
 		r.logf("session %s: compacted span %d..%d, window %d tokens (%s), retained %d",
 			opened.ID(), candidates.Start, candidates.End, budget.ContextWindowTokens, budget.WindowSource, budget.RetainTokens)
 	}
@@ -401,7 +407,6 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	if answered, _, _, routeErr := r.answeredRoute(opened); routeErr == nil {
 		provider, model = answered.Provider, answered.Model
 	}
-	id := "compaction-" + session.NewID()
 	// An automatic compaction records the reading that admitted it; a manual one
 	// (turn is nil) has no threshold behind it and nothing to explain.
 	var pressure *session.CompactionPressure

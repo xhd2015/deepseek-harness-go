@@ -89,7 +89,19 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 		}
 		switch event.Type {
 		case session.EventCompactionStart:
-			entry := &span{CompactionID: header.CompactionID, StartSeq: event.Seq}
+			// The command is named on the start as well as on the summary, so an
+			// attempt that never wrote a summary still answers to the row that
+			// asked for it (DSH writes `sourceCommandId` on every event of a
+			// manual compaction).
+			var payload struct {
+				SourceCommandID string `json:"sourceCommandId"`
+			}
+			_ = json.Unmarshal(event.Data, &payload)
+			entry := &span{
+				CompactionID:    header.CompactionID,
+				SourceCommandID: payload.SourceCommandID,
+				StartSeq:        event.Seq,
+			}
 			spans = append(spans, *entry)
 			open[header.CompactionID] = &spans[len(spans)-1]
 		case session.EventCompactionSummary, session.EventCompactionPrune:
@@ -173,6 +185,12 @@ func (s *Service) compactionSummary(args json.RawMessage) (any, error) {
 		return nil, fail(CodeNotFound, "this session's log has no compaction matching that row")
 	}
 	if !found {
+		// A fold that failed carries its reason on `compaction/end` (DSH records
+		// the failed attempt the same way). Saying so is the difference between
+		// "there is nothing to show" and "the summarizer refused this history".
+		if summary.Error != "" {
+			return nil, fail(CodeNotFound, "that compaction wrote no summary: "+summary.Error)
+		}
 		return nil, fail(CodeNotFound, "that compaction wrote no summary")
 	}
 	return summary, nil
@@ -185,15 +203,21 @@ type compactionSummaryEvent struct {
 	SummarySeq      int64  `json:"summarySeq"`
 	Summary         string `json:"summary"`
 	InputTruncated  bool   `json:"inputTruncated,omitempty"`
+	// Error is why the fold produced no summary, when the attempt was recorded as
+	// failed. Absent for a fold that wrote text.
+	Error string `json:"error,omitempty"`
 }
 
 // readCompactionSummaryEvent finds one fold's summary in a log.
 //
 // `found` says the summary event is there and carries text; `ok` says the fold is
 // there at all — its start event is enough. The two are separate so a caller can
-// tell "a fold this log does not know" from "a fold that produced no text".
+// tell "a fold this log does not know" from "a fold that produced no text". A
+// failed attempt is the second: its `compaction/end` says why, so the caller can
+// name the cause instead of leaving the reader with a bare absence.
 func readCompactionSummaryEvent(events []session.Event, compactionID, commandID string) (compactionSummaryEvent, bool, bool) {
 	known := false
+	failure := ""
 	for _, event := range events {
 		switch event.Type {
 		case session.EventCompactionStart:
@@ -230,9 +254,20 @@ func readCompactionSummaryEvent(events []session.Event, compactionID, commandID 
 				Summary:         text,
 				InputTruncated:  payload.InputTruncated,
 			}, true, true
+		case session.EventCompactionEnd:
+			var payload struct {
+				CompactionID    string `json:"compactionId"`
+				SourceCommandID string `json:"sourceCommandId"`
+				Error           string `json:"error"`
+			}
+			if json.Unmarshal(event.Data, &payload) != nil || !compactionMatches(payload.CompactionID, payload.SourceCommandID, compactionID, commandID) {
+				continue
+			}
+			known = true
+			failure = payload.Error
 		}
 	}
-	return compactionSummaryEvent{}, false, known
+	return compactionSummaryEvent{Error: failure}, false, known
 }
 
 // compactionMatches reports whether one fold's identities name the row asked for.

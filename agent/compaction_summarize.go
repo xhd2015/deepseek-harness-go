@@ -88,11 +88,39 @@ const (
 // summarizeSpan asks the session's own model to replace a span with prose.
 //
 // It makes exactly one attempt. A retry here would spend the turn's budget on a
-// second full prompt, and the caller already has a model-free fallback that keeps
-// compaction working: the point of the summary is quality, not correctness.
+// second full prompt: the point of the summary is quality, and a caller that
+// cannot get one records the attempt instead of inventing a replacement.
 func (r *Runner) summarizeSpan(ctx context.Context, opened *session.Session, span session.SeqRange) (string, error) {
 	call, err := r.summarizeSpanCall(ctx, opened, span)
 	return call.Text, err
+}
+
+// summarizeForCompaction runs whichever summarizer this runner was given.
+//
+// The two hooks are one operation with two envelopes, so a failure from either
+// is the same failure: the caller records the attempt and leaves the span
+// alone. Neither branch substitutes text of its own — a fold is the summary the
+// model wrote, or it did not happen.
+func (r *Runner) summarizeForCompaction(ctx context.Context, opened *session.Session, span session.SeqRange) (string, SummaryCall, error) {
+	cfg := r.cfg.Compaction
+	if cfg == nil {
+		return "", SummaryCall{}, errors.New("this deployment has no summarizer")
+	}
+	if cfg.SummarizeCall != nil {
+		call, err := cfg.SummarizeCall(ctx, opened, span)
+		if err != nil {
+			return "", SummaryCall{}, err
+		}
+		return strings.TrimSpace(call.Text), call, nil
+	}
+	if cfg.Summarize != nil {
+		text, err := cfg.Summarize(ctx, opened, span)
+		if err != nil {
+			return "", SummaryCall{}, err
+		}
+		return strings.TrimSpace(text), SummaryCall{}, nil
+	}
+	return "", SummaryCall{}, errors.New("this deployment has no summarizer")
 }
 
 // SummaryCall is one summarization call's output and the facts DSH records beside
@@ -147,7 +175,15 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		Purpose: llm.PurposeCompaction,
 	}, func(llm.Chunk) error { return nil })
 	if err != nil {
-		return SummaryCall{}, err
+		// Name the route in the failure. A summary is written by the route that
+		// last answered, which after a model switch is not the route that wrote
+		// the history, and "why did compaction fail" is answered by that identity
+		// plus the provider's own code — not by the daemon's log. The code is the
+		// part a reader acts on (`invalid_encrypted_content` says "this history
+		// cannot be sent to this model"), so it travels beside the message rather
+		// than inside it.
+		return SummaryCall{}, fmt.Errorf("summarizer call failed on %s/%s (%s): %w",
+			route.Provider, route.Model, failureCodeOf(err), err)
 	}
 	text := strings.TrimSpace(completion.Text)
 	if text == "" {

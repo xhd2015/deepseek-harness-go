@@ -182,6 +182,15 @@ func (s *Session) Compact(input CompactionInput) error {
 	if input.Budget != nil {
 		start["budget"] = input.Budget
 	}
+	// The manual command is recorded on every event of the fold, not only on the
+	// summary: DSH writes `sourceCommandId` on start, summary, end and the
+	// checkpoint source (compaction/src/types.ts, compaction/src/checkpoint.ts).
+	// A reader holding the command row has only the command's identity, and the
+	// checkpoint is what its own projection skips — one missing field and one
+	// `/compact` shows up as two rows, the second of them unresolvable.
+	if input.SourceCommandID != "" {
+		start["sourceCommandId"] = input.SourceCommandID
+	}
 	if _, err := s.Append(EventCompactionStart, start); err != nil {
 		return err
 	}
@@ -228,7 +237,7 @@ func (s *Session) Compact(input CompactionInput) error {
 		// The kind is the marker a compacted reset looks for: it distinguishes the
 		// summary that replaced old history from a question the person asked. A
 		// reader that guessed from the text instead would keep summarizing summaries.
-		"source": map[string]any{"kind": "compact-checkpoint", "compactionId": input.CompactionID},
+		"source": compactCheckpointSource(input.CompactionID, input.SourceCommandID),
 		"role":   "user",
 		"id":     NewID(),
 	}
@@ -243,13 +252,96 @@ func (s *Session) Compact(input CompactionInput) error {
 	}); err != nil {
 		return err
 	}
-	if _, err := s.Append(EventCompactionEnd, map[string]any{
+	end := map[string]any{
 		"compactionId": input.CompactionID,
 		"turn":         input.Turn,
-	}); err != nil {
+	}
+	if input.SourceCommandID != "" {
+		end["sourceCommandId"] = input.SourceCommandID
+	}
+	if _, err := s.Append(EventCompactionEnd, end); err != nil {
 		return err
 	}
 	return nil
+}
+
+// compactCheckpointSource is the replacement's source: a marker a reader can
+// recognize as a fold rather than a question, and the identities that reach the
+// summary it stands for.
+//
+// It is a function so the success path and a reader that only inspects a source
+// agree on the shape; `sourceCommandId` is what tells a manual `/compact` that
+// this checkpoint is already spoken for by the command row (DSH's
+// `compactCheckpointSource`, compaction/src/checkpoint.ts).
+func compactCheckpointSource(compactionID, sourceCommandID string) map[string]any {
+	source := map[string]any{"kind": "compact-checkpoint", "compactionId": compactionID}
+	if sourceCommandID != "" {
+		source["sourceCommandId"] = sourceCommandID
+	}
+	return source
+}
+
+// CompactionFailureInput is an attempt that produced no summary.
+//
+// It is the manual command's error, a pressure trigger the summarizer could not
+// answer, or an overflow recovery that ran out of options. The fields are the
+// ones that make the attempt answerable later: which fold, which turn, which
+// command, and which route failed with what.
+type CompactionFailureInput struct {
+	// CompactionID names the attempt, allocated before the summarizer was called
+	// so a failure and a success describe the same fold.
+	CompactionID string
+	// Turn is the turn the attempt belongs to, or nil between turns.
+	Turn *int64
+	// Budget is the pressure an automatic trigger had resolved.
+	Budget *CompactionBudget
+	// SourceCommandID names the manual command that asked for it, when one did.
+	SourceCommandID string
+	// Error is why no summary was written, in the summarizer's own words.
+	Error string
+}
+
+// FailCompaction records an attempt that produced no summary, and nothing else.
+//
+// DSH writes `compaction/start` before summarizing and closes it with
+// `compaction/end` carrying `error` when the call fails
+// (compaction-basic/src/region.ts). No summary, no checkpoint, no surface op:
+// the range the attempt would have replaced stays exactly as it was, and the
+// next request still sees the history the model has been reading.
+//
+// The pair is also why a failed `/compact` is answerable at all: the daemon log
+// is not the only witness, and a reader can say which model failed and why
+// instead of showing a fold that never happened.
+func (s *Session) FailCompaction(input CompactionFailureInput) error {
+	if input.CompactionID == "" {
+		return fmt.Errorf("compaction id is required")
+	}
+	if strings.TrimSpace(input.Error) == "" {
+		return fmt.Errorf("compaction failure needs an error")
+	}
+	start := map[string]any{
+		"compactionId": input.CompactionID,
+		"turn":         input.Turn,
+	}
+	if input.Budget != nil {
+		start["budget"] = input.Budget
+	}
+	if input.SourceCommandID != "" {
+		start["sourceCommandId"] = input.SourceCommandID
+	}
+	if _, err := s.Append(EventCompactionStart, start); err != nil {
+		return err
+	}
+	end := map[string]any{
+		"compactionId": input.CompactionID,
+		"turn":         input.Turn,
+		"error":        input.Error,
+	}
+	if input.SourceCommandID != "" {
+		end["sourceCommandId"] = input.SourceCommandID
+	}
+	_, err := s.Append(EventCompactionEnd, end)
+	return err
 }
 
 // CompactPrune replaces one range with a model-free notice.

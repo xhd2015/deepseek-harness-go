@@ -364,14 +364,19 @@ func (r *Runner) appendAssistantMessage(
 	sess *session.Session, turn, step int, route modelconfig.Route,
 	completion llm.Completion, content []any, attempt *session.AssistantAttempt, interrupted bool,
 ) (int64, error) {
-	model := completion.Model
-	if model == "" {
-		model = route.Model
-	}
 	source := map[string]any{
 		"kind":     "model",
 		"provider": route.Provider,
-		"model":    model,
+		// The requested identity, not the name the provider echoed back: DSH
+		// records the model the request asked for and keeps the reported one in
+		// `responseModel` beside it (llm-pi-ai/src/replay.ts). A source that named
+		// the provider's spelling of the model was a route no catalog could
+		// resolve, so the summarizer fell back to whatever was selected now and
+		// summarized someone else's history.
+		"model": route.Model,
+	}
+	if completion.Model != "" && completion.Model != route.Model {
+		source["responseModel"] = completion.Model
 	}
 	if len(completion.Replay) > 0 && !interrupted {
 		// Record the prefix this response was produced under, so a later request

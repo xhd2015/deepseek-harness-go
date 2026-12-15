@@ -367,10 +367,10 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		// model: the runner re-resolves it per session, because a session routed to
 		// a smaller model must be compacted against that model's capacity.
 		//
-		// Summarize is model-written when the routed model can answer, and falls
-		// back to a model-free notice otherwise. Compaction has to work either way:
-		// refusing to compact because a summary call failed would leave a session
-		// over its window and unable to run at all.
+		// Summarize is model-written. A call that fails records the attempt and folds
+		// nothing, the way DSH's summarizer does: a fold without its summary would
+		// replace the model's history with a line saying a fold happened, and the log
+		// would then call a failure a success.
 		Compaction: &agent.CompactionConfig{ContextWindowTokens: compactionWindow(catalog)},
 		// Scheduled tasks live in the Host's storages directory; the runner only
 		// needs the service to answer the four tools.

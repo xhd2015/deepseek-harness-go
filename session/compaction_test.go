@@ -285,3 +285,130 @@ func TestCompactOverAPrunedRange(t *testing.T) {
 	}
 	t.Fatal("no compaction/summary row")
 }
+
+// TestCompactNamesTheCommandOnEveryEvent pins DSH's `sourceCommandId` on all four
+// places a manual `/compact` writes it (compaction/src/types.ts,
+// compaction/src/checkpoint.ts). A reader that holds the command row knows only
+// the command's identity: a fold that names it on the summary alone leaves the
+// checkpoint looking automatic, so one command draws two rows and the second of
+// them has no summary to open.
+func TestCompactNamesTheCommandOnEveryEvent(t *testing.T) {
+	opened := newProjectionSession(t)
+	for i := 0; i < 4; i++ {
+		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
+			"role": "user", "id": NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "message"}},
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	events := opened.Events()
+	span := SeqRange{Start: events[0].Seq, End: events[2].Seq}
+	if err := opened.Compact(CompactionInput{
+		CompactionID:       "compaction-cmd",
+		Summary:            "the first messages said hello",
+		Range:              span,
+		ShadowedTokenCount: 10,
+		Provider:           "p",
+		Model:              "m",
+		SourceCommandID:    "command-7",
+	}); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	seen := map[string]string{}
+	for _, event := range opened.Events() {
+		var payload map[string]any
+		if err := json.Unmarshal(event.Data, &payload); err != nil {
+			t.Fatalf("decode %s: %v", event.Type, err)
+		}
+		switch event.Type {
+		case EventCompactionStart, EventCompactionSummary, EventCompactionEnd:
+			if got, _ := payload["sourceCommandId"].(string); got != "command-7" {
+				t.Fatalf("%s sourceCommandId = %q, want the command", event.Type, got)
+			}
+			seen[event.Type] = "yes"
+		case EventUserMessage:
+			source, _ := payload["source"].(map[string]any)
+			if source["kind"] != "compact-checkpoint" {
+				continue
+			}
+			if got, _ := source["sourceCommandId"].(string); got != "command-7" {
+				t.Fatalf("checkpoint sourceCommandId = %q, want the command", got)
+			}
+			seen["checkpoint"] = "yes"
+		}
+	}
+	if len(seen) != 4 {
+		t.Fatalf("events carrying the command = %v, want start, summary, end and checkpoint", seen)
+	}
+}
+
+// TestFailCompactionWritesStartAndEnd: an attempt that produced no summary is a
+// start and an end carrying the reason, and nothing more. DSH records the failed
+// attempt the same way (compaction-basic/src/region.ts), which is what lets a
+// reader answer "why is there no summary" instead of "there is none".
+func TestFailCompactionWritesStartAndEnd(t *testing.T) {
+	opened := newProjectionSession(t)
+	for i := 0; i < 4; i++ {
+		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
+			"role": "user", "id": NewID(),
+			"content": []any{map[string]any{"type": "text", "text": "message"}},
+		}); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+	before := len(opened.Events())
+	if err := opened.FailCompaction(CompactionFailureInput{
+		CompactionID:    "compaction-failed",
+		SourceCommandID: "command-9",
+		Error:           "summarizer call failed on p/m: invalid_encrypted_content",
+	}); err != nil {
+		t.Fatalf("fail compaction: %v", err)
+	}
+	after := opened.Events()[before:]
+	if len(after) != 2 {
+		t.Fatalf("a failed attempt wrote %d events, want just start and end", len(after))
+	}
+	if after[0].Type != EventCompactionStart || after[1].Type != EventCompactionEnd {
+		t.Fatalf("events = %s, %s", after[0].Type, after[1].Type)
+	}
+	var end struct {
+		CompactionID    string `json:"compactionId"`
+		SourceCommandID string `json:"sourceCommandId"`
+		Error           string `json:"error"`
+	}
+	if err := json.Unmarshal(after[1].Data, &end); err != nil {
+		t.Fatalf("decode end: %v", err)
+	}
+	if end.Error == "" || !strings.Contains(end.Error, "invalid_encrypted_content") {
+		t.Fatalf("end error = %q, want the summarizer's reason", end.Error)
+	}
+	if end.SourceCommandID != "command-9" {
+		t.Fatalf("end sourceCommandId = %q", end.SourceCommandID)
+	}
+	// The history is untouched: nothing was replaced, nothing was shadowed.
+	state := FoldCompaction(opened.Events())
+	if len(state.CompactedSeqs) != 0 {
+		t.Fatalf("a failed attempt shadowed %d seqs", len(state.CompactedSeqs))
+	}
+	if state.Started {
+		t.Fatal("a failed attempt left the compaction open")
+	}
+	for _, event := range after {
+		if event.SurfaceOp != nil {
+			t.Fatalf("a failed attempt wrote a surface op: %s", event.Type)
+		}
+	}
+}
+
+// TestFailCompactionRequiresAReason keeps an unexplained failure out of the log:
+// the error is the only thing that makes the recorded attempt useful.
+func TestFailCompactionRequiresAReason(t *testing.T) {
+	opened := newProjectionSession(t)
+	if err := opened.FailCompaction(CompactionFailureInput{CompactionID: "x"}); err == nil {
+		t.Fatal("a failure with no error was accepted")
+	}
+	if err := opened.FailCompaction(CompactionFailureInput{Error: "boom"}); err == nil {
+		t.Fatal("a failure with no compaction id was accepted")
+	}
+}

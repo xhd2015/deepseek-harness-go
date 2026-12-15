@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -28,6 +29,12 @@ func thresholdFixture(t *testing.T, window, maxTokens int) (*Runner, *session.Se
 		Compaction:           &CompactionConfig{},
 		Store:                store,
 		DisableTitleProvider: true,
+	})
+	// A compaction with no summarizer is a failure now, not a notice, so the
+	// fixture installs one the way the host does. A fixed text keeps these tests
+	// about the budget rather than about a model's wording.
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "stub summary", nil
 	})
 	opened := newTestSession(t, store)
 	return runner, opened

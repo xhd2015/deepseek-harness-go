@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -510,5 +512,140 @@ func TestServedEventsDropAnInvalidSurfaceOp(t *testing.T) {
 	surface := session.Event{Type: session.EventUserMessage, Seq: 1, Data: []byte(`{}`), SurfaceOp: session.SplitSurface}
 	if recordOf(surface).Event.SurfaceOp == nil {
 		t.Fatal("a user message lost its surfaceOp")
+	}
+}
+
+// TestCompactCommandReportsASummarizerRefusal: a `/compact` whose summary the
+// model refused is a failed command, not a success with smaller history. DSH
+// answers it with its own sentence (compaction/command-compact: "Compaction could
+// not produce a useful summary. The attempt is recorded in the session log.") and
+// folds nothing; the recorded attempt is what carries the reason.
+func TestCompactCommandReportsASummarizerRefusal(t *testing.T) {
+	f := newFixture(t)
+	f.runner.SetCompactionWindow(8000)
+	// The real refusal this incident produced: the summarizer replayed a span
+	// another provider had written and the route would not take it.
+	f.runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "", errors.New("summarizer call failed on p/m (invalid_encrypted_content): the encrypted content could not be verified")
+	})
+	opened := f.createSession(t)
+	fillPressured(t, opened)
+	before := len(opened.Surface())
+
+	value := f.invoke(t, "commands/execute", map[string]any{
+		"sessionId": opened.ID(),
+		"line":      "/compact",
+	}).mustSucceed(t)
+	var execution struct {
+		CommandID string `json:"commandId"`
+		Result    struct {
+			Kind string `json:"kind"`
+			Text string `json:"text"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(value, &execution); err != nil {
+		t.Fatalf("decode %s: %v", value, err)
+	}
+	if execution.Result.Kind != "error" {
+		t.Fatalf("result = %+v, want a failed command", execution.Result)
+	}
+	want := "Compaction could not produce a useful summary. The attempt is recorded in the session log."
+	if execution.Result.Text != want {
+		t.Fatalf("text = %q, want %q", execution.Result.Text, want)
+	}
+
+	var sawSummary, sawCheckpoint, sawDone bool
+	for _, event := range opened.Events() {
+		switch event.Type {
+		case session.EventCompactionSummary:
+			sawSummary = true
+		case session.EventCommandDone:
+			var done struct {
+				Kind string `json:"kind"`
+			}
+			_ = json.Unmarshal(event.Data, &done)
+			if done.Kind != "error" {
+				t.Fatalf("command/done kind = %q, want error", done.Kind)
+			}
+			sawDone = true
+		case session.EventUserMessage:
+			var payload struct {
+				Source map[string]any `json:"source"`
+			}
+			_ = json.Unmarshal(event.Data, &payload)
+			if payload.Source["kind"] == "compact-checkpoint" {
+				sawCheckpoint = true
+			}
+		}
+	}
+	if sawSummary || sawCheckpoint {
+		t.Fatalf("a refused summary wrote summary=%v checkpoint=%v", sawSummary, sawCheckpoint)
+	}
+	if !sawDone {
+		t.Fatal("the command did not settle")
+	}
+	if after := len(opened.Surface()); after != before {
+		t.Fatalf("surface = %d rows, want the %d it had", after, before)
+	}
+	if _, err := f.runner.CompactCommand(opened.ID(), "cmd-retry"); err == nil {
+		t.Fatal("a retry with the same summarizer succeeded")
+	}
+}
+
+// TestCompactionSummaryReportsARefusedFold: the reader asked for the summary of a
+// fold that has none. "There is nothing to show" and "the summarizer refused this
+// history" are different answers, and the log's recorded error is what says which.
+func TestCompactionSummaryReportsARefusedFold(t *testing.T) {
+	f := newFixture(t)
+	f.runner.SetCompactionWindow(8000)
+	f.runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "", errors.New("summarizer call failed on p/m (invalid_encrypted_content): the encrypted content could not be verified")
+	})
+	opened := f.createSession(t)
+	fillPressured(t, opened)
+
+	value := f.invoke(t, "commands/execute", map[string]any{
+		"sessionId": opened.ID(),
+		"line":      "/compact",
+	}).mustSucceed(t)
+	var execution struct {
+		CommandID string `json:"commandId"`
+	}
+	if err := json.Unmarshal(value, &execution); err != nil {
+		t.Fatalf("decode %s: %v", value, err)
+	}
+
+	failure := f.invoke(t, "session/compactionSummary", map[string]any{
+		"request": map[string]any{"sessionId": opened.ID(), "sourceCommandId": execution.CommandID},
+	}).mustFail(t, CodeNotFound)
+	if !strings.Contains(failure.Message, "invalid_encrypted_content") {
+		t.Fatalf("message = %q, want the recorded reason", failure.Message)
+	}
+	if !strings.Contains(failure.Message, "p/m") {
+		t.Fatalf("message = %q, want the route that failed", failure.Message)
+	}
+
+	// The failed attempt is also visible on the fold report, with its reason.
+	report := f.invoke(t, "session/compaction", map[string]any{
+		"request": map[string]any{"sessionId": opened.ID()},
+	}).mustSucceed(t)
+	var spans struct {
+		Compactions []struct {
+			CompactionID    string `json:"compactionId"`
+			SourceCommandID string `json:"sourceCommandId"`
+			Error           string `json:"error"`
+		} `json:"compactions"`
+	}
+	if err := json.Unmarshal(report, &spans); err != nil {
+		t.Fatalf("decode %s: %v", report, err)
+	}
+	if len(spans.Compactions) != 1 {
+		t.Fatalf("compactions = %+v", spans.Compactions)
+	}
+	if spans.Compactions[0].Error == "" {
+		t.Fatalf("the failed attempt was reported without its reason: %+v", spans.Compactions[0])
+	}
+	if spans.Compactions[0].SourceCommandID != execution.CommandID {
+		t.Fatalf("sourceCommandId = %q, want %q", spans.Compactions[0].SourceCommandID, execution.CommandID)
 	}
 }

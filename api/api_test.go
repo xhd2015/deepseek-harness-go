@@ -84,6 +84,14 @@ func newFixture(t *testing.T) *fixture {
 		DisableTitleProvider: true,
 	})
 	t.Cleanup(runner.Close)
+	// Production installs the model-backed summarizer on every runner
+	// (host/host.go: SetSummarizeCall). A compaction with no summarizer is a
+	// recorded failure now rather than a fabricated notice, so the fixture
+	// installs one too. A fixed text keeps these assertions off the fake model's
+	// request count, which other tests in this package measure.
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "stub summary", nil
+	})
 	cwd := filepath.Join(root, "project")
 	service := New(Config{
 		Store:       store,

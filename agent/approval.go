@@ -233,7 +233,7 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 			// entry is what decides the winner: a decision that already took it owns
 			// the outcome, so a steer arriving at the same instant must read the
 			// decision rather than overwrite it with an interruption nobody made.
-			steer, steerPending := r.registerYieldWait(sess.ID())
+			steer, steerPending := r.registerYieldWait(sess)
 			if steerPending && r.approvals.claim(id) {
 				outcome = ApprovalInterrupted
 			} else {

@@ -154,14 +154,28 @@ func (y *yieldSignals) clear(sessionID string) {
 
 // registerYieldWait is what a running call calls before it blocks.
 //
-// It reports the channel to select on and whether a steer is already queued, so a
-// call that starts waiting after the message arrived yields immediately instead of
-// blocking until the next one.
-func (r *Runner) registerYieldWait(sessionID string) (<-chan struct{}, bool) {
-	if r == nil || r.yields == nil {
+// It reports the channel to select on and whether a steer is really waiting. The
+// durable queue answers the second question, never the in-memory flag: a flag can
+// outlive the message it announced — it did, and every tool then yielded at once,
+// which is what made an approval end before anyone could answer it.
+func (r *Runner) registerYieldWait(sess *session.Session) (<-chan struct{}, bool) {
+	if r == nil || r.yields == nil || sess == nil {
 		return nil, false
 	}
-	return r.yields.register(sessionID)
+	ch, _ := r.yields.register(sess.ID())
+	return ch, r.steerQueued(sess)
+}
+
+// steerQueued reports whether the session's next-step queue holds a message.
+//
+// A failure to read the queue answers false: the caller then waits normally, which is
+// the behaviour every call had before steer could interrupt a step.
+func (r *Runner) steerQueued(sess *session.Session) bool {
+	if r == nil || sess == nil {
+		return false
+	}
+	state, err := r.inboxState(sess)
+	return err == nil && len(state.NextStep) > 0
 }
 
 // notifyYield wakes the waits of one session after a steer was queued.

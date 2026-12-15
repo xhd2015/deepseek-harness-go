@@ -664,7 +664,7 @@ func (r *Runner) askQuestion(sess *session.Session, callID string, items []Quest
 	// The wait ends on an answer, a cancel, a handoff, or a user message. The last
 	// one is the only branch that needs the gate to arbitrate mid-wait, so the
 	// channel is read here rather than after the fact.
-	steer, already := r.registerYieldWait(sessionID)
+	steer, already := r.registerYieldWait(sess)
 	if already {
 		// The message was queued before this wait existed. Yield now instead of
 		// blocking for a signal that already fired.

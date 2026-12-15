@@ -258,10 +258,10 @@ func (e *ToolExecutor) promoteBash(
 // r0YieldWait reports the channel a tool should watch for a steer, and whether one
 // is already queued for this session.
 func r0YieldWait(e *ToolExecutor, inv ToolInvocation) (<-chan struct{}, bool) {
-	if e == nil || e.yieldWait == nil || inv.SessionID == "" {
+	if e == nil || e.yieldWait == nil || inv.Session == nil {
 		return nil, false
 	}
-	return e.yieldWait(inv.SessionID)
+	return e.yieldWait(inv.Session)
 }
 
 // childEnvironment is the ambient environment minus credential-shaped names

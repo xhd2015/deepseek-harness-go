@@ -648,10 +648,10 @@ func jobOutputResult(job *backgroundJob, kind YieldKind) ToolOutcome {
 
 // yieldWaitFor reports the steer channel for one invocation.
 func (e *ToolExecutor) yieldWaitFor(inv ToolInvocation) (<-chan struct{}, bool) {
-	if e == nil || e.yieldWait == nil || inv.SessionID == "" {
+	if e == nil || e.yieldWait == nil || inv.Session == nil {
 		return nil, false
 	}
-	return e.yieldWait(inv.SessionID)
+	return e.yieldWait(inv.Session)
 }
 
 // fitToolResultText keeps a result under the durable limit from its tail, with a

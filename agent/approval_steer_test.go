@@ -74,8 +74,9 @@ func TestSteerInterruptsAWaitingApproval(t *testing.T) {
 	sess := newApprovalSession(t)
 	sess.SetBusy(true)
 
-	// A steer that arrives while the approval waits.
-	runner.notifyYield(sess.ID())
+	// A steer that arrives while the approval waits. It is a queued message: the
+	// durable queue is what a waiting call reads, not the wake-up hint.
+	queueSteer(t, runner, sess)
 
 	outcome := runner.RequestEscalationForTest(sess, "bash", "call-approval", "danger-full-access", "workspace-write", "npm run build")
 	if outcome != ApprovalInterrupted {
@@ -85,6 +86,18 @@ func TestSteerInterruptsAWaitingApproval(t *testing.T) {
 	// The record survives the wait, which is what a reload redraws from.
 	if got := decidedOutcomeFor(t, sess, lastApprovalID(t, sess)); got != string(ApprovalInterrupted) {
 		t.Fatalf("recorded outcome = %q, want %q", got, ApprovalInterrupted)
+	}
+}
+
+// queueSteer puts one steer on the session's next-step queue and wakes the waits.
+func queueSteer(t *testing.T, runner *Runner, sess *session.Session) {
+	t.Helper()
+	if err := runner.enqueue(sess, PromptRequest{
+		Session: sess,
+		Content: []ContentPart{{Type: "text", Text: "do it differently"}},
+		Mode:    QueueNextStep,
+	}); err != nil {
+		t.Errorf("enqueue steer: %v", err)
 	}
 }
 
@@ -141,7 +154,7 @@ func TestApprovalDecisionBeatsALaterSteer(t *testing.T) {
 	if outcome != ApprovalRejected {
 		t.Fatalf("outcome = %q, want %q", outcome, ApprovalRejected)
 	}
-	runner.notifyYield(sess.ID())
+	queueSteer(t, runner, sess)
 	if got := decidedOutcomeFor(t, sess, lastApprovalID(t, sess)); got != string(ApprovalRejected) {
 		t.Fatalf("recorded outcome = %q, want %q: a later steer overwrote a decision", got, ApprovalRejected)
 	}
@@ -172,7 +185,7 @@ func TestApprovalWaitArbitratesADecisionAgainstASteer(t *testing.T) {
 
 		// A decision and a steer land in the same instant. Whichever takes the entry
 		// decides; the other must read that decision rather than overwrite it.
-		go runner.notifyYield(sess.ID())
+		go queueSteer(t, runner, sess)
 		time.Sleep(time.Duration(attempt%3) * time.Millisecond)
 		go func() {
 			id := waitForApprovalID(t, runner)
@@ -204,4 +217,52 @@ func waitForApprovalID(t *testing.T, runner *Runner) string {
 		time.Sleep(time.Millisecond)
 	}
 	return ""
+}
+
+// A claimed steer must not make the next approval end immediately.
+//
+// This is the regression: the in-memory wake-up outlived the message it announced, so
+// every later long call believed a steer was queued and yielded at once. An approval
+// ended before anyone could answer it, which is what "still asks for approval with
+// full permission, and shows no buttons" looked like.
+func TestAClaimedSteerDoesNotEndTheNextApproval(t *testing.T) {
+	runner := New(Config{})
+	t.Cleanup(runner.Close)
+	runner.SetApprovalWindow(2 * time.Second)
+	runner.SetApprovalNotifier(func(ApprovalRequest) {})
+
+	sess := newApprovalSession(t)
+	sess.SetBusy(true)
+
+	// A steer arrives, then the step boundary consumes it.
+	if err := runner.enqueue(sess, PromptRequest{
+		Session: sess,
+		Content: []ContentPart{{Type: "text", Text: "actually do it differently"}},
+		Mode:    QueueNextStep,
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, pending := runner.registerYieldWait(sess); !pending {
+		t.Fatal("the queued steer was not seen")
+	}
+	if _, err := runner.claimStepMessages(sess); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if _, pending := runner.registerYieldWait(sess); pending {
+		t.Fatal("a claimed steer still reports itself as queued")
+	}
+
+	// The next approval must wait for its own decision, not yield instantly.
+	start := time.Now()
+	outcome := runner.RequestEscalationForTest(sess, "bash", "call-after", "danger-full-access", "workspace-write", "echo hi")
+	elapsed := time.Since(start)
+	if outcome == ApprovalInterrupted {
+		t.Fatalf("the approval was interrupted with no steer queued (after %v)", elapsed)
+	}
+	if outcome != ApprovalUnavailable {
+		t.Fatalf("outcome = %q, want the window to expire", outcome)
+	}
+	if elapsed < time.Second {
+		t.Fatalf("the approval did not wait: %v", elapsed)
+	}
 }

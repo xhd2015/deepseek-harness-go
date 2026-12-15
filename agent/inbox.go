@@ -118,6 +118,11 @@ func (r *Runner) claimStepMessages(sess *session.Session) ([]session.InboxMessag
 	if _, err := sess.Append(session.EventAgentInboxSpliced, session.NextStepClaimSplice(state)); err != nil {
 		return nil, err
 	}
+	// The steer has been taken, so nothing is waiting any more. Leaving the wake-up
+	// armed would make every later long call believe a message is queued and yield at
+	// once -- an approval would end before anyone could answer it. Clearing happens
+	// here because this is the one place that consumes the queue.
+	r.clearYieldWait(sess.ID())
 	return append([]session.InboxMessage(nil), state.NextStep...), nil
 }
 

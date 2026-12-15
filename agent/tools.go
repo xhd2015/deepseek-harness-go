@@ -91,7 +91,7 @@ type ToolExecutor struct {
 	// yieldWait reports the channel a long call watches for a user message, and
 	// whether one is already queued. Nil means this executor cannot yield, which is
 	// the behaviour every tool had before steer could interrupt a step.
-	yieldWait func(sessionID string) (<-chan struct{}, bool)
+	yieldWait func(sess *session.Session) (<-chan struct{}, bool)
 	// questionMode selects the model-facing schema, and questionTimeout is the
 	// timed schema's default foreground window.
 	questionMode    QuestionMode

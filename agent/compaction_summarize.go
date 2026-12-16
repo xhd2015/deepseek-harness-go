@@ -195,6 +195,32 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		}
 	}
 	text := strings.TrimSpace(completion.Text)
+	if text == "" && len(req.Tools) > 0 {
+		// The model answered with a tool call instead of a summary, and an empty one
+		// at that: with the conversation's tool schema in front of it, this route
+		// sometimes reaches for a tool rather than writing the checkpoint. Asked
+		// without the schema, the same instruction produced a summary in every one of
+		// eight trials, so the retry is the schema's absence, not luck.
+		//
+		// It costs one extra call on the failing path only. A summary call carries no
+		// turn, so nothing else observes the second request.
+		retry := req
+		retry.Tools = nil
+		var retrySeen []string
+		retryCompletion, retryErr := client.Stream(callCtx, retry, func(chunk llm.Chunk) error {
+			if len(retrySeen) < compactionSummaryRawChunkChars && chunk.Text != "" {
+				retrySeen = append(retrySeen, chunk.Text)
+			}
+			return nil
+		})
+		if retryErr == nil {
+			if retryText := strings.TrimSpace(retryCompletion.Text); retryText != "" {
+				completion = retryCompletion
+				text = retryText
+				seen = retrySeen
+			}
+		}
+	}
 	if text == "" {
 		return SummaryCall{}, &summarizerFailure{
 			provider: route.Provider,

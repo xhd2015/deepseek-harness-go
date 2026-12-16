@@ -2,13 +2,10 @@ module github.com/xhd2015/deepseek-harness-go/compat
 
 go 1.25.10
 
-replace (
-	github.com/xhd2015/agent-pro => /Users/xhd2015/.wrk/worktrees/eluc-master-2026-12-14-eluc-not-found-session-dsh-2/external/agent-pro
-	github.com/xhd2015/deepseek-harness-go => ../
-)
+replace github.com/xhd2015/deepseek-harness-go => ../
 
 require (
-	github.com/xhd2015/agent-pro v0.0.0-00010101000000-000000000000
+	github.com/xhd2015/agent-pro v0.0.299
 	github.com/xhd2015/deepseek-harness-go v0.0.0-00010101000000-000000000000
 )
 

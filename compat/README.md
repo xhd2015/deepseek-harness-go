@@ -8,12 +8,10 @@ the contract from both ends:
 - `agent-pro`'s own `web.Client` creates, drafts, selects a model on, and queries
   a session served by this backend over HTTP.
 
-Both tests need `external/agent-pro`:
+Run the tests against the published agent-pro version in `go.mod`:
 
 ```sh
-wrk --bring agent-pro
 (cd compat && go test ./...)
 ```
 
-Without that worktree the module cannot resolve its `replace` and the tests are
-expected to fail at setup rather than silently pass.
+To test local agent-pro changes, run `wrk --bring agent-pro` at the repository root before running the tests.

@@ -646,6 +646,10 @@ func TestPromptRejectsUnsupportedContent(t *testing.T) {
 func TestDraftRoundTrip(t *testing.T) {
 	f := newFixture(t)
 	opened := f.createSession(t)
+	if err := opened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.store.Forget(opened.ID())
 
 	get := func() string {
 		value := f.invoke(t, "session/getDraft", map[string]any{
@@ -673,9 +677,17 @@ func TestDraftRoundTrip(t *testing.T) {
 		t.Fatalf("draft after clear = %q", got)
 	}
 
-	f.invoke(t, "session/getDraft", map[string]any{
-		"request": map[string]any{"sessionId": "missing"},
-	}).mustFail(t, CodeNotFound)
+	if f.store.IsOpen(opened.ID()) {
+		t.Fatal("draft operations opened the session")
+	}
+	for _, method := range []string{"session/getDraft", "session/setDraft"} {
+		f.invoke(t, method, map[string]any{
+			"request": map[string]any{"sessionId": "missing"},
+		}).mustFail(t, CodeNotFound)
+		f.invoke(t, method, map[string]any{
+			"request": map[string]any{"sessionId": " "},
+		}).mustFail(t, CodeBadRequest)
+	}
 }
 
 func TestModelCatalogAndSelection(t *testing.T) {

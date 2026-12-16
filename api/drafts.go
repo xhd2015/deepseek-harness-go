@@ -2,11 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
 // DraftVersion is the persisted draft record version.
@@ -126,7 +129,7 @@ func (s *Service) getDraft(args json.RawMessage) (any, error) {
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
 	}
-	if _, err := s.openSession(request.SessionID); err != nil {
+	if err := s.checkDraftSession(request.SessionID); err != nil {
 		return nil, err
 	}
 	return map[string]any{"text": s.drafts.Get(request.SessionID)}, nil
@@ -141,11 +144,28 @@ func (s *Service) setDraft(args json.RawMessage) (any, error) {
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
 	}
-	if _, err := s.openSession(request.SessionID); err != nil {
+	if err := s.checkDraftSession(request.SessionID); err != nil {
 		return nil, err
 	}
 	if err := s.drafts.Set(request.SessionID, request.Text); err != nil {
 		return nil, fail(CodeInternal, err.Error())
 	}
 	return map[string]any{"text": request.Text}, nil
+}
+
+// checkDraftSession validates the draft owner without loading its history.
+func (s *Service) checkDraftSession(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fail(CodeBadRequest, "sessionId is required")
+	}
+	if s.cfg.Store.IsOpen(id) {
+		return nil
+	}
+	if err := s.cfg.Store.CheckExists(id); err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return notFound(id)
+		}
+		return fail(CodeInternal, err.Error())
+	}
+	return nil
 }

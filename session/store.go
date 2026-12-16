@@ -524,19 +524,24 @@ func (s *Store) IsOpen(id string) bool {
 	return ok
 }
 
-// Exists reports whether the store holds any generation of one id, without
-// opening or activating it.
+// Exists reports whether the store holds a readable generation for the id.
 func (s *Store) Exists(id string) bool {
+	return s.CheckExists(id) == nil
+}
+
+// CheckExists resolves the current generation without reading events or taking
+// a write lease. It distinguishes a missing session from a storage error.
+func (s *Store) CheckExists(id string) error {
 	normalized := NormalizeSessionID(id)
-	if strings.TrimSpace(normalized) == "" {
-		return false
+	if normalized == "" {
+		return ErrNotFound
 	}
 	dir, err := s.logDir(normalized)
 	if err != nil {
-		return false
+		return err
 	}
 	_, err = resolveGeneration(dir, s.compression)
-	return err == nil
+	return err
 }
 
 // Close closes every cached session.

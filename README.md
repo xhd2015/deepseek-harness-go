@@ -40,7 +40,8 @@ with the same request envelopes the page uses, and discovery goes through
 `<data-dir>/web-listen.json`. The full SDK surface needed by the `agent-pro`
 client is implemented, including `session/inject`, `session/edit`,
 `session/fork`, `session/status`, `session/refreshModelCatalog` and
-`session/selectDefaultModel`.
+`session/selectDefaultModel`. Composer draft reads and writes validate the session
+without loading its history or taking its write lease.
 
 Deliberately out of scope for now: subagents, the terminal and PTY tools, queue
 steering, federation, compaction, and scheduled tasks. Background jobs are

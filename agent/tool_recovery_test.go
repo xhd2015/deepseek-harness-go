@@ -28,7 +28,9 @@ func TestEveryCommittedToolCallGetsAResult(t *testing.T) {
 	for _, call := range calls[:1] {
 		runner.appendToolResult(opened, 1, 1, call, runner.executeTool(context.Background(), opened, call))
 	}
-	runner.answerMissingToolResults(opened, 1, 1, calls)
+	if err := runner.answerMissingToolResults(opened, 1, 1, calls); err != nil {
+		t.Fatal(err)
+	}
 
 	answered := map[int64]bool{}
 	for _, event := range opened.Events() {
@@ -51,7 +53,9 @@ func TestEveryCommittedToolCallGetsAResult(t *testing.T) {
 			before++
 		}
 	}
-	runner.answerMissingToolResults(opened, 1, 1, calls)
+	if err := runner.answerMissingToolResults(opened, 1, 1, calls); err != nil {
+		t.Fatal(err)
+	}
 	after := 0
 	for _, event := range opened.Events() {
 		if event.Type == session.EventToolResult {

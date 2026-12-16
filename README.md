@@ -233,7 +233,7 @@ disk. `--session-read-mib` sets the per-session storage read budget (default 32
 MiB). The store limits concurrent indexing and payload readers, and returns an
 explicit budget error when a single record cannot fit. Model context construction
 streams events and bounds the materialized messages separately from the on-disk
-history. The SQLite index also caches the reduced model context and its replay cursor. Opening a request synchronously catches up the cursor and pins a snapshot, so a later edit or compaction can advance the cache without changing an in-flight request. Deleting a session's `sink/` discards the rebuildable index and context cache. The session log supplies the data for the next read.
+history. The SQLite index also caches the reduced model context and its replay cursor. Opening a request synchronously catches up the cursor and pins a snapshot, so a later edit or compaction can advance the cache without changing an in-flight request. Deleting a session's `sink/` discards the rebuildable index and context cache. The session log supplies the data for the next read. Step recovery uses a mapping from tool call sequence to committed result sequence. The index records that mapping from the event envelope and advances it with the log checkpoint, including results that compaction later covers.
 
 HTTP request encoding walks projected messages into a bounded stream with a 16 MiB buffer ceiling. Encoded bodies can exceed that ceiling. Responses replay keeps the output items and signatures used to reconstruct requests. Provider metadata such as usage and echoed tool schemas stays in the log. Embedded callers can configure the storage read budget via `host.Options`.
 

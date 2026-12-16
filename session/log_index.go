@@ -58,7 +58,7 @@ func openLogIndex(path string, compression Compression, budget int, readSlots ch
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema + toolResultSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -99,13 +99,19 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	defer tx.Rollback()
 	if reset {
-		if _, err := tx.Exec("DELETE FROM event;" + clearModelContext); err != nil {
+		if _, err := tx.Exec("DELETE FROM event; DELETE FROM tool_result_source;" + clearModelContext); err != nil {
 			return err
 		}
 	}
 	var cacheReady bool
 	if err := tx.QueryRow(modelContextReady).Scan(&cacheReady); err != nil {
 		return err
+	}
+	toolResultReady := reset
+	if !reset {
+		if err := tx.QueryRow(toolResultsReady).Scan(&toolResultReady); err != nil {
+			return err
+		}
 	}
 	baseline := newBaselineFold(Header{})
 	if !reset {
@@ -176,7 +182,8 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 		updateContext := cacheReady && modelContextInput(event.Type) &&
 			(!modelContextPayload(event.Type) || order != nil)
 		needsBaseline := baseline.needsData(event.Type)
-		if needsBaseline || updateContext {
+		updateTools := toolResultReady && event.Type == EventToolResult
+		if needsBaseline || updateContext || updateTools {
 			if payload == nil {
 				file, err := os.Open(i.reader.artifact.path)
 				if err != nil {
@@ -184,17 +191,33 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 				}
 				payload = &payloadReader{artifactReader: i.reader, file: file}
 			}
-			current, err := payload.read(indexedRow{event.Seq, event.Offset, event.FrameEnd, event.Line, event.Length})
-			if err != nil {
-				return err
-			}
-			if updateContext {
-				if err := cacheModelContextEvent(tx, current); err != nil {
+			row := indexedRow{event.Seq, event.Offset, event.FrameEnd, event.Line, event.Length}
+			if needsBaseline || updateContext {
+				current, err := payload.read(row)
+				if err != nil {
 					return err
 				}
-			}
-			if needsBaseline {
-				baseline.apply(current)
+				if updateContext {
+					if err := cacheModelContextEvent(tx, current); err != nil {
+						return err
+					}
+				}
+				if needsBaseline {
+					baseline.apply(current)
+				}
+				if updateTools {
+					if err := indexToolResult(tx, current.Seq, current.SourceEventSeqs); err != nil {
+						return err
+					}
+				}
+			} else {
+				sources, err := payload.toolResultSources(row)
+				if err != nil {
+					return err
+				}
+				if err := indexToolResult(tx, event.Seq, sources); err != nil {
+					return err
+				}
 			}
 		}
 		if !needsBaseline {
@@ -214,6 +237,11 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	if cacheReady {
 		if _, err := tx.Exec("UPDATE model_context_ready SET cursor=? WHERE version=1", checkpoint); err != nil {
+			return err
+		}
+	}
+	if toolResultReady {
+		if _, err := tx.Exec(markToolResultsReady, checkpoint); err != nil {
 			return err
 		}
 	}
@@ -271,15 +299,23 @@ func (r *payloadReader) close() {
 }
 
 func (r *payloadReader) read(row indexedRow) (Event, error) {
+	raw, err := r.readRaw(row)
+	if err != nil {
+		return Event{}, err
+	}
+	return DecodeEvent(raw, row.seq)
+}
+
+func (r *payloadReader) readRaw(row indexedRow) ([]byte, error) {
 	if row.length <= 0 || row.length > int64(r.budget/4) {
-		return Event{}, ErrReadBudget
+		return nil, ErrReadBudget
 	}
 	if row.frameEnd == 0 {
 		raw := make([]byte, row.length)
 		if _, err := r.file.ReadAt(raw, row.offset); err != nil {
-			return Event{}, err
+			return nil, err
 		}
-		return DecodeEvent(raw, row.seq)
+		return raw, nil
 	}
 	if r.frame == nil || r.frameOffset != row.offset || r.nextLine > row.line {
 		if r.closeFrame != nil {
@@ -288,7 +324,7 @@ func (r *payloadReader) read(row indexedRow) (Event, error) {
 		}
 		decoder, err := r.frameReader(r.file, row.offset, row.frameEnd)
 		if err != nil {
-			return Event{}, err
+			return nil, err
 		}
 		r.frame, r.closeFrame = bufio.NewReaderSize(decoder, 32<<10), decoder.Close
 		r.frameOffset, r.nextLine = row.offset, 0
@@ -296,14 +332,14 @@ func (r *payloadReader) read(row indexedRow) (Event, error) {
 	for r.nextLine <= row.line {
 		raw, err := readLogLine(r.frame, r.budget/4)
 		if err != nil {
-			return Event{}, err
+			return nil, err
 		}
 		r.nextLine++
 		if r.nextLine-1 == row.line {
-			return DecodeEvent(raw, row.seq)
+			return raw, nil
 		}
 	}
-	return Event{}, io.ErrUnexpectedEOF
+	return nil, io.ErrUnexpectedEOF
 }
 
 func (i *logIndex) walk(ctx context.Context, query string, args []any, visit func(Event, int64) error) error {

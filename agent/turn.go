@@ -327,7 +327,10 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		if callErr != nil {
 			// A call appended before the failure has no result yet; answer it before
 			// the step ends so the history stays sendable.
-			r.answerMissingToolResults(sess, turn, step, calls)
+			if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+				r.logf("session %s: could not settle tool calls after append failed (%v): %v", sess.ID(), callErr, err)
+				return true
+			}
 			r.finishStepError(sess, turn, step, callErr)
 			return
 		}
@@ -346,7 +349,10 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		}
 		// Every committed call must be answered, including one whose tool never ran
 		// because the step was cancelled.
-		r.answerMissingToolResults(sess, turn, step, calls)
+		if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+			r.logf("session %s: could not settle tool calls before ending step %d: %v", sess.ID(), step, err)
+			return true
+		}
 		r.endStep(sess, turn, step)
 		// A graceful shutdown suspends the turn here, at the only point where
 		// nothing is in flight: every tool call has its result, the response is
@@ -988,54 +994,34 @@ func toolNamesOf(tools any) []string {
 // rejects such a history. dsh-go writes each result as the tool finishes, so the gap
 // is narrower -- a call whose tool never ran, or whose result could not be written,
 // still needs an answer.
-func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int, calls []pendingCall) {
-	// A handoff is the one case where a call deliberately has no result: filling
-	// one in would record the question as ended and lose the wait the next process
-	// is supposed to inherit.
-	if r.handoffFor(sess.ID()) {
-		return
-	}
-	if len(calls) == 0 {
-		return
-	}
-	answered := make(map[int64]bool, len(calls))
-	for _, call := range calls {
-		answered[call.seq] = false
-	}
-	if err := sess.WalkEvents(context.Background(), func(event session.Event) error {
-		for _, source := range event.SourceEventSeqs {
-			if _, wanted := answered[source]; wanted {
-				answered[source] = true
-			}
-		}
+func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int, calls []pendingCall) error {
+	// A handed-off question stays open for the next process.
+	if len(calls) == 0 || r.handoffFor(sess.ID()) {
 		return nil
-	}, session.EventToolResult); err != nil {
-		r.logf("session %s: read tool results: %v", sess.ID(), err)
-		return
 	}
+	sequences := make([]int64, 0, len(calls))
+	ids := make(map[int64]string, len(calls))
 	for _, call := range calls {
-		if answered[call.seq] {
-			continue
-		}
-		// The wording and code are the session repair module's: a call that started
-		// and lost its result is an unknown outcome, which the model must not retry
-		// blindly when the tool may have had side effects.
+		sequences = append(sequences, call.seq)
+		ids[call.seq] = call.block.ID
+	}
+	return sess.AppendMissingToolResults(context.Background(), sequences, func(seq int64) (json.RawMessage, error) {
+		// An interrupted tool may already have had side effects. Mark the
+		// outcome unknown so the model can check before it retries.
 		text, code, name := session.CloserWording(session.CloseCauseInterrupted, true)
-		data := map[string]any{
+		callID := ids[seq]
+		return session.EncodeData(map[string]any{
 			"turn": turn,
 			"step": step,
 			"message": map[string]any{
 				"id":         session.NewID(),
 				"role":       "tool",
-				"toolCallId": call.block.ID,
+				"toolCallId": callID,
 				"content":    []any{map[string]any{"type": "text", "text": text}},
-				"source":     map[string]any{"kind": "tool", "callId": call.block.ID},
+				"source":     map[string]any{"kind": "tool", "callId": callID},
 				"isError":    true,
 			},
 			"error": map[string]any{"name": name, "code": code},
-		}
-		if _, err := sess.AppendWithSource(session.EventToolResult, data, []int64{call.seq}); err != nil {
-			r.logf("session %s: recover tool result for call %s: %v", sess.ID(), call.block.ID, err)
-		}
-	}
+		})
+	})
 }

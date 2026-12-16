@@ -244,6 +244,10 @@ func (s *Session) AppendEvents(events []Event) ([]Event, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendEventsLocked(events)
+}
+
+func (s *Session) appendEventsLocked(events []Event) ([]Event, error) {
 	if s.closed {
 		return nil, errors.New("session: log is closed")
 	}

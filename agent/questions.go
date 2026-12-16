@@ -457,7 +457,10 @@ func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQue
 		r.logf("session %s: rebuild step calls: %v", sess.ID(), err)
 		return
 	}
-	r.answerMissingToolResults(sess, turn, step, calls)
+	if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+		r.logf("session %s: could not settle tool calls after question handoff: %v", sess.ID(), err)
+		return
+	}
 	r.endStep(sess, turn, step)
 	// Continue the turn the handoff left open: the model sees the answer it was
 	// waiting for, and nothing else in the history changed.

@@ -233,7 +233,9 @@ disk. `--session-read-mib` sets the per-session storage read budget (default 32
 MiB). The store limits concurrent indexing and payload readers, and returns an
 explicit budget error when a single record cannot fit. Model context construction
 streams events and bounds the materialized messages separately from the on-disk
-history. Embedded callers can configure the read budget via `host.Options`.
+history. Responses replay retains the output items needed by the next request.
+Provider metadata such as usage and echoed tool schemas stays in the log.
+Embedded callers can configure the read budget via `host.Options`.
 
 ## Runtime profiling
 

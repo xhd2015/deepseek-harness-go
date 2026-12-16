@@ -159,19 +159,8 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 				Role:    "assistant",
 				Content: assistantText(stored.Message.Content),
 				Blocks:  transcriptBlocks(stored.Message.Content),
-				Replay:  stored.Message.Source.ReplayState,
 			}
-			// The digest the response was produced under decides whether its
-			// signed thinking may be replayed (agent/prefix_binding.go).
-			var replay struct {
-				Response struct {
-					PrefixDigest string `json:"prefixDigest"`
-				} `json:"response"`
-			}
-			if json.Unmarshal(stored.Message.Source.ReplayState, &replay) == nil {
-				message.PrefixDigest = replay.Response.PrefixDigest
-			}
-			restoreSignatures(&message)
+			restoreRequestReplay(&message, stored.Message.Source.ReplayState)
 			messages = append(messages, message)
 			sources = append(sources, event.Seq)
 		case session.EventToolResult:
@@ -507,26 +496,38 @@ func transcriptBlocks(blocks []transcriptBlock) []llm.ContentBlock {
 	return out
 }
 
-// restoreSignatures copies provider replay signatures onto reasoning blocks.
-func restoreSignatures(message *llm.Message) {
-	if len(message.Replay) == 0 || len(message.Blocks) == 0 {
+// restoreRequestReplay keeps the provider output and signature data needed to
+// reconstruct a request from the durable replay envelope.
+func restoreRequestReplay(message *llm.Message, replay json.RawMessage) {
+	if len(replay) == 0 {
 		return
 	}
 	var envelope struct {
+		Response struct {
+			Output       json.RawMessage `json:"output"`
+			PrefixDigest string          `json:"prefixDigest"`
+		} `json:"response"`
 		Blocks []struct {
 			Type      string `json:"type"`
 			Signature string `json:"signature"`
 		} `json:"blocks"`
 	}
-	if err := json.Unmarshal(message.Replay, &envelope); err != nil {
+	if err := json.Unmarshal(replay, &envelope); err != nil {
 		return
 	}
-	if len(envelope.Blocks) != len(message.Blocks) {
-		return
+	message.PrefixDigest = envelope.Response.PrefixDigest
+	if output := envelope.Response.Output; len(output) > 0 {
+		const prefix = `{"response":{"output":`
+		message.Replay = make(json.RawMessage, 0, len(prefix)+len(output)+2)
+		message.Replay = append(message.Replay, prefix...)
+		message.Replay = append(message.Replay, output...)
+		message.Replay = append(message.Replay, '}', '}')
 	}
-	for i := range envelope.Blocks {
-		if envelope.Blocks[i].Type == "reasoning" {
-			message.Blocks[i].Signature = envelope.Blocks[i].Signature
+	if len(envelope.Blocks) == len(message.Blocks) {
+		for i, block := range envelope.Blocks {
+			if block.Type == "reasoning" {
+				message.Blocks[i].Signature = block.Signature
+			}
 		}
 	}
 }

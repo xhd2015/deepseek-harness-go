@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -127,6 +128,49 @@ func TestSpanReplayReadsRecordedPromptWithinBudget(t *testing.T) {
 	_, _, err = runner.spanReplay(t.Context(), opened, session.SeqRange{}, nil)
 	if !errors.Is(err, session.ErrReadBudget) {
 		t.Fatalf("replay error = %v, want %v", err, session.ErrReadBudget)
+	}
+}
+
+func TestModelHistoryBudgetsOnlyRequestReplayData(t *testing.T) {
+	store, err := session.NewStoreWithConfig(session.Config{Root: t.TempDir(), SessionBytes: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened := newTestSession(t, store)
+	runner := New(Config{Store: store})
+	const output = `[{"type":"reasoning","id":"reasoning-1","encrypted_content":"encrypted"}]`
+	for range 4 {
+		if _, err := opened.AppendSurface(session.EventAssistantMessage, map[string]any{
+			"message": map[string]any{
+				"content": []map[string]string{{"type": "reasoning", "text": "thinking"}},
+				"source": map[string]any{"replayState": map[string]any{
+					"response": map[string]any{
+						"output": json.RawMessage(output), "prefixDigest": "recorded-prefix",
+						"usage": strings.Repeat("x", 640<<10),
+					},
+					"blocks": []map[string]string{{"type": "reasoning", "signature": "recorded-signature"}},
+				}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	messages, _, err := runner.buildHistoryChecked(t.Context(), opened, session.SeqRange{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 5 {
+		t.Fatalf("got %d messages, want 5", len(messages))
+	}
+	for _, message := range messages[1:] {
+		if want := `{"response":{"output":` + output + `}}`; string(message.Replay) != want {
+			t.Fatalf("replay envelope has %d bytes, want %d", len(message.Replay), len(want))
+		}
+		if message.PrefixDigest != "recorded-prefix" || len(message.Blocks) != 1 || message.Blocks[0].Signature != "recorded-signature" {
+			t.Fatal("recorded prefix digest or reasoning signature was lost")
+		}
 	}
 }
 

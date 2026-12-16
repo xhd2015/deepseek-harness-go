@@ -214,6 +214,8 @@ DSH_GO_PROVIDER=commandcode \
 ./dist/dsh-go serve
 ```
 
+The Anthropic Messages client retries invalid tool arguments under the active model retry policy. A failed attempt is recorded in the session, and its tool calls cannot execute.
+
 ## Development
 
 A running DeepSeek Harness web UI is the source of truth for the frontend and a

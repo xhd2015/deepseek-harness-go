@@ -867,6 +867,7 @@ type wireAnthropicEvent struct {
 	Usage      *anthropicUsage `json:"usage"`
 	StopReason string          `json:"stop_reason"`
 	Error      *struct {
+		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -1052,8 +1053,13 @@ func (s *anthropicStreamState) event(payload []byte) error {
 		return s.finish()
 	case "error":
 		message := "provider error"
-		if event.Error != nil && event.Error.Message != "" {
-			message = event.Error.Message
+		if event.Error != nil {
+			if event.Error.Message != "" {
+				message = event.Error.Message
+			}
+			if event.Error.Code == codeInvalidToolArguments {
+				return &Failure{Code: codeInvalidToolArguments, Message: message}
+			}
 		}
 		return streamProviderFailure(message)
 	}
@@ -1073,8 +1079,11 @@ func (s *anthropicStreamState) finish() error {
 	}
 	if s.stopReason != "max_tokens" {
 		for _, block := range s.blocks {
-			if block.Type == "tool-call" && block.Arguments != "" && !json.Valid([]byte(block.Arguments)) {
-				return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed tool arguments"}
+			if block.Type != "tool-call" || block.Arguments == "" {
+				continue
+			}
+			if !strings.HasPrefix(strings.TrimSpace(block.Arguments), "{") || !json.Valid([]byte(block.Arguments)) {
+				return &Failure{Code: codeInvalidToolArguments, Message: fmt.Sprintf("tool %q arguments must be a valid JSON object", block.Name)}
 			}
 		}
 	}
@@ -1179,7 +1188,7 @@ func decodeAnthropicJSONAnswer(ctx context.Context, body io.Reader, emit func(Ch
 				return err
 			}
 		case "tool-call":
-			if len(item.Input) > 0 && string(item.Input) != "null" {
+			if len(item.Input) > 0 {
 				block.Arguments = string(item.Input)
 			}
 			if block.Arguments == "" {

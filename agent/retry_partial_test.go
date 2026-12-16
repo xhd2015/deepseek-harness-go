@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -200,5 +201,84 @@ func TestNoRetryAfterPartialStreamWhenNotRetryable(t *testing.T) {
 	}
 	if got := model.callCount(); got != 1 {
 		t.Fatalf("model calls = %d, want 1", got)
+	}
+}
+
+func anthropicTodoToolReply(fragment string) string {
+	encoded, _ := json.Marshal(fragment)
+	return `data: {"type":"message_start","message":{"model":"m"}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"todo_call","name":"todo_write","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + string(encoded) + `}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+data: {"type":"message_stop"}
+
+`
+}
+
+func TestRetryInvalidAnthropicToolArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first string
+	}{
+		{"malformed JSON", anthropicTodoToolReply(`{"todos">`)},
+		{"non-object JSON", anthropicTodoToolReply(`[]`)},
+		{"proxy error", `event: error
+data: {"type":"error","error":{"type":"api_error","code":"INVALID_TOOL_ARGUMENTS","message":"tool input was not completed"}}
+
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			runner, opened := anthropicRetryFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch requests.Add(1) {
+				case 1:
+					_, _ = w.Write([]byte(tc.first))
+				case 2:
+					_, _ = w.Write([]byte(anthropicTodoToolReply(`{"todos":[{"content":"Verify recovery","status":"completed"}]}`)))
+				case 3:
+					_, _ = w.Write([]byte(anthropicWhole("done")))
+				default:
+					t.Error("unexpected model request")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}), llm.RetryPolicy{InitialDelayMs: 1, MaxDelayMs: 2})
+			if err := runRetryTurn(t, runner, opened); err != nil {
+				t.Fatal(err)
+			}
+			events := opened.Events()
+			if scheduled, started := retryEvents(events); scheduled != 1 || started != 1 || requests.Load() != 3 {
+				t.Fatalf("retries=%d/%d requests=%d, want 1/1 and 3 requests", scheduled, started, requests.Load())
+			}
+			counts := map[string]int{}
+			for _, event := range events {
+				counts[event.Type]++
+				if event.Type != session.EventLlmRetry {
+					continue
+				}
+				var retry struct {
+					Failure struct {
+						Code string `json:"code"`
+					} `json:"failure"`
+				}
+				if err := json.Unmarshal(event.Data, &retry); err != nil {
+					t.Fatal(err)
+				}
+				if retry.Failure.Code != "INVALID_TOOL_ARGUMENTS" {
+					t.Errorf("retry code = %q, want INVALID_TOOL_ARGUMENTS", retry.Failure.Code)
+				}
+			}
+			for _, kind := range []string{session.EventAssistantAttempt, session.EventToolCall, session.EventTodoWrite, session.EventToolResult} {
+				if counts[kind] != 1 {
+					t.Errorf("%s events = %d, want 1", kind, counts[kind])
+				}
+			}
+		})
 	}
 }

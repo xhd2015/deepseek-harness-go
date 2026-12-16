@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const codeInvalidToolArguments = "INVALID_TOOL_ARGUMENTS"
+
 // Defaults DSH ships for every provider unless a provider overrides them.
 const (
 	DefaultMaxRetries     = 5
@@ -26,7 +28,7 @@ const (
 // DefaultRetryableCodes is the failure set DSH retries by default.
 var DefaultRetryableCodes = []string{
 	"EMPTY_RESPONSE",
-	"INVALID_TOOL_ARGUMENTS",
+	codeInvalidToolArguments,
 	"RATE_LIMIT",
 	"SERVER",
 	"TIMEOUT",

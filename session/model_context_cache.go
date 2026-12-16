@@ -1,0 +1,359 @@
+package session
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const modelContextSchema = `
+CREATE TABLE IF NOT EXISTS model_context_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_item (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_edit (seq INTEGER PRIMARY KEY, text TEXT NOT NULL, deleted INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_offload (
+	seq INTEGER NOT NULL, image_index INTEGER NOT NULL, PRIMARY KEY(seq,image_index)
+);
+`
+
+const modelContextReady = `SELECT EXISTS(SELECT 1 FROM model_context_ready r
+	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=1)`
+
+const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload;`
+
+func modelContextPayload(kind string) bool {
+	return SurfaceType(kind) || kind == EventCompactionSummary
+}
+
+func modelContextInput(kind string) bool {
+	return modelContextPayload(kind) || kind == EventMessageEdit || kind == EventImageOffload
+}
+
+type cachedModelMessage struct {
+	Content    json.RawMessage `json:"content,omitempty"`
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	IsError    bool            `json:"isError,omitempty"`
+	Source     struct {
+		CallID      string          `json:"callId,omitempty"`
+		ReplayState json.RawMessage `json:"replayState,omitempty"`
+	} `json:"source"`
+}
+
+func cacheModelContextEvent(tx *sql.Tx, event Event) error {
+	switch event.Type {
+	case EventMessageEdit:
+		var body struct {
+			Edits []struct {
+				Seq     int64  `json:"seq"`
+				Text    string `json:"text"`
+				Deleted bool   `json:"deleted"`
+			} `json:"edits"`
+		}
+		if json.Unmarshal(event.Data, &body) != nil {
+			return nil
+		}
+		for _, edit := range body.Edits {
+			if _, err := tx.Exec(`INSERT INTO model_context_edit(seq,text,deleted) VALUES(?,?,?)
+				ON CONFLICT(seq) DO UPDATE SET text=excluded.text,deleted=deleted OR excluded.deleted`,
+				edit.Seq, edit.Text, edit.Deleted); err != nil {
+				return err
+			}
+		}
+	case EventImageOffload:
+		var body struct {
+			Targets []struct {
+				Seq     int64 `json:"seq"`
+				Indexes []int `json:"imageIndexes"`
+			} `json:"targets"`
+		}
+		if json.Unmarshal(event.Data, &body) != nil {
+			return nil
+		}
+		for _, target := range body.Targets {
+			for _, index := range target.Indexes {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO model_context_offload(seq,image_index) VALUES(?,?)", target.Seq, index); err != nil {
+					return err
+				}
+			}
+		}
+	default:
+		payload := event.Data
+		if event.Type == EventAssistantMessage || event.Type == EventToolResult || event.Type == EventSystemMessage {
+			var body struct {
+				Turn    int64              `json:"turn,omitempty"`
+				Step    int64              `json:"step,omitempty"`
+				Message cachedModelMessage `json:"message"`
+			}
+			if json.Unmarshal(payload, &body) == nil {
+				body.Message.Source.ReplayState = cacheRequestReplay(body.Message.Source.ReplayState)
+				payload, _ = json.Marshal(body)
+			}
+		}
+		_, err := tx.Exec("INSERT INTO model_context_item(seq,data) VALUES(?,?)", event.Seq, payload)
+		return err
+	}
+	return nil
+}
+
+func cacheRequestReplay(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var body struct {
+		Response struct {
+			Output       json.RawMessage `json:"output,omitempty"`
+			PrefixDigest string          `json:"prefixDigest,omitempty"`
+		} `json:"response"`
+		Blocks []struct {
+			Type      string `json:"type"`
+			Signature string `json:"signature,omitempty"`
+		} `json:"blocks,omitempty"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return nil
+	}
+	encoded, _ := json.Marshal(body)
+	return encoded
+}
+
+// ensureModelContext upgrades an index whose log cursor predates the cache.
+// Only active context rows and their edit and offload records need backfilling.
+func (i *logIndex) ensureModelContext(ctx context.Context) error {
+	var ready bool
+	if err := i.db.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil || ready {
+		return err
+	}
+	if err := i.reserveReader(ctx); err != nil {
+		return err
+	}
+	defer func() { <-i.readSlots }()
+	tx, err := i.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil || ready {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, clearModelContext); err != nil {
+		return err
+	}
+	file, err := os.Open(i.reader.artifact.path)
+	if err != nil {
+		return err
+	}
+	payload := payloadReader{artifactReader: i.reader, file: file}
+	defer payload.close()
+	rows, err := tx.QueryContext(ctx, eventLocations+` WHERE context_order IS NOT NULL OR type IN (?,?) ORDER BY seq`, EventMessageEdit, EventImageOffload)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row indexedRow
+		if err := rows.Scan(&row.seq, &row.offset, &row.frameEnd, &row.line, &row.length); err != nil {
+			return err
+		}
+		event, err := payload.read(row)
+		if err != nil {
+			return err
+		}
+		if err := cacheModelContextEvent(tx, event); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO model_context_ready(version,cursor) SELECT 1,value FROM checkpoint WHERE id=1
+		ON CONFLICT(version) DO UPDATE SET cursor=excluded.cursor`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ModelContextSnapshot is a stable, repeatable view of the reduced context.
+// Close it when its last request attempt completes. The writer can advance
+// while the reader serves an earlier version.
+type ModelContextSnapshot struct {
+	db     *sql.DB
+	tx     *sql.Tx
+	reader artifactReader
+}
+
+// ModelContextItem is one projected event and its current message overrides.
+type ModelContextItem struct {
+	Event    Event
+	Edit     *string
+	Offloads map[int]bool
+}
+
+// OpenModelContext catches the index up to the committed log and pins the
+// resulting SQLite version without holding the session lock during iteration.
+func (s *Session) OpenModelContext(ctx context.Context) (*ModelContextSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.syncIndexLocked(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.index.ensureModelContext(ctx); err != nil {
+		return nil, err
+	}
+	s.lastAccess = time.Now()
+	dsn := &url.URL{Scheme: "file", Path: s.index.path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=cache_size(-1024)&_pragma=temp_store(FILE)"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	snapshot := &ModelContextSnapshot{db: db, tx: tx, reader: s.index.reader}
+	// The first read pins the WAL snapshot before the session lock is released.
+	var ready bool
+	if err := tx.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil {
+		snapshot.Close()
+		return nil, err
+	}
+	if !ready {
+		snapshot.Close()
+		return nil, fmt.Errorf("session: model context cache fell behind while opening a request")
+	}
+	return snapshot, nil
+}
+
+// Close releases the read transaction and its connection.
+func (s *ModelContextSnapshot) Close() {
+	s.tx.Rollback()
+	s.db.Close()
+}
+
+// Follow the order index first so SQLite does not collect and sort message blobs.
+const orderedModelContext = ` FROM event e INDEXED BY context_events
+	CROSS JOIN model_context_item m ON m.seq=e.seq`
+
+const activeModelContext = orderedModelContext + `
+	LEFT JOIN model_context_edit edit ON edit.seq=m.seq
+	WHERE e.context_order IS NOT NULL AND COALESCE(edit.deleted,0)=0`
+
+// Walk visits effective context items in model order. A zero span includes all
+// items. It leaves event bodies on disk until their item is visited.
+func (s *ModelContextSnapshot) Walk(ctx context.Context, span SeqRange, visit func(ModelContextItem) error) error {
+	query := `SELECT e.seq,e.type,m.data,edit.text,
+		COALESCE((SELECT group_concat(image_index) FROM model_context_offload WHERE seq=m.seq),'')` + activeModelContext
+	var args []any
+	if span != (SeqRange{}) {
+		query += ` AND e.context_order BETWEEN (SELECT context_order FROM event WHERE seq=?)
+			AND (SELECT context_order FROM event WHERE seq=?)`
+		args = []any{span.Start, span.End}
+	}
+	rows, err := s.tx.QueryContext(ctx, query+" ORDER BY e.context_order", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item ModelContextItem
+		var edit sql.NullString
+		var offloads string
+		if err := rows.Scan(&item.Event.Seq, &item.Event.Type, &item.Event.Data, &edit, &offloads); err != nil {
+			return err
+		}
+		if edit.Valid {
+			item.Edit = &edit.String
+		}
+		if offloads != "" {
+			item.Offloads = make(map[int]bool)
+			for index := range strings.SplitSeq(offloads, ",") {
+				i, err := strconv.Atoi(index)
+				if err != nil {
+					return fmt.Errorf("session: read image offload: %w", err)
+				}
+				item.Offloads[i] = true
+			}
+		}
+		if err := visit(item); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// WalkNodes visits the reduced context nodes, including edited nodes that
+// still own a position in a replacement range.
+func (s *ModelContextSnapshot) WalkNodes(ctx context.Context, visit func(Event) error) error {
+	rows, err := s.tx.QueryContext(ctx, "SELECT e.seq,e.type,m.data"+orderedModelContext+
+		" WHERE e.context_order IS NOT NULL ORDER BY e.context_order")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var event Event
+		if err := rows.Scan(&event.Seq, &event.Type, &event.Data); err != nil {
+			return err
+		}
+		if err := visit(event); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// WalkToolResults visits the original tool result envelopes at the snapshot
+// cursor so compaction can preserve every field when replacing a result.
+func (s *ModelContextSnapshot) WalkToolResults(ctx context.Context, visit func(Event) error) error {
+	rows, err := s.tx.QueryContext(ctx, eventLocations+
+		" WHERE context_order IS NOT NULL AND type=? ORDER BY context_order", EventToolResult)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	file, err := os.Open(s.reader.artifact.path)
+	if err != nil {
+		return err
+	}
+	payload := payloadReader{artifactReader: s.reader, file: file}
+	defer payload.close()
+	for rows.Next() {
+		var row indexedRow
+		if err := rows.Scan(&row.seq, &row.offset, &row.frameEnd, &row.line, &row.length); err != nil {
+			return err
+		}
+		event, err := payload.read(row)
+		if err != nil {
+			return err
+		}
+		if err := visit(event); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// OpenToolAssistant reports the assistant event preceding a trailing tool round.
+func (s *ModelContextSnapshot) OpenToolAssistant(ctx context.Context) (int64, error) {
+	var kind string
+	err := s.tx.QueryRowContext(ctx, "SELECT e.type"+activeModelContext+
+		" AND e.type NOT IN (?,?) ORDER BY e.context_order DESC LIMIT 1", EventSystemMessage, "developer/message").Scan(&kind)
+	if err == sql.ErrNoRows || (err == nil && kind != EventToolResult) {
+		return -1, nil
+	}
+	if err != nil {
+		return -1, err
+	}
+	var seq int64
+	err = s.tx.QueryRowContext(ctx, "SELECT e.seq,e.type"+activeModelContext+
+		" AND e.type NOT IN (?,?,?) ORDER BY e.context_order DESC LIMIT 1", EventSystemMessage, "developer/message", EventToolResult).Scan(&seq, &kind)
+	if err == sql.ErrNoRows || (err == nil && kind != EventAssistantMessage) {
+		return -1, nil
+	}
+	return seq, err
+}

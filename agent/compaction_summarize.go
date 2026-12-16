@@ -131,21 +131,19 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		return SummaryCall{}, err
 	}
 	req := r.summaryRequest(opened, route, nil)
-	replayed, sources, err := r.spanReplay(ctx, opened, span, req.Tools)
+	frame, err := r.openSummaryContext(ctx, opened, span, req.Tools)
 	if err != nil {
 		return SummaryCall{}, err
 	}
-	if len(sources) <= 1 {
+	defer frame.close()
+	if err := frame.measure(ctx, route.Protocol == llm.ProtocolAnthropicMessages, nil); err != nil {
+		return SummaryCall{}, err
+	}
+	if frame.tokens == 0 {
 		return SummaryCall{}, errors.New("compaction range has no messages to replay")
 	}
-	req.Messages = replayed
-	promptTokens := estimateSummaryEnvelope(replayed[0], req.Tools)
-	var replayedChars int
-	for _, message := range replayed[1:len(sources)] {
-		tokens := estimateMessageTokens(message)
-		promptTokens += tokens
-		replayedChars += int(tokens) * charsPerToken
-	}
+	promptTokens := estimateSummaryEnvelope(llm.Message{Role: "system", Content: frame.system}, req.Tools) + frame.tokens
+	replayedChars := int(frame.tokens) * charsPerToken
 	window := int64(route.ContextWindow)
 	if window > 0 {
 		if promptTokens > summaryPromptLimit(window) {
@@ -161,7 +159,7 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var seen []string
-	completion, err := client.Stream(callCtx, req, func(chunk llm.Chunk) error {
+	completion, err := client.StreamSource(callCtx, req, frame.wireSystem, frame.source, func(chunk llm.Chunk) error {
 		// Kept only so a failure can say what arrived. A summary stream that ends
 		// empty is the one case where "the provider sent nothing" and "this build
 		// dropped what it sent" look identical, and the difference decides who fixes
@@ -266,25 +264,15 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 	return fallback, resolved, resolvedClient, nil
 }
 
-// spanReplay projects the entire selected prefix in surface order. The final
-// instruction belongs to the request and prevents replay of stale thinking in
-// a tool round that happens to end the prefix.
-func (r *Runner) spanReplay(ctx context.Context, opened *session.Session, span session.SeqRange, tools []llm.ToolDef) ([]llm.Message, []int64, error) {
-	messages, sources, err := r.buildHistoryChecked(ctx, opened, span)
-	if err != nil || len(messages) == 0 {
-		return nil, nil, err
-	}
+func (r *Runner) openSummaryContext(ctx context.Context, opened *session.Session, span session.SeqRange, tools []llm.ToolDef) (*modelRequestContext, error) {
 	prompt, ok, err := committedSystemPrompt(ctx, opened)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if ok {
-		messages[0].Content = prompt
+	if !ok {
+		prompt = r.systemPromptFor(opened)
 	}
-	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
-	toolSchema, _ := json.Marshal(tools)
-	messages, _ = bindThinkingToPrefix(messages, toolSchema)
-	return messages, sources, nil
+	return r.openRequestContext(ctx, opened, prompt, tools, span, compactionInstruction)
 }
 
 func estimateSummaryEnvelope(system llm.Message, tools []llm.ToolDef) int64 {
@@ -310,27 +298,26 @@ func summaryWindowError(promptTokens, window int64) error {
 
 // fitSummaryNodes moves the cut earlier when the projected prompt would exceed
 // the summarizer's window. Only a complete, tool-balanced prefix can be replaced.
-func (r *Runner) fitSummaryNodes(ctx context.Context, opened *session.Session, selected []session.Event, window int64) ([]session.Event, error) {
+func (r *Runner) fitSummaryNodes(ctx context.Context, opened *session.Session, selected []compactionNode, window int64) ([]compactionNode, error) {
 	if window <= 0 {
 		return selected, nil
 	}
 	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
 	tools := r.lastRequestTools(opened)
-	messages, sources, err := r.spanReplay(ctx, opened, span, tools)
+	frame, err := r.openSummaryContext(ctx, opened, span, tools)
 	if err != nil {
 		return nil, err
 	}
-	if len(sources) <= 1 {
+	defer frame.close()
+	prices := make(map[int64]int64, len(selected))
+	if err := frame.measure(ctx, false, func(seq, price int64) { prices[seq] = price }); err != nil {
+		return nil, err
+	}
+	if frame.tokens == 0 {
 		return nil, errors.New("compaction range has no messages to replay")
 	}
-	envelope := estimateSummaryEnvelope(messages[0], tools)
-	total := envelope
-	prices := make(map[int64]int64, len(sources)-1)
-	for i, seq := range sources[1:] {
-		price := estimateMessageTokens(messages[i+1])
-		prices[seq] = price
-		total += price
-	}
+	envelope := estimateSummaryEnvelope(llm.Message{Role: "system", Content: frame.system}, tools)
+	total := envelope + frame.tokens
 	limit := summaryPromptLimit(window)
 	if total <= limit {
 		return selected, nil

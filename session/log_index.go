@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,8 @@ CREATE INDEX IF NOT EXISTS message_events ON event(seq) WHERE message = 1;
 
 type logIndex struct {
 	db        *sql.DB
+	path      string
+	identity  os.FileInfo
 	reader    artifactReader
 	bus       *consumers.Bus
 	readSlots chan struct{}
@@ -50,16 +53,21 @@ func openLogIndex(path string, compression Compression, budget int, readSlots ch
 	if err := file.Close(); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", indexPath)
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: indexPath, RawQuery: "_txlock=immediate"}).String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
-	idx := &logIndex{db: db, reader: reader, readSlots: readSlots}
+	identity, err := os.Stat(indexPath)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	idx := &logIndex{db: db, path: indexPath, identity: identity, reader: reader, readSlots: readSlots}
 	idx.bus, err = consumers.New(reader, consumers.Options{
 		SessionDir: func(ref logreader.LogRef) (string, error) {
 			return filepath.Join(filepath.Dir(ref.Path), "sink"), nil
@@ -91,9 +99,13 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	defer tx.Rollback()
 	if reset {
-		if _, err := tx.Exec("DELETE FROM event"); err != nil {
+		if _, err := tx.Exec("DELETE FROM event;" + clearModelContext); err != nil {
 			return err
 		}
+	}
+	var cacheReady bool
+	if err := tx.QueryRow(modelContextReady).Scan(&cacheReady); err != nil {
+		return err
 	}
 	baseline := newBaselineFold(Header{})
 	if !reset {
@@ -148,6 +160,12 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 					return err
 				}
 				if first.Valid && last.Valid && first.Int64 <= last.Int64 {
+					if cacheReady {
+						if _, err := tx.Exec(`DELETE FROM model_context_item WHERE seq IN
+							(SELECT seq FROM event WHERE context_order BETWEEN ? AND ?)`, first.Int64, last.Int64); err != nil {
+							return err
+						}
+					}
 					if _, err := tx.Exec("UPDATE event SET context_order=NULL WHERE context_order BETWEEN ? AND ?", first.Int64, last.Int64); err != nil {
 						return err
 					}
@@ -155,7 +173,10 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 				}
 			}
 		}
-		if baseline.needsData(event.Type) {
+		updateContext := cacheReady && modelContextInput(event.Type) &&
+			(!modelContextPayload(event.Type) || order != nil)
+		needsBaseline := baseline.needsData(event.Type)
+		if needsBaseline || updateContext {
 			if payload == nil {
 				file, err := os.Open(i.reader.artifact.path)
 				if err != nil {
@@ -167,8 +188,16 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 			if err != nil {
 				return err
 			}
-			baseline.apply(current)
-		} else {
+			if updateContext {
+				if err := cacheModelContextEvent(tx, current); err != nil {
+					return err
+				}
+			}
+			if needsBaseline {
+				baseline.apply(current)
+			}
+		}
+		if !needsBaseline {
 			baseline.entry.applySummary(Event{Seq: event.Seq, Type: event.Type, Time: event.Time, SurfaceOp: op})
 		}
 		if _, err := insert.Exec(event.Seq, event.Type, event.Time, event.Offset, event.FrameEnd, event.Line, event.Length,
@@ -182,6 +211,11 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	if len(rawBaseline) > i.reader.budget/8 {
 		return fmt.Errorf("session: projection state: %w", ErrReadBudget)
+	}
+	if cacheReady {
+		if _, err := tx.Exec("UPDATE model_context_ready SET cursor=? WHERE version=1", checkpoint); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec("INSERT INTO checkpoint(id,value,baseline) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,baseline=excluded.baseline", checkpoint, rawBaseline); err != nil {
 		return err

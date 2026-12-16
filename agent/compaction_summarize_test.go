@@ -174,6 +174,27 @@ func TestModelHistoryBudgetsOnlyRequestReplayData(t *testing.T) {
 	}
 }
 
+// spanReplay projects the entire selected prefix in surface order. The final
+// instruction belongs to the request and prevents replay of stale thinking in
+// a tool round that happens to end the prefix.
+func (r *Runner) spanReplay(ctx context.Context, opened *session.Session, span session.SeqRange, tools []llm.ToolDef) ([]llm.Message, []int64, error) {
+	messages, sources, err := r.buildHistoryChecked(ctx, opened, span)
+	if err != nil || len(messages) == 0 {
+		return nil, nil, err
+	}
+	prompt, ok, err := committedSystemPrompt(ctx, opened)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ok {
+		messages[0].Content = prompt
+	}
+	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
+	toolSchema, _ := json.Marshal(tools)
+	messages, _ = bindThinkingToPrefix(messages, toolSchema)
+	return messages, sources, nil
+}
+
 // replayTexts is the message contents one replay sent, system head excluded.
 func replayTexts(replayed []llm.Message) []string {
 	texts := make([]string, 0, len(replayed))
@@ -210,7 +231,7 @@ func TestSpanReplayFitsWholePrefix(t *testing.T) {
 	runner, opened, span := replayFixture(t, "oldest", strings.Repeat("b", 16_000), "middle",
 		strings.Repeat("c", 75_000), "recent")
 	selected := span.SurfaceNodes(opened.Surface())
-	fitted, err := runner.fitSummaryNodes(t.Context(), opened, selected, 12_000)
+	fitted, err := runner.fitSummaryNodes(t.Context(), opened, compactionNodesOf(selected), 12_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +279,7 @@ func TestSpanReplayFitsBalancedPrefixAfterMessageDeletion(t *testing.T) {
 		},
 	})
 	selected := (session.SeqRange{Start: span.Start, End: result.Seq}).SurfaceNodes(opened.Surface())
-	fitted, err := runner.fitSummaryNodes(t.Context(), opened, selected, 5_000)
+	fitted, err := runner.fitSummaryNodes(t.Context(), opened, compactionNodesOf(selected), 5_000)
 	if err != nil {
 		t.Fatal(err)
 	}

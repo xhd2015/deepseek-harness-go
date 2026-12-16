@@ -46,7 +46,7 @@ func TestBalancedCutsSplitsAnOpenPair(t *testing.T) {
 	first := toolResultEvent(t, 1, 1, 1)
 	second := toolResultEvent(t, 2, 1, 1)
 	events := []session.Event{call, first, second}
-	cuts := balancedCuts(events, events)
+	cuts := balancedCuts(events, compactionNodesOf(events))
 	if !cuts[0] {
 		t.Fatal("the cut before the surface is always balanced")
 	}
@@ -67,7 +67,7 @@ func TestBalancedCutsClosesEndedSteps(t *testing.T) {
 	ended := session.Event{Seq: 2, Type: session.EventStepEnd, Data: []byte(`{"turn":1,"step":1}`)}
 	events := []session.Event{call, answered, ended}
 	surface := []session.Event{call, answered}
-	cuts := balancedCuts(events, surface)
+	cuts := balancedCuts(events, compactionNodesOf(surface))
 	if !cuts[2] {
 		t.Fatalf("a step/end left the pairing open: %v", cuts)
 	}
@@ -81,7 +81,7 @@ func TestBalancedCutsUseReplacementPosition(t *testing.T) {
 	replacement := toolResultEvent(t, 4, 1, 1)
 	cuts := balancedCuts(
 		[]session.Event{call, original, ended, next, replacement},
-		[]session.Event{call, replacement, next},
+		compactionNodesOf([]session.Event{call, replacement, next}),
 	)
 	if cuts[1] || !cuts[2] || !cuts[3] {
 		t.Fatalf("cuts = %v, want unbalanced only between the call and its result", cuts)
@@ -94,7 +94,7 @@ func TestBalancedCutsUseReplacementPosition(t *testing.T) {
 func TestBalancedCutsIgnoresAnOrphanResult(t *testing.T) {
 	result := toolResultEvent(t, 0, 1, 1)
 	events := []session.Event{result}
-	cuts := balancedCuts(events, events)
+	cuts := balancedCuts(events, compactionNodesOf(events))
 	if !cuts[1] {
 		t.Fatalf("an orphan result unbalanced the cut: %v", cuts)
 	}
@@ -138,4 +138,12 @@ func TestCompactionInstructionMatchesDSH(t *testing.T) {
 	if !strings.Contains(compactionInstruction, summaryOpenTag) {
 		t.Fatal("the prior-checkpoint rule must name the summary tag the reader looks for")
 	}
+}
+
+func compactionNodesOf(events []session.Event) []compactionNode {
+	nodes := make([]compactionNode, 0, len(events))
+	for _, event := range events {
+		nodes = append(nodes, compactionNodeOf(event))
+	}
+	return nodes
 }

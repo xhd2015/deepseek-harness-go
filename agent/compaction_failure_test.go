@@ -278,7 +278,7 @@ func TestAssistantSourceNamesTheRequestedModel(t *testing.T) {
 	}
 	if _, err := runner.appendAssistantMessage(opened, 1, 1, route, llm.Completion{
 		Model: "m-reported", FinishReason: "stop", Text: "hi",
-	}, []any{map[string]any{"type": "text", "text": "hi"}}, attempt, false); err != nil {
+	}, []any{map[string]any{"type": "text", "text": "hi"}}, attempt, false, ""); err != nil {
 		t.Fatalf("appendAssistantMessage: %v", err)
 	}
 	var source struct {

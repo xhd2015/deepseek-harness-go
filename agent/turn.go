@@ -276,26 +276,12 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// DSH sizes each request's output cap against what the window has left
 		// (pi-ai clampMaxTokensToContext); asking for the model's whole allowance
 		// while the prompt already fills the window is a refusal waiting to happen.
-		messages, _, err := r.buildHistoryChecked(ctx, sess, session.SeqRange{})
-		if err != nil {
-			if ctx.Err() != nil {
-				r.endStep(sess, turn, step)
-				r.endTurn(sess, turn, haltedReason(ctx))
-			} else {
-				r.finishStepError(sess, turn, step, err)
-			}
-			return false
-		}
-		messages, _ = r.bindThinkingToPrefix(sess, messages)
-		outputCap := clampOutputToContext(int64(route.MaxTokens), r.frameTokensForMessages(sess, messages), int64(route.ContextWindow))
-		completion, attempt, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
+		completion, attempt, prefixDigest, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
 			Model: route.Model,
 			// The model's own output cap, not a number invented here: a turn cut
 			// short by a ceiling the caller never chose reads exactly like a model
 			// that ran out of things to say, and sends the person to the wrong place.
-			ModelMaxTokens:  int(outputCap),
 			ReasoningEffort: route.ReasoningEffort,
-			Messages:        messages,
 			Tools:           r.tools.toolsFor(presetIDOf(sess)),
 			SessionID:       sess.ID(),
 		}, func() *session.AssistantAttempt {
@@ -305,11 +291,20 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			failed.Abandon()
 		})
 		if streamErr != nil {
+			if attempt == nil {
+				if ctx.Err() != nil {
+					r.endStep(sess, turn, step)
+					r.endTurn(sess, turn, haltedReason(ctx))
+				} else {
+					r.finishStepError(sess, turn, step, streamErr)
+				}
+				return false
+			}
 			r.settleFailedAttempt(ctx, sess, turn, step, route, attempt, completion, streamErr)
 			return errors.Is(streamErr, ErrCompactionSummary)
 		}
 		content := assistantContent(completion.Blocks, true)
-		seq, err := r.appendAssistantMessage(sess, turn, step, route, completion, content, attempt, false)
+		seq, err := r.appendAssistantMessage(sess, turn, step, route, completion, content, attempt, false, prefixDigest)
 		if err != nil {
 			attempt.Abandon()
 			r.finishStepError(sess, turn, step, err)
@@ -392,7 +387,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 
 func (r *Runner) appendAssistantMessage(
 	sess *session.Session, turn, step int, route modelconfig.Route,
-	completion llm.Completion, content []any, attempt *session.AssistantAttempt, interrupted bool,
+	completion llm.Completion, content []any, attempt *session.AssistantAttempt, interrupted bool, prefixDigest string,
 ) (int64, error) {
 	source := map[string]any{
 		"kind":     "model",
@@ -411,7 +406,7 @@ func (r *Runner) appendAssistantMessage(
 	if len(completion.Replay) > 0 && !interrupted {
 		// Record the prefix this response was produced under, so a later request
 		// replays its signed thinking only while that prefix still holds.
-		source["replayState"] = withPrefixDigest(completion.Replay, r.requestPrefixDigest(sess))
+		source["replayState"] = withPrefixDigest(completion.Replay, prefixDigest)
 	}
 	data := map[string]any{
 		"turn": turn,
@@ -699,7 +694,7 @@ func (r *Runner) settleFailedAttempt(
 		if len(visible) > 0 {
 			interrupted := completion
 			interrupted.Blocks = interruptibleBlocks(completion.Blocks)
-			seq, err := r.appendAssistantMessage(sess, turn, step, route, interrupted, visible, attempt, true)
+			seq, err := r.appendAssistantMessage(sess, turn, step, route, interrupted, visible, attempt, true, "")
 			if err == nil {
 				attempt.Settle(session.EventAssistantMessage, seq)
 				settled = true

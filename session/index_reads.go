@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -12,6 +13,20 @@ import (
 func (s *Session) syncIndexLocked(ctx context.Context) error {
 	if s.closed {
 		return fmt.Errorf("session: log is closed")
+	}
+	info, err := os.Stat(s.index.path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info == nil || !os.SameFile(info, s.index.identity) {
+		if err := s.index.db.Close(); err != nil {
+			return err
+		}
+		replacement, err := openLogIndex(s.index.reader.artifact.path, s.compression, s.store.sessionBytes, s.store.readSlots)
+		if err != nil {
+			return err
+		}
+		s.index = replacement
 	}
 	snapshot, err := s.index.sync(ctx, s.ID())
 	if err != nil {

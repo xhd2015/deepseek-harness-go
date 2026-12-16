@@ -85,34 +85,33 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 		return PruneResult{}, err
 	}
 	result := PruneResult{}
-	surface, err := opened.ReadModelContextEvents(context.Background(), session.SeqRange{}, session.EventToolResult)
+	ctx := context.Background()
+	snapshot, err := opened.OpenModelContext(ctx)
 	if err != nil {
 		return result, err
 	}
-	for _, event := range surface {
-		if event.Type != session.EventToolResult {
-			continue
-		}
+	defer snapshot.Close()
+	err = snapshot.WalkToolResults(ctx, func(event session.Event) error {
 		var payload struct {
 			Message json.RawMessage `json:"message"`
 		}
 		if json.Unmarshal(event.Data, &payload) != nil {
-			continue
+			return nil
 		}
 		var message map[string]any
 		if json.Unmarshal(payload.Message, &message) != nil {
-			continue
+			return nil
 		}
 		blocks, ok := message["content"].([]any)
 		if !ok {
-			continue
+			return nil
 		}
 		pruned, removed, err := pruneBlocksWith(blocks, policy)
 		if err != nil {
-			return result, err
+			return err
 		}
 		if pruned == nil {
-			continue
+			return nil
 		}
 		message["content"] = pruned
 		// The shadow price first: the replacement must follow it immediately, so a
@@ -122,7 +121,7 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 			"shadowedSeqs":       []int64{event.Seq},
 			"shadowedTokenCount": estimateTokens(resultText(blocks)),
 		}); err != nil {
-			return result, err
+			return err
 		}
 		raw, err := session.EncodeData(map[string]any{
 			"turn":    eventTurn(event),
@@ -130,18 +129,19 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 			"message": message,
 		})
 		if err != nil {
-			return result, err
+			return err
 		}
 		if _, err := opened.AppendReplacing(session.EventToolResult, raw, session.SeqRange{
 			Start: event.Seq,
 			End:   event.Seq,
 		}); err != nil {
-			return result, err
+			return err
 		}
 		result.Pruned++
 		result.CharsRemoved += removed
-	}
-	return result, nil
+		return nil
+	})
+	return result, err
 }
 
 // pruneBlocksWith cuts the text middle according to a validated policy.

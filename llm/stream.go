@@ -36,6 +36,10 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 	if err != nil {
 		return Completion{}, err
 	}
+	return c.consumeStream(ctx, req, bytes.NewReader(encoded), emit)
+}
+
+func (c *Client) consumeStream(ctx context.Context, req Request, body io.Reader, emit func(Chunk) error) (Completion, error) {
 	var acc streamAccumulator
 	emitted := 0
 	deliver := func(chunk Chunk) error {
@@ -51,7 +55,7 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 	// One attempt per call. The retry loop belongs to the caller, which owns the
 	// session and can record why an attempt was repeated; a retry decided down here
 	// would be invisible in the log. See agent/retry.go for that loop.
-	if _, err := c.streamOnce(ctx, encoded, req.SessionID, req.Purpose, deliver); err != nil {
+	if _, err := c.streamOnce(ctx, body, req.SessionID, req.Purpose, deliver); err != nil {
 		if ctx.Err() != nil {
 			return acc.completion(), ctx.Err()
 		}
@@ -64,7 +68,7 @@ func (c *Client) Stream(ctx context.Context, req Request, emit func(Chunk) error
 	return completion, nil
 }
 
-func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID, purpose string, emit func(Chunk) error) (bool, error) {
+func (c *Client) streamOnce(ctx context.Context, body io.Reader, sessionID, purpose string, emit func(Chunk) error) (bool, error) {
 	path := "/chat/completions"
 	switch c.cfg.Protocol {
 	case ProtocolAnthropicMessages:
@@ -72,7 +76,7 @@ func (c *Client) streamOnce(ctx context.Context, encoded []byte, sessionID, purp
 	case ProtocolOpenAIResponses:
 		path = "/responses"
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(encoded))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+path, body)
 	if err != nil {
 		return false, &Failure{Code: "INVALID_REQUEST", Message: err.Error()}
 	}
@@ -1689,6 +1693,10 @@ func imageDataURL(image Image) string {
 }
 
 func openAIToolContent(message Message) []any {
+	return openAIToolContentUsing(message, func(image Image) any { return imageDataURL(image) })
+}
+
+func openAIToolContentUsing(message Message, dataURL func(Image) any) []any {
 	parts := make([]any, 0, len(message.Images)+1)
 	if message.Content != "" {
 		parts = append(parts, map[string]any{"type": "text", "text": message.Content})
@@ -1696,7 +1704,7 @@ func openAIToolContent(message Message) []any {
 	for _, image := range message.Images {
 		parts = append(parts, map[string]any{
 			"type":      "image_url",
-			"image_url": map[string]any{"url": imageDataURL(image)},
+			"image_url": map[string]any{"url": dataURL(image)},
 		})
 	}
 	return parts
@@ -1726,6 +1734,10 @@ const (
 )
 
 func anthropicToolContent(message Message) any {
+	return anthropicToolContentUsing(message, func(image Image) any { return base64.StdEncoding.EncodeToString(image.Data) })
+}
+
+func anthropicToolContentUsing(message Message, imageData func(Image) any) any {
 	if len(message.Images) == 0 {
 		return message.Content
 	}
@@ -1739,20 +1751,20 @@ func anthropicToolContent(message Message) any {
 			"source": map[string]any{
 				"type":       "base64",
 				"media_type": image.MediaType,
-				"data":       base64.StdEncoding.EncodeToString(image.Data),
+				"data":       imageData(image),
 			},
 		})
 	}
 	return parts
 }
 
-func responsesToolContent(message Message) []any {
+func responsesToolContentUsing(message Message, dataURL func(Image) any) []any {
 	parts := make([]any, 0, len(message.Images)+1)
 	if message.Content != "" {
 		parts = append(parts, map[string]any{"type": "input_text", "text": message.Content})
 	}
 	for _, image := range message.Images {
-		parts = append(parts, map[string]any{"type": "input_image", "image_url": imageDataURL(image)})
+		parts = append(parts, map[string]any{"type": "input_image", "image_url": dataURL(image)})
 	}
 	return parts
 }
@@ -1874,9 +1886,15 @@ func chatTools(tools []ToolDef) []any {
 }
 
 func encodeChatRequest(req Request) []byte {
+	body := chatRequestFields(req)
+	body["messages"] = openAIMessages(req.Messages)
+	encoded, _ := json.Marshal(body)
+	return encoded
+}
+
+func chatRequestFields(req Request) map[string]any {
 	body := map[string]any{
 		"model":          req.Model,
-		"messages":       openAIMessages(req.Messages),
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
 	}
@@ -1892,8 +1910,7 @@ func encodeChatRequest(req Request) []byte {
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
-	encoded, _ := json.Marshal(body)
-	return encoded
+	return body
 }
 
 func anthropicMessages(messages []Message) (string, []any) {
@@ -2004,6 +2021,13 @@ const anthropicMinAnswerTokens = 1024
 
 func encodeAnthropicRequest(req Request) []byte {
 	system, messages := anthropicMessages(req.Messages)
+	body := anthropicRequestFields(req, system)
+	body["messages"] = messages
+	encoded, _ := json.Marshal(body)
+	return encoded
+}
+
+func anthropicRequestFields(req Request, system string) map[string]any {
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = req.ModelMaxTokens
@@ -2012,7 +2036,7 @@ func encodeAnthropicRequest(req Request) []byte {
 		maxTokens = anthropicDefaultMaxTokens
 	}
 	body := map[string]any{
-		"model": req.Model, "max_tokens": maxTokens, "messages": messages, "stream": true,
+		"model": req.Model, "max_tokens": maxTokens, "stream": true,
 	}
 	if system != "" {
 		body["system"] = system
@@ -2058,8 +2082,7 @@ func encodeAnthropicRequest(req Request) []byte {
 	} else if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
-	encoded, _ := json.Marshal(body)
-	return encoded
+	return body
 }
 
 // anthropicThinkingBudget mirrors pi-ai's DEFAULT_THINKING_BUDGETS, with
@@ -2110,19 +2133,29 @@ func responsesReplayItems(replay json.RawMessage) []any {
 }
 
 func encodeResponsesRequest(req Request) []byte {
+	body := responsesRequestFields(req)
 	input := make([]any, 0, len(req.Messages))
 	for _, message := range req.Messages {
+		input = append(input, responsesInput(message, func(image Image) any { return imageDataURL(image) })...)
+	}
+	body["input"] = input
+	encoded, _ := json.Marshal(body)
+	return encoded
+}
+
+func responsesInput(message Message, imageURL func(Image) any) []any {
+	var input []any
+	{
 		switch message.Role {
 		case "tool":
 			output := any(message.Content)
 			if len(message.Images) > 0 {
-				output = responsesToolContent(message)
+				output = responsesToolContentUsing(message, imageURL)
 			}
 			input = append(input, map[string]any{"type": "function_call_output", "call_id": message.ToolCallID, "output": output})
 		case "assistant":
 			if replay := responsesReplayItems(message.Replay); len(replay) > 0 {
-				input = append(input, replay...)
-				continue
+				return replay
 			}
 			var text strings.Builder
 			if len(message.Blocks) == 0 {
@@ -2153,14 +2186,17 @@ func encodeResponsesRequest(req Request) []byte {
 			input = append(input, map[string]any{"role": "system", "content": message.Content})
 		default:
 			if len(message.Images) > 0 {
-				input = append(input, map[string]any{"role": message.Role, "content": responsesToolContent(message)})
-				continue
+				return []any{map[string]any{"role": message.Role, "content": responsesToolContentUsing(message, imageURL)}}
 			}
 			input = append(input, map[string]any{"role": message.Role, "content": message.Content})
 		}
 	}
+	return input
+}
+
+func responsesRequestFields(req Request) map[string]any {
 	body := map[string]any{
-		"model": req.Model, "input": input, "stream": true, "store": false,
+		"model": req.Model, "stream": true, "store": false,
 		"include": []string{"reasoning.encrypted_content"},
 	}
 	if len(req.Tools) > 0 {
@@ -2190,8 +2226,7 @@ func encodeResponsesRequest(req Request) []byte {
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
-	encoded, _ := json.Marshal(body)
-	return encoded
+	return body
 }
 
 // keep strconv imported for compatibility with older helpers

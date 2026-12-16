@@ -39,7 +39,7 @@ func (r *Runner) streamWithRetry(
 	request llm.Request,
 	begin func() *session.AssistantAttempt,
 	settle func(*session.AssistantAttempt),
-) (llm.Completion, *session.AssistantAttempt, error) {
+) (llm.Completion, *session.AssistantAttempt, string, error) {
 	// A route may declare its own retry policy (DSH reads one from the model);
 	// without one the deployment default applies.
 	policy := r.cfg.RetryPolicy
@@ -53,6 +53,29 @@ func (r *Runner) streamWithRetry(
 	// from the provider retry policy because it is a change to the prompt, not a
 	// second attempt at the same one.
 	overflowRetries := 0
+	var prepared *modelRequestContext
+	refresh := func() error {
+		if prepared != nil {
+			prepared.close()
+			prepared = nil
+		}
+		frame, err := r.prepareModelRequest(ctx, sess, request.Tools, route.Protocol == llm.ProtocolAnthropicMessages)
+		if err != nil {
+			return err
+		}
+		prepared = frame
+		request.ModelMaxTokens = int(clampOutputToContext(int64(route.MaxTokens),
+			prepared.tokens+estimateTokens(prepared.system)+estimateTokens(string(prepared.tools)), int64(route.ContextWindow)))
+		return nil
+	}
+	defer func() {
+		if prepared != nil {
+			prepared.close()
+		}
+	}()
+	if err := refresh(); err != nil {
+		return llm.Completion{}, nil, "", err
+	}
 	// Every attempt gets its own accumulator: a retry that reused the previous one
 	// would record two streams as one message, and the failed attempt's rows would be
 	// attributed to the answer that replaced it. DSH settles each attempt separately
@@ -66,12 +89,12 @@ func (r *Runner) streamWithRetry(
 	}
 	for retry := 0; ; retry++ {
 		attempt = begin()
-		completion, err := client.Stream(ctx, request, push)
+		completion, err := client.StreamSource(ctx, request, prepared.wireSystem, prepared.source, push)
 		if err == nil {
-			return completion, attempt, nil
+			return completion, attempt, prepared.digest, nil
 		}
 		if ctx.Err() != nil {
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		}
 		// A provider that refuses the request until some images are gone is not a
 		// failed attempt: repairing the surface and resending spends no retry budget,
@@ -80,9 +103,13 @@ func (r *Runner) streamWithRetry(
 			failure.Code == "IMAGE_OFFLOAD_REQUIRED" && failure.OffloadImages > 0 {
 			dropped, offloadErr := r.offloadImagesForFailure(sess, failure)
 			if offloadErr != nil {
-				return completion, attempt, err
+				return completion, attempt, prepared.digest, err
 			}
 			if dropped > 0 {
+				attempt.Abandon()
+				if err := refresh(); err != nil {
+					return completion, nil, "", err
+				}
 				r.logf("session %s: offloaded %d images on the provider's demand", sess.ID(), dropped)
 				continue
 			}
@@ -91,12 +118,12 @@ func (r *Runner) streamWithRetry(
 		if code == llm.CodeContextWindowExceeded {
 			budget := r.compactionBudget(sess)
 			if overflowRetries >= maxOverflowRetries || budget == nil {
-				return completion, attempt, err
+				return completion, attempt, prepared.digest, err
 			}
 			overflowRetries++
 			pruned, pruneErr := r.PruneSession(sess)
 			if pruneErr != nil {
-				return completion, attempt, fmt.Errorf("%w: prune tool results: %v", ErrCompactionSummary, pruneErr)
+				return completion, attempt, prepared.digest, fmt.Errorf("%w: prune tool results: %v", ErrCompactionSummary, pruneErr)
 			}
 			if pruned.Pruned > 0 {
 				r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
@@ -105,26 +132,23 @@ func (r *Runner) streamWithRetry(
 			stepTurn := int64(turn)
 			compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, "")
 			if compactErr != nil {
-				return completion, attempt, compactErr
+				return completion, attempt, prepared.digest, compactErr
 			}
 			if !compacted && pruned.Pruned == 0 {
-				return completion, attempt, err
+				return completion, attempt, prepared.digest, err
 			}
-			messages, _, historyErr := r.buildHistoryChecked(ctx, sess, session.SeqRange{})
-			if historyErr != nil {
-				return completion, attempt, historyErr
-			}
-			request.Messages, _ = r.bindThinkingToPrefix(sess, messages)
-			request.ModelMaxTokens = int(clampOutputToContext(int64(route.MaxTokens), r.frameTokensForMessages(sess, request.Messages), int64(route.ContextWindow)))
 			settle(attempt)
+			if historyErr := refresh(); historyErr != nil {
+				return completion, nil, "", historyErr
+			}
 			continue
 		}
 		if !policy.Retryable(code) || !policy.Allowed(retry+1) {
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		}
 		delay, ok := policy.Delay(retry+1, providerRetryAfterMs(err), llm.SampleJitter())
 		if !ok {
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		}
 		// The failed attempt becomes a durable record before the retry starts, the way
 		// DSH writes assistant/attempt ahead of the next request.
@@ -143,11 +167,11 @@ func (r *Runner) streamWithRetry(
 			"failure":    map[string]any{"code": code, "message": failureMessageOf(err)},
 		}); logErr != nil {
 			r.logf("session %s: retry record: %v", sess.ID(), logErr)
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		}
 		select {
 		case <-ctx.Done():
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		case <-time.After(delay):
 		}
 		if _, logErr := sess.Append(session.EventLlmRetryStarted, map[string]any{
@@ -157,7 +181,7 @@ func (r *Runner) streamWithRetry(
 			"retry":   retry + 1,
 		}); logErr != nil {
 			r.logf("session %s: retry-started record: %v", sess.ID(), logErr)
-			return completion, attempt, err
+			return completion, attempt, prepared.digest, err
 		}
 	}
 }

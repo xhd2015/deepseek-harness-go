@@ -122,14 +122,11 @@ func (r *Runner) bindThinkingToPrefix(sess *session.Session, messages []llm.Mess
 // bindThinkingToPrefix drops stale signed thinking and returns the digest of
 // the request produced by the messages and tool schemas.
 func bindThinkingToPrefix(messages []llm.Message, tools json.RawMessage) ([]llm.Message, string) {
-	seed := map[string]any{}
+	var system *string
 	if len(messages) > 0 && messages[0].Role == "system" {
-		seed["system"] = messages[0].Content
+		system = &messages[0].Content
 	}
-	if len(tools) != 0 {
-		seed["tools"] = tools
-	}
-	digest := chainPrefixDigest(prefixDigestSeed, seed)
+	digest := historyPrefixSeed(system, tools)
 	first := 0
 	if len(messages) > 0 && messages[0].Role == "system" {
 		first = 1
@@ -152,10 +149,15 @@ func bindThinkingToPrefix(messages []llm.Message, tools json.RawMessage) ([]llm.
 	return out, digest
 }
 
-// requestPrefixDigest is the digest of the request this session would send now.
-func (r *Runner) requestPrefixDigest(sess *session.Session) string {
-	_, digest := r.bindThinkingToPrefix(sess, r.history(sess))
-	return digest
+func historyPrefixSeed(system *string, tools json.RawMessage) string {
+	seed := map[string]any{}
+	if system != nil {
+		seed["system"] = *system
+	}
+	if len(tools) != 0 {
+		seed["tools"] = tools
+	}
+	return chainPrefixDigest(prefixDigestSeed, seed)
 }
 
 // withPrefixDigest records the digest on a response's replay state.

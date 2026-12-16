@@ -87,100 +87,8 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 	err := sess.WalkModelContextEvents(ctx, span, func(event session.Event) error {
 		seen = true
 		before := len(messages)
-		switch event.Type {
-		case session.EventCompactionSummary:
-			// The replacement text stands in for the span it shadowed. Without this
-			// the model would see a gap where its own earlier work used to be.
-			var stored struct {
-				Summary []struct {
-					Text string `json:"text"`
-				} `json:"summary"`
-			}
-			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				return nil
-			}
-			var text strings.Builder
-			for _, block := range stored.Summary {
-				if block.Text == "" {
-					continue
-				}
-				text.WriteString(block.Text)
-				text.WriteString("\n")
-			}
-			if strings.TrimSpace(text.String()) == "" {
-				return nil
-			}
-			messages = append(messages, llm.Message{
-				Role:    "system",
-				Content: "Earlier conversation, compacted:\n\n" + strings.TrimSpace(text.String()),
-			})
-			sources = append(sources, event.Seq)
-		case session.EventUserMessage:
-			var stored transcriptMessage
-			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				return nil
-			}
-			var text strings.Builder
-			for _, block := range stored.Content {
-				if block.Type != "text" {
-					continue
-				}
-				if text.Len() > 0 {
-					text.WriteString("\n\n")
-				}
-				text.WriteString(block.Text)
-			}
-			// The images a user sent are part of the turn, not decoration. The
-			// history is rebuilt from these events for EVERY request, so a user
-			// row that dropped them would make the model blind to the screenshot on
-			// the very first turn -- not only after a second message arrives.
-			images, notes := splitOffloadedImages(r.userImages(stored.Content), offloaded[event.Seq])
-			if len(notes) > 0 {
-				// The placeholder is part of the message, so the model learns why an
-				// image it was told about is not there any more.
-				content := strings.Join(append([]string{text.String()}, notes...), "\n\n")
-				text.Reset()
-				text.WriteString(strings.TrimSpace(content))
-			}
-			messages = append(messages, llm.Message{
-				Role:    "user",
-				Content: text.String(),
-				Images:  images,
-			})
-			sources = append(sources, event.Seq)
-		case session.EventAssistantMessage:
-			var stored struct {
-				Message transcriptMessage `json:"message"`
-			}
-			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				return nil
-			}
-			message := llm.Message{
-				Role:    "assistant",
-				Content: assistantText(stored.Message.Content),
-				Blocks:  transcriptBlocks(stored.Message.Content),
-			}
-			restoreRequestReplay(&message, stored.Message.Source.ReplayState)
+		if message, ok := r.modelMessage(event, offloaded[event.Seq]); ok {
 			messages = append(messages, message)
-			sources = append(sources, event.Seq)
-		case session.EventToolResult:
-			var stored struct {
-				Message transcriptMessage `json:"message"`
-			}
-			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				return nil
-			}
-			callID := stored.Message.ToolCallID
-			if callID == "" {
-				callID = stored.Message.Source.CallID
-			}
-			messages = append(messages, llm.Message{
-				Role:       "tool",
-				Content:    assistantText(stored.Message.Content),
-				Images:     r.toolImages(stored.Message.Content),
-				ToolCallID: callID,
-				IsError:    stored.Message.IsError,
-			})
 			sources = append(sources, event.Seq)
 		}
 		for _, message := range messages[before:] {
@@ -203,6 +111,103 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 	}
 	messages, sources = applyMessageEdits(messages, sources, edits)
 	return messages, sources, nil
+}
+
+// modelMessage builds the provider-neutral message represented by a context event.
+func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.Message, bool) {
+	switch event.Type {
+	case session.EventCompactionSummary:
+		// The replacement text stands in for the span it shadowed. Without this
+		// the model would see a gap where its own earlier work used to be.
+		var stored struct {
+			Summary []struct {
+				Text string `json:"text"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			return llm.Message{}, false
+		}
+		var text strings.Builder
+		for _, block := range stored.Summary {
+			if block.Text == "" {
+				continue
+			}
+			text.WriteString(block.Text)
+			text.WriteString("\n")
+		}
+		if strings.TrimSpace(text.String()) == "" {
+			return llm.Message{}, false
+		}
+		return llm.Message{
+			Role:    "system",
+			Content: "Earlier conversation, compacted:\n\n" + strings.TrimSpace(text.String()),
+		}, true
+	case session.EventUserMessage:
+		var stored transcriptMessage
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			return llm.Message{}, false
+		}
+		var text strings.Builder
+		for _, block := range stored.Content {
+			if block.Type != "text" {
+				continue
+			}
+			if text.Len() > 0 {
+				text.WriteString("\n\n")
+			}
+			text.WriteString(block.Text)
+		}
+		// The images a user sent are part of the turn, not decoration. The
+		// history is rebuilt from these events for EVERY request, so a user
+		// row that dropped them would make the model blind to the screenshot on
+		// the very first turn -- not only after a second message arrives.
+		images, notes := splitOffloadedImages(r.userImages(stored.Content), offloaded)
+		if len(notes) > 0 {
+			// The placeholder is part of the message, so the model learns why an
+			// image it was told about is not there any more.
+			content := strings.Join(append([]string{text.String()}, notes...), "\n\n")
+			text.Reset()
+			text.WriteString(strings.TrimSpace(content))
+		}
+		return llm.Message{
+			Role:    "user",
+			Content: text.String(),
+			Images:  images,
+		}, true
+	case session.EventAssistantMessage:
+		var stored struct {
+			Message transcriptMessage `json:"message"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			return llm.Message{}, false
+		}
+		message := llm.Message{
+			Role:    "assistant",
+			Content: assistantText(stored.Message.Content),
+			Blocks:  transcriptBlocks(stored.Message.Content),
+		}
+		restoreRequestReplay(&message, stored.Message.Source.ReplayState)
+		return message, true
+	case session.EventToolResult:
+		var stored struct {
+			Message transcriptMessage `json:"message"`
+		}
+		if err := json.Unmarshal(event.Data, &stored); err != nil {
+			return llm.Message{}, false
+		}
+		callID := stored.Message.ToolCallID
+		if callID == "" {
+			callID = stored.Message.Source.CallID
+		}
+		return llm.Message{
+			Role:       "tool",
+			Content:    assistantText(stored.Message.Content),
+			Images:     r.toolImages(stored.Message.Content),
+			ToolCallID: callID,
+			IsError:    stored.Message.IsError,
+		}, true
+	}
+	return llm.Message{}, false
 }
 
 func historyMessageBytes(message llm.Message) int {

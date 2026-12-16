@@ -83,6 +83,9 @@ func TestRestoreKeepsTheOrdinaryPathForSessionsWithoutQuestions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := paused.Append(session.EventTurnEnd, pausedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
 	record := &ShutdownRecord{
 		StartedAt: time.Now().Add(-time.Minute), DeadlineAt: time.Now(),
 		PID: 1, Reason: "api",

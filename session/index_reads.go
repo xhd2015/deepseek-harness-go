@@ -229,6 +229,23 @@ func (s *Session) WalkThrough(ctx context.Context, through int64, visit func(Eve
 	return s.index.walk(ctx, query, args, func(event Event, _ int64) error { return visit(event) })
 }
 
+// LatestTurnBoundary returns the newest turn/start or turn/end event. An
+// empty session has no boundary and returns the zero event.
+func (s *Session) LatestTurnBoundary(ctx context.Context) (Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.syncIndexLocked(ctx); err != nil {
+		return Event{}, err
+	}
+	s.lastAccess = time.Now()
+	events, err := s.collectLocked(ctx, eventLocations+" WHERE type IN (?,?) ORDER BY seq DESC LIMIT 1",
+		[]any{EventTurnStart, EventTurnEnd}, s.MaterializeLimit())
+	if err != nil || len(events) == 0 {
+		return Event{}, err
+	}
+	return events[0], nil
+}
+
 // OpenTurnClosers reads only the unfinished turn and preserves its repair order.
 func (s *Session) OpenTurnClosers(ctx context.Context, cause string) ([]Event, error) {
 	s.mu.Lock()

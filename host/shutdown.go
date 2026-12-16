@@ -19,6 +19,7 @@ package host
 //                                      next boot has already restored
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -141,11 +142,12 @@ func describeLifecycleRecord(kind string, fields map[string]any) string {
 
 // ShutdownSession is one session this drain affected.
 type ShutdownSession struct {
-	ID    string    `json:"id"`
-	Cwd   string    `json:"cwd,omitempty"`
-	State string    `json:"state"`
-	Cause string    `json:"cause,omitempty"`
-	At    time.Time `json:"at"`
+	ID            string    `json:"id"`
+	Cwd           string    `json:"cwd,omitempty"`
+	State         string    `json:"state"`
+	Cause         string    `json:"cause,omitempty"`
+	At            time.Time `json:"at"`
+	CheckpointSeq *int64    `json:"checkpointSeq,omitempty"`
 }
 
 // RestoreMark records that the boot after a shutdown dealt with one session, so a
@@ -309,16 +311,12 @@ func (d *drainController) run(running []string, deadline time.Time) {
 			"waiting": len(waiting), "accepted": len(accepted),
 		})
 	}
-	placement := map[string]string{}
-	for _, id := range running {
-		placement[id] = "paused"
-	}
+	handoffs := map[string]ShutdownSession{}
 	pending := map[string]bool{}
 	for _, id := range running {
 		if !d.runner.RequestPauseAtCheckpoint(id) {
 			// Stock that is not a turn (maintenance) has no checkpoint to reach;
 			// it is not recorded, because there is nothing to restore.
-			delete(placement, id)
 			continue
 		}
 		pending[id] = true
@@ -331,7 +329,7 @@ func (d *drainController) run(running []string, deadline time.Time) {
 		handoffSessions[item.Session] = true
 		if pending[item.Session] {
 			delete(pending, item.Session)
-			placement[item.Session] = "handoff"
+			handoffs[item.Session] = ShutdownSession{ID: item.Session, State: "handoff", At: time.Now()}
 			d.runner.TerminateForShutdown(item.Session)
 			d.events.Emit("handoff", map[string]any{
 				"id": item.Session, "state": "handoff", "callId": item.CallID,
@@ -347,10 +345,7 @@ func (d *drainController) run(running []string, deadline time.Time) {
 			}
 			delete(pending, id)
 			advanced = true
-			d.events.Emit("paused", map[string]any{
-				"id": id, "state": "paused",
-				"elapsedMs": time.Since(d.record.StartedAt).Milliseconds(),
-			})
+			d.recordPaused(handoffs, id)
 		}
 		if !advanced && time.Now().After(deadline) {
 			break
@@ -361,8 +356,11 @@ func (d *drainController) run(running []string, deadline time.Time) {
 		time.Sleep(drainPoll)
 	}
 	for id := range pending {
-		placement[id] = "aborted"
-		d.runner.TerminateForShutdown(id)
+		if !d.runner.TerminateForShutdown(id) {
+			d.recordPaused(handoffs, id)
+			continue
+		}
+		handoffs[id] = ShutdownSession{ID: id, State: "aborted", Cause: "timeout", At: time.Now()}
 		d.events.Emit("aborted", map[string]any{
 			"id": id, "state": "aborted", "cause": "timeout",
 			"elapsedMs": time.Since(d.record.StartedAt).Milliseconds(),
@@ -387,7 +385,30 @@ func (d *drainController) run(running []string, deadline time.Time) {
 		d.mu.Unlock()
 		return
 	}
-	d.persist(placement, waiting)
+	d.persist(handoffs, waiting)
+}
+
+// recordPaused checks the durable turn boundary after the runner exits.
+func (d *drainController) recordPaused(handoffs map[string]ShutdownSession, id string) {
+	opened, err := d.store.Open(id)
+	if err == nil {
+		var checkpoint session.Event
+		var paused bool
+		checkpoint, paused, err = agent.PausedCheckpoint(context.Background(), opened)
+		if err == nil {
+			if paused && checkpoint.Time >= d.record.StartedAt.UnixMilli() {
+				handoffs[id] = ShutdownSession{
+					ID: id, State: "paused", At: time.Now(), CheckpointSeq: &checkpoint.Seq,
+				}
+				d.events.Emit("paused", map[string]any{
+					"id": id, "state": "paused", "elapsedMs": time.Since(d.record.StartedAt).Milliseconds(),
+				})
+			}
+			return
+		}
+	}
+	d.logf("shutdown: read pause checkpoint for session %s: %v", id, err)
+	d.events.Emit("checkpoint.failed", map[string]any{"id": id, "error": err.Error()})
 }
 
 // awaitAcceptedAnswers waits until every accepted answer has its result on disk.
@@ -407,17 +428,15 @@ func (d *drainController) awaitAcceptedAnswers(deadline time.Time) bool {
 }
 
 // persist writes the handoff and ends the serve loop.
-func (d *drainController) persist(placement map[string]string, waiting []agent.QuestionHandoff) {
-	ids := make([]string, 0, len(placement))
-	for id := range placement {
+func (d *drainController) persist(handoffs map[string]ShutdownSession, waiting []agent.QuestionHandoff) {
+	ids := make([]string, 0, len(handoffs))
+	for id := range handoffs {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	sessions := make([]ShutdownSession, 0, len(ids))
 	for _, id := range ids {
-		sessions = append(sessions, ShutdownSession{
-			ID: id, State: placement[id], At: time.Now(),
-		})
+		sessions = append(sessions, handoffs[id])
 	}
 	questions := make([]ShutdownQuestion, 0, len(waiting))
 	for _, item := range waiting {

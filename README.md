@@ -219,6 +219,8 @@ The Anthropic Messages client retries invalid tool arguments under the active mo
 
 Compaction sends a complete conversation prefix within the summarizer's estimated context budget. An automatic trigger issues at most one summary request and reports failures on the turn. See [compaction behavior](docs/alignment-compaction.md).
 
+During a graceful restart, a suspended turn is resumed from its recorded pause checkpoint. A turn that completes during the shutdown finishes normally.
+
 ### Session index and memory budget
 
 Session logs stay in their existing JSONL or Zstandard format. A rebuildable

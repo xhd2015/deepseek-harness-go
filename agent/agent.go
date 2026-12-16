@@ -523,6 +523,7 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 		defer func() {
 			r.mu.Lock()
 			delete(r.cancels, id)
+			delete(r.pausePending, id)
 			req.Session.SetBusy(false)
 			r.notifyStatusLocked(id, false)
 			r.mu.Unlock()

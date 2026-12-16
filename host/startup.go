@@ -198,11 +198,12 @@ func (b *bootReporter) restoreFromHandoff(dataDir string, store *session.Store, 
 		if questions := questionsForSession(record.Questions, id); len(questions) > 0 {
 			mark = b.restoreQuestions(store, runner, item, questions)
 		} else {
-			mark = b.restoreOne(store, runner, item)
+			mark = b.restoreOne(store, runner, item, record.StartedAt)
 		}
-		if mark.State == "ok" {
+		switch mark.State {
+		case "ok":
 			restored++
-		} else {
+		case "error":
 			failed++
 		}
 		// The mark is written per session, so a crash halfway through a restore
@@ -275,7 +276,7 @@ func (b *bootReporter) restoreQuestions(store *session.Store, runner restoreTarg
 }
 
 // restoreOne continues one session and reports what happened.
-func (b *bootReporter) restoreOne(store *session.Store, runner restoreTarget, item ShutdownSession) RestoreMark {
+func (b *bootReporter) restoreOne(store *session.Store, runner restoreTarget, item ShutdownSession, startedAt time.Time) RestoreMark {
 	mark := RestoreMark{ID: item.ID, At: time.Now()}
 	opened, err := store.Open(item.ID)
 	if err != nil {
@@ -317,6 +318,22 @@ func (b *bootReporter) restoreOne(store *session.Store, runner restoreTarget, it
 		})
 	default:
 		mark.Action = "continue"
+		checkpoint, paused, err := agent.PausedCheckpoint(context.Background(), opened)
+		if err != nil {
+			mark.State, mark.Error = "error", err.Error()
+			b.event("restore.session", map[string]any{
+				"id": item.ID, "action": mark.Action, "state": mark.State, "error": mark.Error,
+			})
+			return mark
+		}
+		if !paused || checkpoint.Time < startedAt.UnixMilli() ||
+			(item.CheckpointSeq != nil && checkpoint.Seq != *item.CheckpointSeq) {
+			mark.Action, mark.State = "skip", "skipped"
+			b.event("restore.session", map[string]any{
+				"id": item.ID, "action": mark.Action, "state": mark.State, "reason": "pause checkpoint is no longer current",
+			})
+			return mark
+		}
 		if runner.RestoreSession(item.ID, opened) {
 			mark.State = "ok"
 		} else {

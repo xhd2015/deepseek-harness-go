@@ -14,6 +14,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -173,6 +174,29 @@ func (r *Runner) Running(sessionID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.cancels[sessionID]
 	return ok
+}
+
+// PausedCheckpoint returns the last durable turn boundary if it ended with
+// the pause cause consumed by a continuation.
+func PausedCheckpoint(ctx context.Context, opened *session.Session) (session.Event, bool, error) {
+	event, err := opened.LatestTurnBoundary(ctx)
+	if err != nil || event.Type != session.EventTurnEnd {
+		return event, false, err
+	}
+	var end struct {
+		Reason struct {
+			Kind  string `json:"kind"`
+			Cause struct {
+				Kind   string `json:"kind"`
+				Reason string `json:"reason"`
+			} `json:"reason"`
+		} `json:"reason"`
+	}
+	if err := json.Unmarshal(event.Data, &end); err != nil {
+		return event, false, fmt.Errorf("decode turn end at seq %d: %w", event.Seq, err)
+	}
+	reason := end.Reason
+	return event, reason.Kind == "aborted" && reason.Cause.Kind == errPaused.kind && reason.Cause.Reason == errPaused.reason, nil
 }
 
 // RequestPauseAtCheckpoint asks a running session to suspend at its next

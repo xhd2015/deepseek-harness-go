@@ -22,6 +22,7 @@ type fakeTurns struct {
 	mu      sync.Mutex
 	running map[string]bool
 	honour  bool
+	onPause func(string)
 	paused  []string
 	stopped []string
 	// questions are the waits this fake hands over; unconfirmed is what the barrier
@@ -70,7 +71,9 @@ func (f *fakeTurns) RequestPauseAtCheckpoint(id string) bool {
 	}
 	f.paused = append(f.paused, id)
 	if f.honour {
-		// The checkpoint arrived: the turn is no longer running.
+		if f.onPause != nil {
+			f.onPause(id)
+		}
 		delete(f.running, id)
 	}
 	return true
@@ -126,34 +129,69 @@ func waitUntil(t *testing.T, what string, condition func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestDrainPausesAtCheckpoints is the graceful path: every running session
-// suspends where nothing is in flight, and the handoff records it as paused.
+func shutdownTestStore(t *testing.T, dir string) *session.Store {
+	t.Helper()
+	store, err := session.NewStore(filepath.Join(dir, "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func shutdownTestSession(t *testing.T, store *session.Store) *session.Session {
+	t.Helper()
+	opened, err := store.Create(t.TempDir(), "standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return opened
+}
+
+var pausedTurnEnd = json.RawMessage(`{"turn":1,"reason":{"kind":"aborted","reason":{"kind":"hook","reason":"paused"}}}`)
+var completedTurnEnd = json.RawMessage(`{"turn":1,"reason":{"kind":"completed"}}`)
+
 func TestDrainPausesAtCheckpoints(t *testing.T) {
 	dir := t.TempDir()
-	turns := newFakeTurns(true, "session-a", "session-b")
-	stopped := false
+	store := shutdownTestStore(t, dir)
+	paused := shutdownTestSession(t, store)
+	completed := shutdownTestSession(t, store)
+	turns := newFakeTurns(true, paused.ID(), completed.ID())
+	turns.onPause = func(id string) {
+		opened, end := paused, pausedTurnEnd
+		if id == completed.ID() {
+			opened, end = completed, completedTurnEnd
+		}
+		if _, err := opened.Append(session.EventTurnEnd, end); err != nil {
+			t.Errorf("write turn end: %v", err)
+		}
+	}
+	stopped := make(chan struct{})
 	drain := &drainController{
-		dataDir: dir, runner: turns, timeout: time.Second,
-		logf: func(string, ...any) {},
-		stop: func() { stopped = true },
+		dataDir: dir, store: store, runner: turns, timeout: time.Second,
+		logf: func(string, ...any) {}, stop: func() { close(stopped) },
 	}
 	drain.begin("api")
-	waitUntil(t, "the drain to finish", func() bool { return stopped })
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the drain")
+	}
 
 	record, err := readShutdownRecord(filepath.Join(dir, shutdownRecordFile))
 	if err != nil || record == nil {
 		t.Fatalf("record = %v, %v", record, err)
 	}
-	if len(record.Sessions) != 2 {
-		t.Fatalf("recorded %d sessions, want 2: %+v", len(record.Sessions), record.Sessions)
+	if len(record.Sessions) != 1 {
+		t.Fatalf("recorded sessions = %+v, want only the paused session", record.Sessions)
 	}
-	for _, item := range record.Sessions {
-		if item.State != "paused" {
-			t.Fatalf("%s state = %q, want paused", item.ID, item.State)
-		}
+	handoff := record.Sessions[0]
+	if handoff.ID != paused.ID() || handoff.State != "paused" ||
+		handoff.CheckpointSeq == nil || *handoff.CheckpointSeq != paused.LastSeq() {
+		t.Fatalf("handoff = %+v, want the durable pause checkpoint", handoff)
 	}
 	if len(turns.stopped) != 0 {
-		t.Fatalf("sessions were stopped although every one paused: %v", turns.stopped)
+		t.Fatalf("stopped sessions = %v", turns.stopped)
 	}
 	records := readEvents(t, filepath.Join(dir, shutdownEventsFile))
 	if last := records[len(records)-1]; last["kind"] != "finished" {
@@ -163,10 +201,13 @@ func TestDrainPausesAtCheckpoints(t *testing.T) {
 	for _, item := range records {
 		if item["kind"] == "paused" {
 			sawPaused++
+			if item["id"] != paused.ID() {
+				t.Fatalf("paused event refers to the wrong session: %v", item)
+			}
 		}
 	}
-	if sawPaused != 2 {
-		t.Fatalf("paused events = %d, want 2: %v", sawPaused, records)
+	if sawPaused != 1 {
+		t.Fatalf("paused events = %d, want 1: %v", sawPaused, records)
 	}
 }
 
@@ -270,6 +311,9 @@ func TestRestoreContinuesPausedAndPromptsAborted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := paused.Append(session.EventTurnEnd, pausedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
 	record := &ShutdownRecord{
 		StartedAt: time.Now().Add(-time.Minute), DeadlineAt: time.Now(),
 		PID: 1, Reason: "api",
@@ -325,6 +369,9 @@ func TestRestoreSkipsEntriesAlreadyMarked(t *testing.T) {
 	defer store.Close()
 	first, _ := store.Create(t.TempDir(), "standard")
 	second, _ := store.Create(t.TempDir(), "standard")
+	if _, err := second.Append(session.EventTurnEnd, pausedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, shutdownRecordFile)
 	record := &ShutdownRecord{
 		StartedAt: time.Now(), DeadlineAt: time.Now(), PID: 1, Reason: "api",
@@ -346,6 +393,54 @@ func TestRestoreSkipsEntriesAlreadyMarked(t *testing.T) {
 	after, _ := readShutdownRecord(path)
 	if after == nil || after.RestoredAt == nil || len(after.Restored) != 2 {
 		t.Fatalf("record = %+v, want both marks and restoredAt", after)
+	}
+}
+
+func TestRestoreSkipsCompletedAndStalePausedTurns(t *testing.T) {
+	dir := t.TempDir()
+	store := shutdownTestStore(t, dir)
+	completed := shutdownTestSession(t, store)
+	stale := shutdownTestSession(t, store)
+	openedAgain := shutdownTestSession(t, store)
+	startedAt := time.Now().Add(-time.Minute)
+	if _, err := completed.Append(session.EventTurnEnd, completedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
+	pause, err := stale.Append(session.EventTurnEnd, pausedTurnEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stale.Append(session.EventTurnEnd, pausedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openedAgain.Append(session.EventTurnEnd, pausedTurnEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openedAgain.Append(session.EventTurnStart, map[string]int{"turn": 2}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, shutdownRecordFile)
+	if err := writeShutdownRecord(path, &ShutdownRecord{StartedAt: startedAt, Sessions: []ShutdownSession{
+		{ID: completed.ID(), State: "paused"},
+		{ID: stale.ID(), State: "paused", CheckpointSeq: &pause.Seq},
+		{ID: openedAgain.ID(), State: "paused"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRestore{}
+	boot := newBootReporter(dir, func(string, ...any) {}, map[string]any{})
+	boot.restoreFromHandoff(dir, store, runner, nil)
+	if len(runner.resumed) != 0 || len(runner.prompted) != 0 {
+		t.Fatalf("stale handoffs started work: %v %v", runner.resumed, runner.prompted)
+	}
+	record, err := readShutdownRecord(path)
+	if err != nil || record == nil || record.RestoredAt == nil || len(record.Restored) != 3 {
+		t.Fatalf("record = %+v, want three handled skips: %v", record, err)
+	}
+	for _, mark := range record.Restored {
+		if mark.Action != "skip" || mark.State != "skipped" {
+			t.Fatalf("restore mark = %+v", mark)
+		}
 	}
 }
 

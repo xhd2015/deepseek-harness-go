@@ -49,11 +49,13 @@ func TestDrainRecordsTheWaitingQuestion(t *testing.T) {
 // would hand over a question whose answer was already given.
 func TestDrainRefusesWhenAnAcceptedAnswerIsNotRecorded(t *testing.T) {
 	dir := t.TempDir()
-	turns := newFakeTurns(true, "session-a")
+	store := shutdownTestStore(t, dir)
+	opened := shutdownTestSession(t, store)
+	turns := newFakeTurns(true, opened.ID())
 	turns.unconfirmed = 1
 	stopped := false
 	drain := &drainController{
-		dataDir: dir, runner: turns, timeout: 300 * time.Millisecond,
+		dataDir: dir, store: store, runner: turns, timeout: 300 * time.Millisecond,
 		logf: func(string, ...any) {},
 		stop: func() { stopped = true },
 	}
@@ -88,7 +90,9 @@ func TestDrainRefusesWhenAnAcceptedAnswerIsNotRecorded(t *testing.T) {
 // A shutdown that waits for an unconfirmed answer to settle proceeds once it does.
 func TestDrainProceedsOnceTheAnswerIsRecorded(t *testing.T) {
 	dir := t.TempDir()
-	turns := newFakeTurns(true, "session-a")
+	store := shutdownTestStore(t, dir)
+	opened := shutdownTestSession(t, store)
+	turns := newFakeTurns(true, opened.ID())
 	turns.unconfirmed = 1
 	go func() {
 		time.Sleep(100 * time.Millisecond)
@@ -98,7 +102,7 @@ func TestDrainProceedsOnceTheAnswerIsRecorded(t *testing.T) {
 	}()
 	stopped := false
 	drain := &drainController{
-		dataDir: dir, runner: turns, timeout: 3 * time.Second,
+		dataDir: dir, store: store, runner: turns, timeout: 3 * time.Second,
 		logf: func(string, ...any) {},
 		stop: func() { stopped = true },
 	}

@@ -84,7 +84,11 @@ func TestAgentProClientDrivesOurServer(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	client := agentprodsh.Client{Home: dataDir, HTTPClient: nil}
+	record, err := agentprodsh.ReadRecord(dataDir)
+	if err != nil {
+		t.Fatalf("agent-pro ReadRecord: %v", err)
+	}
+	client := agentprodsh.Client{Home: dataDir, Origin: record.Origin}
 	if _, err := client.ModelCatalog(ctx); err != nil {
 		t.Fatalf("agent-pro ModelCatalog: %v", err)
 	}

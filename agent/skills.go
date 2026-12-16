@@ -130,6 +130,7 @@ func findProjectRoot(cwd string) string {
 func LoadSkills(roots []SkillRoot) ([]SkillDefinition, error) {
 	seen := map[string]bool{}
 	var skills []SkillDefinition
+	var buffer []byte
 	for _, root := range roots {
 		entries, err := os.ReadDir(root.Path)
 		if err != nil {
@@ -141,7 +142,10 @@ func LoadSkills(roots []SkillRoot) ([]SkillDefinition, error) {
 			if !ok {
 				continue
 			}
-			skill, err := readSkill(path)
+			if buffer == nil {
+				buffer = make([]byte, skillScanInitialSize)
+			}
+			skill, err := readSkillWithBuffer(path, buffer)
 			if err != nil || skill.Name == "" || seen[skill.Name] {
 				continue
 			}
@@ -259,8 +263,14 @@ func foldYAMLBlock(lines []string, indicator string) string {
 	return strings.TrimSpace(strings.Join(trimmed, separator))
 }
 
+const skillScanInitialSize = 64 << 10
+
 // readSkill parses one skill file: YAML frontmatter then the body.
 func readSkill(path string) (SkillDefinition, error) {
+	return readSkillWithBuffer(path, make([]byte, skillScanInitialSize))
+}
+
+func readSkillWithBuffer(path string, buffer []byte) (SkillDefinition, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return SkillDefinition{}, err
@@ -272,7 +282,7 @@ func readSkill(path string) (SkillDefinition, error) {
 	inFrontmatter := false
 	closed := false
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner.Buffer(buffer, 4*1024*1024)
 	first := true
 	for scanner.Scan() {
 		line := scanner.Text()

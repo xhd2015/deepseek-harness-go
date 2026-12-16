@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -126,7 +127,10 @@ func TestTimeContextStateExcludesThisStepsInput(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
-	state := timeContextStateOf(opened, stepStart.Seq)
+	state, err := timeContextStateOf(context.Background(), opened, stepStart.Seq, -1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !state.lastMessageTime.IsZero() {
 		t.Fatalf("the baseline included this step's own input: %v", state.lastMessageTime)
 	}
@@ -139,12 +143,12 @@ func TestTimeContextStateExcludesThisStepsInput(t *testing.T) {
 // TestFormatElapsed pins the compact whole-second units.
 func TestFormatElapsed(t *testing.T) {
 	cases := map[time.Duration]string{
-		0:                                 "0s",
-		45 * time.Second:                  "45s",
-		10*time.Minute + 5*time.Second:    "10m 5s",
+		0:                              "0s",
+		45 * time.Second:               "45s",
+		10*time.Minute + 5*time.Second: "10m 5s",
 		2*time.Hour + 3*time.Minute + 4*time.Second: "2h 3m 4s",
-		26 * time.Hour:                    "1d 2h 0s",
-		-5 * time.Second:                  "0s",
+		26 * time.Hour:   "1d 2h 0s",
+		-5 * time.Second: "0s",
 	}
 	for input, want := range cases {
 		if got := formatElapsed(input); got != want {

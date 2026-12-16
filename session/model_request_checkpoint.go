@@ -55,10 +55,10 @@ func (s *ModelContextSnapshot) SaveRequestCheckpoints(ctx context.Context, seed 
 	for _, checkpoint := range checkpoints {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO model_request_checkpoint(context_order,seed,open_tool_order,digest,tokens)
 			SELECT ?,?,?,?,? WHERE EXISTS (
-				SELECT 1 FROM checkpoint c JOIN model_context_ready r ON r.cursor=c.value WHERE c.id=1 AND r.version=1 AND c.value=?
+				SELECT 1 FROM checkpoint c JOIN model_context_ready r ON r.cursor=c.value WHERE c.id=1 AND r.version=? AND c.value=?
 			) ON CONFLICT(context_order) DO UPDATE SET seed=excluded.seed,open_tool_order=excluded.open_tool_order,
 				digest=excluded.digest,tokens=excluded.tokens`,
-			checkpoint.Order, seed+checkpoint.AttachmentKey, checkpoint.OpenToolOrder, checkpoint.Digest, checkpoint.Tokens, s.cursor); err != nil {
+			checkpoint.Order, seed+checkpoint.AttachmentKey, checkpoint.OpenToolOrder, checkpoint.Digest, checkpoint.Tokens, modelContextVersion, s.cursor); err != nil {
 			return err
 		}
 	}

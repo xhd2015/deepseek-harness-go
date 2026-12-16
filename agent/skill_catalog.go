@@ -14,9 +14,7 @@ package agent
 // point, and compaction can summarize it like any other content.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"context"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
@@ -24,7 +22,7 @@ import (
 
 const (
 	// skillCatalogEventType is the source kind and the marker the projection reads.
-	skillCatalogEventType = "skill-catalog"
+	skillCatalogEventType = session.SkillCatalogSourceKind
 	skillCatalogForm      = "catalog"
 	// catalogDescriptionMaxLength is DSH's DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH.
 	// A longer description is truncated with an ellipsis so one skill's prose
@@ -34,10 +32,7 @@ const (
 
 // skillCatalogEntry is one item as the source records it: the name the model
 // passes to the skill tool, and the normalized description it saw.
-type skillCatalogEntry struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-}
+type skillCatalogEntry = session.SkillCatalogEntry
 
 // skillCatalogInjector publishes the catalog.
 type skillCatalogInjector struct{ runner *Runner }
@@ -50,95 +45,35 @@ func (i skillCatalogInjector) produce(in injectInput) ([]injected, error) {
 	// partial. The flag stays in the shape because a reader and DSH both key on
 	// it, and a future provider that can fail partway needs it.
 	incomplete := false
-	digest := skillCatalogDigest(entries, incomplete)
-	history := skillCatalogHistory(in.sess)
-	if history.visible && history.visibleDigest == digest {
+	digest := session.SkillCatalogDigest(entries, incomplete)
+	var history session.SkillCatalogContext
+	if in.sess != nil {
+		var err error
+		history, err = in.sess.ReadSkillCatalogContext(context.Background())
+		if err != nil {
+			return nil, err
+		}
+	}
+	if history.Visible && history.Digest == digest {
 		return nil, nil
 	}
-	if !history.published && len(entries) == 0 && !incomplete {
+	if !history.Published && len(entries) == 0 && !incomplete {
 		// Nothing to say, and no earlier list that needs replacing.
 		return nil, nil
 	}
-	text := renderSkillCatalog(entries, incomplete, history.published)
+	text := renderSkillCatalog(entries, incomplete, history.Published)
 	source := map[string]any{
 		"kind":    skillCatalogEventType,
 		"form":    skillCatalogForm,
 		"entries": entries,
 	}
-	if history.published {
+	if history.Published {
 		source["update"] = true
 	}
 	if incomplete {
 		source["incomplete"] = true
 	}
 	return one(injected{text: text, source: source}, true), nil
-}
-
-// skillCatalogHistory reports whether a catalog was ever published and, when the
-// newest one is still visible, the digest of what it showed.
-//
-// Only a visible message answers the digest question: a catalog that compaction
-// replaced is still in the log but no longer in the model's history, so the same
-// entries must be published again.
-func skillCatalogHistory(sess *session.Session) struct {
-	published     bool
-	visible       bool
-	visibleDigest string
-} {
-	state := newestOnSurfaceWhere(sess, skillCatalogEventType, func(source map[string]any) bool {
-		_, ok := catalogEntriesOf(source)
-		return ok
-	})
-	history := struct {
-		published     bool
-		visible       bool
-		visibleDigest string
-	}{published: state.found}
-	if !state.found || !state.onSurface {
-		return history
-	}
-	entries, ok := catalogEntriesOf(storedSourceOf(state.event))
-	if !ok {
-		return history
-	}
-	history.visible = true
-	history.visibleDigest = skillCatalogDigest(entries, storedSourceIncomplete(state.event))
-	return history
-}
-
-// catalogEntriesOf reads the entry list one durable catalog recorded.
-func catalogEntriesOf(source map[string]any) ([]skillCatalogEntry, bool) {
-	if source == nil {
-		return nil, false
-	}
-	raw, ok := source["entries"]
-	if !ok {
-		return nil, false
-	}
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		return nil, false
-	}
-	var entries []skillCatalogEntry
-	if json.Unmarshal(encoded, &entries) != nil {
-		return nil, false
-	}
-	for _, entry := range entries {
-		if strings.TrimSpace(entry.Name) == "" {
-			return nil, false
-		}
-	}
-	return entries, true
-}
-
-// storedSourceIncomplete reads the partial-discovery flag off a durable message.
-func storedSourceIncomplete(event session.Event) bool {
-	source := storedSourceOf(event)
-	if source == nil {
-		return false
-	}
-	value, ok := source["incomplete"].(bool)
-	return ok && value
 }
 
 // skillCatalogEntriesFor normalizes the catalog for both the text and the source.
@@ -166,37 +101,6 @@ func catalogDescription(value string, maxLength int) string {
 	}
 	runes := []rune(normalized)
 	return string(runes[:maxLength-3]) + "..."
-}
-
-// skillCatalogDigest is the identity of one catalog.
-//
-// It is built from JSON per entry rather than a separator character, because
-// every separator is itself a legal description character and only quoting makes
-// the boundary exact (packages/skill/tool-skill/src/index.ts:357).
-func skillCatalogDigest(entries []skillCatalogEntry, incomplete bool) string {
-	hash := sha256.New()
-	if incomplete {
-		hash.Write([]byte("incomplete\n"))
-	}
-	for index, entry := range entries {
-		if index > 0 {
-			hash.Write([]byte("\n"))
-		}
-		hash.Write([]byte(jsonPair(entry.Name, entry.Description)))
-	}
-	return hex.EncodeToString(hash.Sum(nil))
-}
-
-// jsonPair encodes two strings as a JSON array without HTML escaping, matching
-// the canonical form the digest is defined over.
-func jsonPair(left, right string) string {
-	var buffer strings.Builder
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode([]string{left, right}); err != nil {
-		return `["",""]`
-	}
-	return strings.TrimSuffix(buffer.String(), "\n")
 }
 
 // escapeCatalogText escapes the characters that would end the plugin-owned frame.

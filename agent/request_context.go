@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -22,6 +23,8 @@ type modelRequestContext struct {
 	tokens             int64
 	digest             string
 	openToolOrder      int64
+	lastSignedOrder    int64
+	prefixSeed         string
 	attachmentVersions map[string]requestAttachmentVersion
 }
 
@@ -47,6 +50,12 @@ func (r *Runner) openRequestContext(ctx context.Context, sess *session.Session, 
 			return nil, err
 		}
 	}
+	req.lastSignedOrder, err = snapshot.LastSignedReplayOrder(ctx, span, req.openToolOrder)
+	if err != nil {
+		req.close()
+		return nil, err
+	}
+	req.prefixSeed = historyPrefixSeed(&req.system, req.tools)
 	return req, nil
 }
 
@@ -94,11 +103,15 @@ func (s *modelRequestContext) source(ctx context.Context, visit func(llm.Message
 }
 
 func (s *modelRequestContext) walk(ctx context.Context, visit func(int64, llm.Message) error, finalDigest *string) error {
-	digest := historyPrefixSeed(&s.system, s.tools)
+	digest := s.prefixSeed
+	digestUntil := s.lastSignedOrder
+	if finalDigest != nil {
+		digestUntil = math.MaxInt64
+	}
 	if err := visit(-1, llm.Message{Role: "system", Content: s.system}); err != nil {
 		return err
 	}
-	err := s.walkHistory(ctx, digest, -1, func(item session.ModelContextItem, message llm.Message, nextDigest string, _ bool) error {
+	err := s.walkHistory(ctx, digest, -1, digestUntil, func(item session.ModelContextItem, message llm.Message, nextDigest string, _ bool) error {
 		digest = nextDigest
 		return visit(item.Event.Seq, message)
 	})
@@ -128,7 +141,7 @@ func appendWireSystem(system *strings.Builder, message llm.Message) error {
 	return nil
 }
 
-func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder int64, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
+func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder, digestUntil int64, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
 	load := s.runner.tools.loadAttachment
 	var changed *error
 	var untracked *bool
@@ -156,7 +169,9 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 			signedReasoning(message) && message.PrefixDigest != digest {
 			message = withoutSignedReasoning(message)
 		}
-		digest = chainPrefixDigest(digest, prefixMessageOf(message))
+		if item.Order < digestUntil {
+			digest = chainPrefixDigest(digest, prefixMessageOf(message))
+		}
 		return visit(item, message, digest, external)
 	}
 	if s.span != (session.SeqRange{}) {

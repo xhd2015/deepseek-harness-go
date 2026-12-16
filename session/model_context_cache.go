@@ -12,9 +12,16 @@ import (
 	"time"
 )
 
+const modelContextVersion = 2
+
 const modelContextSchema = `
 CREATE TABLE IF NOT EXISTS model_context_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS model_context_item (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_signed_replay (seq INTEGER PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS drop_model_context_signed_replay AFTER DELETE ON model_context_item
+BEGIN
+	DELETE FROM model_context_signed_replay WHERE seq=old.seq;
+END;
 CREATE TABLE IF NOT EXISTS model_context_attachment (seq INTEGER PRIMARY KEY, ids TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_context_attachment_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
 CREATE TRIGGER IF NOT EXISTS drop_model_context_attachments AFTER DELETE ON model_context_item
@@ -33,9 +40,9 @@ CREATE TABLE IF NOT EXISTS model_context_offload (
 `
 
 const modelContextReady = `SELECT EXISTS(SELECT 1 FROM model_context_ready r
-	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=1)`
+	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=?)`
 
-const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint; DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready;`
+const clearModelContext = `DELETE FROM model_context_ready; DELETE FROM model_context_signed_replay; DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint; DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready;`
 
 func modelContextPayload(kind string) bool {
 	return SurfaceType(kind) || kind == EventCompactionSummary
@@ -103,6 +110,7 @@ func cacheModelContextEvent(tx *sql.Tx, event Event) error {
 		}
 	default:
 		payload := event.Data
+		var signed bool
 		if event.Type == EventAssistantMessage || event.Type == EventToolResult || event.Type == EventSystemMessage {
 			var body struct {
 				Turn    int64              `json:"turn,omitempty"`
@@ -110,21 +118,30 @@ func cacheModelContextEvent(tx *sql.Tx, event Event) error {
 				Message cachedModelMessage `json:"message"`
 			}
 			if json.Unmarshal(payload, &body) == nil {
-				body.Message.Source.ReplayState = cacheRequestReplay(body.Message.Source.ReplayState)
+				body.Message.Source.ReplayState, signed = cacheRequestReplay(body.Message.Source.ReplayState)
 				payload, _ = json.Marshal(body)
+			} else {
+				// The model reader may still understand a payload whose envelope
+				// metadata the cache couldn't decode.
+				signed = true
 			}
 		}
 		if _, err := tx.Exec("INSERT INTO model_context_item(seq,data) VALUES(?,?)", event.Seq, payload); err != nil {
 			return err
+		}
+		if event.Type == EventAssistantMessage && signed {
+			if _, err := tx.Exec("INSERT INTO model_context_signed_replay(seq) VALUES(?)", event.Seq); err != nil {
+				return err
+			}
 		}
 		return cacheModelContextAttachments(tx, event.Seq, event.Type, payload)
 	}
 	return nil
 }
 
-func cacheRequestReplay(raw json.RawMessage) json.RawMessage {
+func cacheRequestReplay(raw json.RawMessage) (json.RawMessage, bool) {
 	if len(raw) == 0 {
-		return nil
+		return nil, false
 	}
 	var body struct {
 		Response struct {
@@ -137,17 +154,22 @@ func cacheRequestReplay(raw json.RawMessage) json.RawMessage {
 		} `json:"blocks,omitempty"`
 	}
 	if json.Unmarshal(raw, &body) != nil {
-		return nil
+		return nil, false
 	}
 	encoded, _ := json.Marshal(body)
-	return encoded
+	for _, block := range body.Blocks {
+		if block.Type == "reasoning" && block.Signature != "" {
+			return encoded, true
+		}
+	}
+	return encoded, false
 }
 
 // ensureModelContext upgrades an index whose log cursor predates the cache.
 // Only active context rows and their edit and offload records need backfilling.
 func (i *logIndex) ensureModelContext(ctx context.Context) error {
 	var ready bool
-	if err := i.db.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil || ready {
+	if err := i.db.QueryRowContext(ctx, modelContextReady, modelContextVersion).Scan(&ready); err != nil || ready {
 		return err
 	}
 	if err := i.reserveReader(ctx); err != nil {
@@ -159,7 +181,7 @@ func (i *logIndex) ensureModelContext(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := tx.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil || ready {
+	if err := tx.QueryRowContext(ctx, modelContextReady, modelContextVersion).Scan(&ready); err != nil || ready {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, clearModelContext); err != nil {
@@ -192,8 +214,8 @@ func (i *logIndex) ensureModelContext(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO model_context_ready(version,cursor) SELECT 1,value FROM checkpoint WHERE id=1
-		ON CONFLICT(version) DO UPDATE SET cursor=excluded.cursor`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO model_context_ready(version,cursor) SELECT ?,value FROM checkpoint WHERE id=1
+		ON CONFLICT(version) DO UPDATE SET cursor=excluded.cursor`, modelContextVersion); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, markModelContextAttachmentsReady); err != nil {
@@ -249,7 +271,7 @@ func (s *Session) OpenModelContext(ctx context.Context) (*ModelContextSnapshot, 
 	snapshot := &ModelContextSnapshot{db: db, writer: s.index.db, tx: tx, reader: s.index.reader}
 	// The first read pins the WAL snapshot before the session lock is released.
 	if err := tx.QueryRowContext(ctx, `SELECT c.value FROM checkpoint c
-		JOIN model_context_ready r ON r.cursor=c.value WHERE c.id=1 AND r.version=1`).Scan(&snapshot.cursor); err != nil {
+		JOIN model_context_ready r ON r.cursor=c.value WHERE c.id=1 AND r.version=?`, modelContextVersion).Scan(&snapshot.cursor); err != nil {
 		snapshot.Close()
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("session: model context cache fell behind while opening a request")
@@ -382,6 +404,23 @@ func (s *ModelContextSnapshot) WalkToolResults(ctx context.Context, visit func(E
 		}
 	}
 	return rows.Err()
+}
+
+// LastSignedReplayOrder returns the last position that may need prefix
+// validation in span, excluding the assistant of an open tool round.
+func (s *ModelContextSnapshot) LastSignedReplayOrder(ctx context.Context, span SeqRange, openToolOrder int64) (int64, error) {
+	query := `SELECT COALESCE(MAX(e.context_order),-1) FROM model_context_signed_replay r
+		JOIN event e ON e.seq=r.seq LEFT JOIN model_context_edit edit ON edit.seq=r.seq
+		WHERE e.context_order<>? AND edit.seq IS NULL`
+	args := []any{openToolOrder}
+	if span != (SeqRange{}) {
+		query += ` AND e.context_order BETWEEN (SELECT context_order FROM event WHERE seq=?)
+			AND (SELECT context_order FROM event WHERE seq=?)`
+		args = append(args, span.Start, span.End)
+	}
+	var order int64
+	err := s.tx.QueryRowContext(ctx, query, args...).Scan(&order)
+	return order, err
 }
 
 // OpenToolAssistant reports the sequence preceding a trailing tool round, or -1.

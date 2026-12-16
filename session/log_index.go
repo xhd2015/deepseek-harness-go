@@ -58,7 +58,7 @@ func openLogIndex(path string, compression Compression, budget int, readSlots ch
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema + toolResultSchema + inboxSchema); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema + toolResultSchema + inboxSchema + contextInjectionSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -99,12 +99,16 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	defer tx.Rollback()
 	if reset {
-		if _, err := tx.Exec("DELETE FROM event; DELETE FROM tool_result_source; DELETE FROM inbox_projection;" + clearModelContext); err != nil {
+		if _, err := tx.Exec("DELETE FROM event; DELETE FROM tool_result_source; DELETE FROM inbox_projection;" + clearContextInjection + clearModelContext); err != nil {
 			return err
 		}
 	}
 	var cacheReady bool
-	if err := tx.QueryRow(modelContextReady).Scan(&cacheReady); err != nil {
+	if err := tx.QueryRow(modelContextReady, modelContextVersion).Scan(&cacheReady); err != nil {
+		return err
+	}
+	var contextReady bool
+	if err := tx.QueryRow(contextInjectionReady, contextInjectionVersion).Scan(&contextReady); err != nil {
 		return err
 	}
 	toolResultReady := reset
@@ -188,7 +192,8 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 			(!modelContextPayload(event.Type) || order != nil)
 		needsBaseline := baseline.needsData(event.Type)
 		updateTools := toolResultReady && event.Type == EventToolResult
-		if needsBaseline || updateContext || updateTools {
+		updateInjection := contextReady && event.Type == EventUserMessage
+		if needsBaseline || updateContext || updateTools || updateInjection {
 			if payload == nil {
 				file, err := os.Open(i.reader.artifact.path)
 				if err != nil {
@@ -197,13 +202,18 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 				payload = &payloadReader{artifactReader: i.reader, file: file}
 			}
 			row := indexedRow{event.Seq, event.Offset, event.FrameEnd, event.Line, event.Length}
-			if needsBaseline || updateContext {
+			if needsBaseline || updateContext || updateInjection {
 				current, err := payload.read(row)
 				if err != nil {
 					return err
 				}
 				if updateContext {
 					if err := cacheModelContextEvent(tx, current); err != nil {
+						return err
+					}
+				}
+				if updateInjection {
+					if err := cacheContextMessageSource(tx, current); err != nil {
 						return err
 					}
 				}
@@ -241,11 +251,16 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 		return fmt.Errorf("session: projection state: %w", ErrReadBudget)
 	}
 	if cacheReady {
-		if _, err := tx.Exec("UPDATE model_context_ready SET cursor=? WHERE version=1", checkpoint); err != nil {
+		if _, err := tx.Exec("UPDATE model_context_ready SET cursor=? WHERE version=?", checkpoint, modelContextVersion); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE model_context_attachment_ready SET cursor=?
 			WHERE version=1 AND cursor=(SELECT value FROM checkpoint WHERE id=1)`, checkpoint); err != nil {
+			return err
+		}
+	}
+	if contextReady {
+		if _, err := tx.Exec(markContextInjection, contextInjectionVersion, checkpoint); err != nil {
 			return err
 		}
 	}

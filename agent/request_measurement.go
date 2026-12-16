@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"math"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -12,7 +13,7 @@ import (
 const requestMeasurementVersion = "1:"
 
 func (s *modelRequestContext) measureRequest(ctx context.Context, anthropic bool) error {
-	initialDigest := historyPrefixSeed(&s.system, s.tools)
+	initialDigest := s.prefixSeed
 	seed := requestMeasurementVersion + initialDigest
 	plan, err := s.planRequestAttachments(ctx)
 	if err != nil {
@@ -37,7 +38,7 @@ func (s *modelRequestContext) measureRequest(ctx context.Context, anthropic bool
 		ranges = ranges[1:]
 	}
 	var checkpoints []session.ModelRequestCheckpoint
-	if err := s.walkHistory(ctx, digest, start.Order, func(item session.ModelContextItem, message llm.Message, nextDigest string, external bool) error {
+	if err := s.walkHistory(ctx, digest, start.Order, math.MaxInt64, func(item session.ModelContextItem, message llm.Message, nextDigest string, external bool) error {
 		s.tokens += estimateMessageTokens(message)
 		s.digest = nextDigest
 		reusable = reusable && !external && item.Order < plan.stop

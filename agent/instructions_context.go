@@ -14,6 +14,7 @@ package agent
 // history.
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -32,7 +33,7 @@ import (
 const instructionScopeSeparator = "\x00"
 
 const (
-	instructionsKind = "agent-instructions"
+	instructionsKind = session.InstructionSourceKind
 	instructionsForm = "instructions"
 
 	// instructionMaxBytes caps the project chain and the user-global chain
@@ -57,13 +58,7 @@ const (
 	instructionsCompactIntro = "Workspace instructions were omitted or truncated to fit the configured byte budget."
 )
 
-// instructionChange is one transition a durable message records.
-type instructionChange struct {
-	Action string `json:"action"`
-	Scope  string `json:"scope"`
-	Path   string `json:"path"`
-	Digest string `json:"digest,omitempty"`
-}
+type instructionChange = session.InstructionChange
 
 // instructionFile is one loaded candidate.
 type instructionFile struct {
@@ -93,7 +88,10 @@ func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 	if cwd == "" {
 		return nil, nil
 	}
-	state := instructionStateOf(in.sess)
+	state, err := in.sess.ReadInstructionContext(context.Background())
+	if err != nil {
+		return nil, err
+	}
 	// The extra directories are what makes a subdirectory's AGENTS.md reachable:
 	// the working directory's own ancestors never name one.
 	chain, bounded, err := runner.instructionChain(cwd, runner.instructionExtraDirectories(in.sess, state))
@@ -101,15 +99,8 @@ func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 		return nil, err
 	}
 	identity := instructionBaselineIdentity(runner.cfg.DSHHome, cwd)
-	baseline := newestOnSurfaceWhere(in.sess, instructionsKind, func(source map[string]any) bool {
-		flag, _ := source["baseline"].(bool)
-		return flag
-	})
-	// A baseline that compaction shadowed is no longer in the model's history, so
-	// the whole chain has to be published again rather than a delta applied to
-	// instructions the model can no longer read.
-	baselineVisible := baseline.found && baseline.onSurface
-	if !baselineVisible || state.baselineIdentity != identity {
+	// A baseline shadowed by compaction must be published again.
+	if !state.BaselineVisible || state.BaselineIdentity != identity {
 		message, ok, err := runner.instructionBaseline(chain, bounded, state, identity)
 		return one(message, ok), err
 	}
@@ -117,63 +108,9 @@ func (i instructionsInjector) produce(in injectInput) ([]injected, error) {
 	return one(message, ok), err
 }
 
-// instructionState is what the log says the model has already been told.
-type instructionState struct {
-	baselineIdentity string
-	baseline         bool
-	// files maps a scope to the digest the model currently holds for it.
-	files map[string]instructionChange
-	order []string
-}
-
-// instructionStateOf folds every durable instruction message in log order.
-func instructionStateOf(sess *session.Session) instructionState {
-	state := instructionState{files: map[string]instructionChange{}}
-	if sess == nil {
-		return state
-	}
-	for _, event := range sess.Events(session.EventUserMessage) {
-		if event.Type != session.EventUserMessage || sourceKindOf(event) != instructionsKind {
-			continue
-		}
-		source := storedSourceOf(event)
-		if source == nil {
-			continue
-		}
-		if identity, ok := source["baselineIdentity"].(string); ok && identity != "" {
-			state.baselineIdentity = identity
-			state.baseline = true
-		}
-		raw, ok := source["changes"]
-		if !ok {
-			continue
-		}
-		encoded, err := json.Marshal(raw)
-		if err != nil {
-			continue
-		}
-		var changes []instructionChange
-		if json.Unmarshal(encoded, &changes) != nil {
-			continue
-		}
-		for _, change := range changes {
-			switch change.Action {
-			case "remove":
-				delete(state.files, change.Scope)
-			default:
-				if _, exists := state.files[change.Scope]; !exists {
-					state.order = append(state.order, change.Scope)
-				}
-				state.files[change.Scope] = change
-			}
-		}
-	}
-	return state
-}
-
 // instructionBaseline renders the complete chain.
-func (r *Runner) instructionBaseline(chain []instructionFile, bounded bool, state instructionState, identity string) (injected, bool, error) {
-	if len(chain) == 0 && !state.baseline {
+func (r *Runner) instructionBaseline(chain []instructionFile, bounded bool, state session.InstructionContext, identity string) (injected, bool, error) {
+	if len(chain) == 0 && state.BaselineIdentity == "" {
 		return injected{}, false, nil
 	}
 	changes := make([]instructionChange, 0, len(chain))
@@ -189,14 +126,14 @@ func (r *Runner) instructionBaseline(chain []instructionFile, bounded bool, stat
 	}
 	// A rebuild retires scopes the new chain no longer covers, so a stale file
 	// cannot look current after the baseline it belonged to was replaced.
-	for scope, previous := range state.files {
+	for scope, previous := range state.Files {
 		if scopes[scope] {
 			continue
 		}
 		changes = append(changes, instructionChange{Action: "remove", Scope: scope, Path: previous.Path})
 	}
 	intro := instructionsIntro
-	if state.baseline {
+	if state.BaselineIdentity != "" {
 		if len(chain) == 0 {
 			intro = instructionsEmptyReplacementIntro
 		} else {
@@ -220,7 +157,7 @@ func (r *Runner) instructionBaseline(chain []instructionFile, bounded bool, stat
 }
 
 // instructionDelta renders what changed since the last message.
-func (r *Runner) instructionDelta(chain []instructionFile, state instructionState) (injected, bool, error) {
+func (r *Runner) instructionDelta(chain []instructionFile, state session.InstructionContext) (injected, bool, error) {
 	current := make(map[string]instructionFile, len(chain))
 	for _, file := range chain {
 		current[file.scope] = file
@@ -228,7 +165,7 @@ func (r *Runner) instructionDelta(chain []instructionFile, state instructionStat
 	changes := make([]instructionChange, 0, len(chain))
 	sections := make([]string, 0, len(chain))
 	for _, file := range chain {
-		previous, seen := state.files[file.scope]
+		previous, seen := state.Files[file.scope]
 		switch {
 		case !seen || previous.Action == "remove":
 			changes = append(changes, instructionChange{Action: "set", Scope: file.scope, Path: file.displayPath, Digest: file.digest})
@@ -244,7 +181,7 @@ func (r *Runner) instructionDelta(chain []instructionFile, state instructionStat
 	// iteration order would rewrite the same facts differently each time.
 	removedPaths := make([]string, 0)
 	removedScopes := make([]string, 0)
-	for scope := range state.files {
+	for scope := range state.Files {
 		if _, still := current[scope]; still {
 			continue
 		}
@@ -252,7 +189,7 @@ func (r *Runner) instructionDelta(chain []instructionFile, state instructionStat
 	}
 	sort.Strings(removedScopes)
 	for _, scope := range removedScopes {
-		previous := state.files[scope]
+		previous := state.Files[scope]
 		removedPaths = append(removedPaths, previous.Path)
 		changes = append(changes, instructionChange{Action: "remove", Scope: scope, Path: previous.Path})
 		sections = append(sections, removalSection(previous.Path))
@@ -717,13 +654,13 @@ func (r *Runner) takeStepTouches(sessionID string) []string {
 //
 // Both are absolute and ordered as DSH orders them: visible scopes first, then
 // the touched paths in the order they were touched.
-func (r *Runner) instructionExtraDirectories(sess *session.Session, state instructionState) []string {
+func (r *Runner) instructionExtraDirectories(sess *session.Session, state session.InstructionContext) []string {
 	if sess == nil {
 		return nil
 	}
 	root := instructionProjectRoot(sess.Cwd())
-	extra := make([]string, 0, len(state.files)+len(r.stepTouches[sess.ID()]))
-	for _, scope := range state.order {
+	extra := make([]string, 0, len(state.Files)+len(r.stepTouches[sess.ID()]))
+	for _, scope := range state.ScopeOrder {
 		directory := instructionScopeDirectory(scope)
 		if directory == "" || root == "" {
 			continue

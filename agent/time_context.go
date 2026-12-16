@@ -58,11 +58,19 @@ func (timeContextInjector) name() string { return timeContextKind }
 
 func (i timeContextInjector) produce(in injectInput) ([]injected, error) {
 	now := time.Now()
-	state := timeContextStateOf(in.sess, in.stepStartSeq)
-	if refresh := i.runner.cfg.TimeContext.refresh(); refresh > 0 && !state.lastInjection.IsZero() {
-		if now.Sub(state.lastInjection) < refresh {
+	ctx := context.Background()
+	seq, timestamp, err := latestTimeContext(ctx, in.sess)
+	if err != nil {
+		return nil, err
+	}
+	if refresh := i.runner.cfg.TimeContext.refresh(); refresh > 0 && seq >= 0 {
+		if now.Sub(time.UnixMilli(timestamp)) < refresh {
 			return nil, nil
 		}
+	}
+	state, err := timeContextStateOf(ctx, in.sess, in.stepStartSeq, seq, timestamp)
+	if err != nil {
+		return nil, err
 	}
 	zone, browserLine := i.runner.browserZone(state)
 	previous := state.lastMessageTime
@@ -116,8 +124,6 @@ func (r *Runner) browserZone(state timeContextState) (*time.Location, string) {
 type timeContextState struct {
 	// lastMessageTime is the newest model-visible event before this step's input.
 	lastMessageTime time.Time
-	// lastInjection is the newest reading in the whole session, for the throttle.
-	lastInjection time.Time
 	// lastTurnInjection is the newest reading in the open turn, for a later step's
 	// baseline.
 	lastTurnInjection time.Time
@@ -126,72 +132,37 @@ type timeContextState struct {
 	zones []string
 }
 
-// timeContextStateOf rebuilds the state from the log.
-//
-// `stepStartSeq` bounds the model-visible baseline: the messages this step is
-// about to send are already committed here, and DSH measures from what the model
-// saw *before* them, so the first step of a session reports "unavailable" rather
-// than "0s".
-func timeContextStateOf(sess *session.Session, stepStartSeq int64) timeContextState {
+func latestTimeContext(ctx context.Context, sess *session.Session) (int64, int64, error) {
+	if sess == nil {
+		return -1, 0, nil
+	}
+	return sess.LatestContextSource(ctx, timeContextKind)
+}
+
+// timeContextStateOf uses the conversation timestamp before this step's input
+// and the browser zones reported within the current turn.
+func timeContextStateOf(ctx context.Context, sess *session.Session, stepStartSeq, lastInjectionSeq, lastInjectionTime int64) (timeContextState, error) {
 	var state timeContextState
 	if sess == nil {
-		return state
+		return state, nil
 	}
-	ctx := context.Background()
-	events := sess.Events(session.EventUserMessage)
-	turnStart := int64(-1)
-	if turn, found, _ := sess.FindEvent(ctx, session.EventTurnStart, -1, nil); found {
-		turnStart = turn.Seq
+	turnStart, zones, err := sess.ContextTurnZones(ctx)
+	if err != nil {
+		return state, err
+	}
+	state.zones = zones
+	if turnStart >= 0 && lastInjectionSeq > turnStart {
+		state.lastTurnInjection = time.UnixMilli(lastInjectionTime)
 	}
 	through := int64(-1)
 	if stepStartSeq > 0 {
 		through = stepStartSeq - 1
 	}
-	if latest, _ := sess.LatestMessageTime(ctx, through); latest > 0 {
+	latest, err := sess.LatestMessageTime(ctx, through)
+	if latest > 0 {
 		state.lastMessageTime = time.UnixMilli(latest)
 	}
-	for _, event := range events {
-		if event.Type != session.EventUserMessage || sourceKindOf(event) != timeContextKind {
-			continue
-		}
-		state.lastInjection = time.UnixMilli(event.Time)
-		if turnStart >= 0 && event.Seq > turnStart {
-			state.lastTurnInjection = time.UnixMilli(event.Time)
-		}
-	}
-	for _, event := range events {
-		if event.Type != session.EventUserMessage || turnStart < 0 || event.Seq <= turnStart {
-			continue
-		}
-		zone := clientTimeZoneOf(event)
-		if zone == "" {
-			continue
-		}
-		seen := false
-		for _, existing := range state.zones {
-			if existing == zone {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			state.zones = append(state.zones, zone)
-		}
-	}
-	return state
-}
-
-// clientTimeZoneOf reads the zone a user message reported.
-func clientTimeZoneOf(event session.Event) string {
-	source := storedSourceOf(event)
-	if source == nil {
-		return ""
-	}
-	if kind, _ := source["kind"].(string); kind != "user" {
-		return ""
-	}
-	zone, _ := source["clientTimeZone"].(string)
-	return zone
+	return state, err
 }
 
 // renderBrowserZoneResolved states the zone the turn reported.

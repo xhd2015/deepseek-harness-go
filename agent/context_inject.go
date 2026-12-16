@@ -137,34 +137,13 @@ type retainedState struct {
 	onSurface bool
 }
 
-// newestOnSurface finds the newest user message a producer committed and whether
-// it is still on the surface.
-//
-// The context index folds each replacement op, so membership there is
-// the same answer DSH gets from isReplacementSurfaceEvent plus the event's
-// source list, without re-reading either.
-func newestOnSurface(sess *session.Session, kind string) retainedState {
-	return newestOnSurfaceWhere(sess, kind, nil)
-}
-
-// newestOnSurfaceWhere is newestOnSurface with a source filter, for a producer
-// that must skip a record it cannot read rather than treat it as the newest.
-func newestOnSurfaceWhere(sess *session.Session, kind string, accept func(map[string]any) bool) retainedState {
+// newestOnSurface finds the latest message of kind and its current membership.
+func newestOnSurface(sess *session.Session, kind string) (retainedState, error) {
 	if sess == nil {
-		return retainedState{}
+		return retainedState{}, nil
 	}
-	ctx := context.Background()
-	newest, found, err := sess.FindEvent(ctx, session.EventUserMessage, -1, func(event session.Event) bool {
-		return sourceKindOf(event) == kind && (accept == nil || accept(storedSourceOf(event)))
-	})
-	if err != nil || !found {
-		return retainedState{}
-	}
-	active, err := sess.OnModelContext(ctx, newest.Seq)
-	if err != nil {
-		return retainedState{}
-	}
-	return retainedState{event: newest, found: true, onSurface: active}
+	event, found, visible, err := sess.FindSourcedUserMessage(context.Background(), kind)
+	return retainedState{event: event, found: found, onSurface: visible}, err
 }
 
 // sourceKindOf reads the `source.kind` a durable message carries.

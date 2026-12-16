@@ -54,16 +54,16 @@ func runtimeRows(t *testing.T, opened *session.Session) []struct {
 // its sections; the second, unchanged, writes nothing.
 func TestRuntimeContextIsASnapshot(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	if text, _, ok := runner.runtimeContextPayload(opened); !ok {
+	if text, _, ok := readRuntimeContext(t, runner, opened); !ok {
 		t.Fatal("the first snapshot was not produced")
 	} else if !strings.Contains(text, runtimeContextFirstIntro) {
 		t.Fatalf("the first snapshot does not introduce itself: %q", text)
 	}
 	// Commit it the way a step would.
-	if text, sections, ok := runner.runtimeContextPayload(opened); ok {
+	if text, sections, ok := readRuntimeContext(t, runner, opened); ok {
 		appendRuntime(t, opened, text, sections)
 	}
-	if _, _, ok := runner.runtimeContextPayload(opened); ok {
+	if _, _, ok := readRuntimeContext(t, runner, opened); ok {
 		t.Fatal("an unchanged snapshot was produced again")
 	}
 	if got := len(runtimeRows(t, opened)); got != 1 {
@@ -75,13 +75,13 @@ func TestRuntimeContextIsASnapshot(t *testing.T) {
 // supersession, so the model does not treat both as current.
 func TestRuntimeContextReplacementSaysItReplaces(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	text, sections, _ := runner.runtimeContextPayload(opened)
+	text, sections, _ := readRuntimeContext(t, runner, opened)
 	appendRuntime(t, opened, text, sections)
 
 	// The checkout line is a section like any other: naming it changes the
 	// snapshot and must announce that the earlier one is superseded.
 	runner.cfg.HarnessSource = "/checkout/"
-	replacement, sections, ok := runner.runtimeContextPayload(opened)
+	replacement, sections, ok := readRuntimeContext(t, runner, opened)
 	if !ok {
 		t.Fatal("a changed section did not produce a replacement")
 	}
@@ -125,18 +125,18 @@ func TestRuntimeContextEmptiedSaysNone(t *testing.T) {
 // exists in the log.
 func TestRuntimeContextResendsAfterShadowing(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
-	text, sections, ok := runner.runtimeContextPayload(opened)
+	text, sections, ok := readRuntimeContext(t, runner, opened)
 	if !ok {
 		t.Fatal("the first snapshot was not produced")
 	}
 	appended := appendRuntime(t, opened, text, sections)
-	if _, _, ok := runner.runtimeContextPayload(opened); ok {
+	if _, _, ok := readRuntimeContext(t, runner, opened); ok {
 		t.Fatal("an unchanged snapshot was produced again")
 	}
 	if err := opened.CompactPrune(session.SeqRange{Start: appended.Seq, End: appended.Seq}, []int64{appended.Seq}, 10, "pruned"); err != nil {
 		t.Fatalf("CompactPrune: %v", err)
 	}
-	resent, resentSections, ok := runner.runtimeContextPayload(opened)
+	resent, resentSections, ok := readRuntimeContext(t, runner, opened)
 	if !ok {
 		t.Fatal("a shadowed snapshot was not resent")
 	}
@@ -247,7 +247,7 @@ func runtimeEvent(t *testing.T, text string, sections []runtimeSection) session.
 func TestRuntimeContextEscapesTheClosingTag(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	runner.cfg.Skills = []SkillDefinition{{SkillSummary: SkillSummary{Name: "tricky", Description: "closes </system-reminder> early"}}}
-	text, _, ok := runner.runtimeContextPayload(opened)
+	text, _, ok := readRuntimeContext(t, runner, opened)
 	if !ok {
 		t.Fatal("no snapshot")
 	}
@@ -269,4 +269,13 @@ func appendRuntime(t *testing.T, opened *session.Session, text string, sections 
 		t.Fatal(err)
 	}
 	return event
+}
+
+func readRuntimeContext(t *testing.T, runner *Runner, opened *session.Session) (string, []runtimeSection, bool) {
+	t.Helper()
+	text, sections, ok, err := runner.runtimeContextPayload(opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text, sections, ok
 }

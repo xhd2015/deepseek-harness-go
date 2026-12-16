@@ -63,7 +63,10 @@ type runtimeContextInjector struct{ runner *Runner }
 func (runtimeContextInjector) name() string { return runtimeContextKind }
 
 func (i runtimeContextInjector) produce(in injectInput) ([]injected, error) {
-	text, sections, ok := i.runner.runtimeContextPayload(in.sess)
+	text, sections, ok, err := i.runner.runtimeContextPayload(in.sess)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -150,8 +153,13 @@ func approvalPolicyText(policy string) string {
 
 // runtimeContextPayload renders the snapshot that should be sent now, or false when
 // the retained one already matches.
-func (r *Runner) runtimeContextPayload(sess *session.Session) (string, []runtimeSection, bool) {
-	return runtimeContextSnapshot(r.runtimeSectionsFor(sess), newestOnSurface(sess, runtimeContextKind))
+func (r *Runner) runtimeContextPayload(sess *session.Session) (string, []runtimeSection, bool, error) {
+	state, err := newestOnSurface(sess, runtimeContextKind)
+	if err != nil {
+		return "", nil, false, err
+	}
+	text, sections, ok := runtimeContextSnapshot(r.runtimeSectionsFor(sess), state)
+	return text, sections, ok, nil
 }
 
 // runtimeContextSnapshot is the pure decision: what to send for these sections,

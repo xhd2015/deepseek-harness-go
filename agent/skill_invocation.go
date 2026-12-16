@@ -11,6 +11,7 @@ package agent
 // scanned, which is what keeps a skill's own body from invoking another skill.
 
 import (
+	"context"
 	"encoding/json"
 	"regexp"
 
@@ -30,7 +31,10 @@ type skillInvocationInjector struct{ runner *Runner }
 func (skillInvocationInjector) name() string { return skillInvocationKind }
 
 func (i skillInvocationInjector) produce(in injectInput) ([]injected, error) {
-	names := invokedSkillNames(in.sess, in.stepStartSeq)
+	names, err := invokedSkillNames(in.sess, in.stepStartSeq)
+	if err != nil {
+		return nil, err
+	}
 	if len(names) == 0 {
 		return nil, nil
 	}
@@ -59,18 +63,12 @@ func (i skillInvocationInjector) produce(in injectInput) ([]injected, error) {
 }
 
 // invokedSkillNames reads the `/name` gestures from this step's direct user input.
-func invokedSkillNames(sess *session.Session, stepStartSeq int64) []string {
+func invokedSkillNames(sess *session.Session, stepStartSeq int64) ([]string, error) {
 	if sess == nil {
-		return nil
+		return nil, nil
 	}
 	var names []string
-	for _, event := range sess.Events(session.EventUserMessage) {
-		if event.Type != session.EventUserMessage || sourceKindOf(event) != "user" {
-			continue
-		}
-		if stepStartSeq > 0 && event.Seq < stepStartSeq {
-			continue
-		}
+	err := sess.WalkSourcedUserMessages(context.Background(), "user", stepStartSeq, func(event session.Event) error {
 		var stored struct {
 			Content []struct {
 				Type string `json:"type"`
@@ -78,7 +76,7 @@ func invokedSkillNames(sess *session.Session, stepStartSeq int64) []string {
 			} `json:"content"`
 		}
 		if err := jsonUnmarshalEvent(event, &stored); err != nil {
-			continue
+			return nil
 		}
 		for _, block := range stored.Content {
 			if block.Type != "text" {
@@ -111,8 +109,9 @@ func invokedSkillNames(sess *session.Session, stepStartSeq int64) []string {
 				}
 			}
 		}
-	}
-	return names
+		return nil
+	})
+	return names, err
 }
 
 // jsonUnmarshalEvent decodes one event's data.

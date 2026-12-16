@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -295,4 +296,78 @@ func TestRequestContextMeasuresExternalAttachmentAgain(t *testing.T) {
 	}
 	offloaded.close()
 	measure(appendTail.Seq).close()
+}
+
+func TestRequestContextStreamValidatesSignaturesThroughTheLastReplay(t *testing.T) {
+	runner, opened := newTestAgent(t, &fakeModel{answer: "ok"})
+	ctx := t.Context()
+	prompt := "initial system"
+	appendEvent := func(kind string, payload any) session.Event {
+		t.Helper()
+		e, err := opened.AppendSurface(kind, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	const first = "prefix"
+	user := appendEvent(session.EventUserMessage, json.RawMessage(`{"content":[{"type":"text","text":"prefix"}]}`))
+	digest := chainPrefixDigest(historyPrefixSeed(&prompt, json.RawMessage("null")), prefixMessageOf(llm.Message{Role: "user", Content: first}))
+	signed := appendEvent(session.EventAssistantMessage, map[string]any{
+		"message": map[string]any{
+			"content": []map[string]string{{"type": "reasoning", "text": "sign this"}},
+			"source": map[string]any{"replayState": map[string]any{
+				"response": map[string]string{"prefixDigest": digest},
+				"blocks":   []map[string]string{{"type": "reasoning", "signature": "valid"}},
+			}},
+		},
+	})
+	tail := appendEvent(session.EventUserMessage, json.RawMessage(`{"content":[{"type":"text","text":"after signature"}]}`))
+	check := func(text string, span session.SeqRange, wantOrder int64, wantSigned bool) {
+		t.Helper()
+		frame, err := runner.openRequestContext(ctx, opened, text, nil, span, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer frame.close()
+		if frame.lastSignedOrder != wantOrder {
+			t.Fatalf("last signature order = %d, want %d", frame.lastSignedOrder, wantOrder)
+		}
+		var streamed []llm.Message
+		if err := frame.source(ctx, func(message llm.Message) error {
+			streamed = append(streamed, message)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var full []llm.Message
+		var fullDigest string
+		if err := frame.walk(ctx, func(_ int64, message llm.Message) error {
+			full = append(full, message)
+			return nil
+		}, &fullDigest); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(streamed, full) {
+			t.Fatalf("streamed messages differ from the full prefix walk")
+		}
+		var hasSigned bool
+		for _, message := range streamed {
+			hasSigned = hasSigned || signedReasoning(message)
+		}
+		if hasSigned != wantSigned {
+			t.Fatalf("signed thinking = %t, want %t", hasSigned, wantSigned)
+		}
+	}
+	check(prompt, session.SeqRange{}, signed.Seq, true)
+	check(prompt+" changed", session.SeqRange{}, signed.Seq, false)
+	check(prompt, session.SeqRange{Start: tail.Seq, End: tail.Seq}, -1, false)
+	appendEvent(session.EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": user.Seq, "text": "updated"}},
+	})
+	check(prompt, session.SeqRange{}, signed.Seq, false)
+	appendEvent(session.EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": signed.Seq, "text": "replaced"}},
+	})
+	check(prompt, session.SeqRange{}, -1, false)
 }

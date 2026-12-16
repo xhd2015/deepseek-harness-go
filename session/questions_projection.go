@@ -52,130 +52,142 @@ const toolOutcomeUnknown = "TOOL_OUTCOME_UNKNOWN"
 // "continued" when its result says the foreground wait expired, and settles on the
 // answer batch. A refused or cancelled call is dropped instead: a question the
 // tool never asked is not answerable.
+type questionsFold struct {
+	order   []string
+	pending map[string]map[string]any
+	settled []any
+	timed   bool
+}
+
+func newQuestionsFold() questionsFold {
+	return questionsFold{pending: make(map[string]map[string]any), settled: make([]any, 0, 2)}
+}
+
 func userQuestionsProjection(events []Event) map[string]any {
-	active := make([]any, 0, 2)
-	settled := make([]any, 0, 2)
-	// Pending calls keyed by call id, in the order the model asked them, so the
-	// page shows the oldest question first.
-	var order []string
-	pending := map[string]map[string]any{}
-	timed := false
-
+	fold := newQuestionsFold()
 	for _, event := range events {
-		switch event.Type {
-		case EventRequestHeader:
-			// The header records the exact schema list the model saw, so a header
-			// without the timed parameter describes calls that block instead.
-			timed = headerDeclaresTimedAsk(event.Data)
-		case EventToolCall:
-			if !timed {
-				// The blocking call does not return before the answer, so there is
-				// no answerable projection state to publish for it.
-				continue
-			}
-			var call struct {
-				CallID    string `json:"callId"`
-				Name      string `json:"name"`
-				Arguments string `json:"arguments"`
-			}
-			if json.Unmarshal(event.Data, &call) != nil || call.Name != askUserQuestionName || call.CallID == "" {
-				continue
-			}
-			questions := questionItemsOf(call.Arguments)
-			if len(questions) == 0 {
-				// Unreadable arguments never reached the tool; there is no card.
-				continue
-			}
-			if _, exists := pending[call.CallID]; !exists {
-				order = append(order, call.CallID)
-			}
-			pending[call.CallID] = map[string]any{
-				"callId":    call.CallID,
-				"questions": questions,
-				// The call is in flight: an answer submitted now still reaches it.
-				"state": "open",
-			}
-		case EventToolResult:
-			var result struct {
-				Message struct {
-					ToolCallID string      `json:"toolCallId"`
-					IsError    bool        `json:"isError"`
-					Content    []textBlock `json:"content"`
-				} `json:"message"`
-				Error *struct {
-					Code string `json:"code"`
-				} `json:"error"`
-			}
-			if json.Unmarshal(event.Data, &result) != nil {
-				continue
-			}
-			callID := result.Message.ToolCallID
-			item, tracked := pending[callID]
-			if !tracked {
-				continue
-			}
-			code := ""
-			if result.Error != nil {
-				code = result.Error.Code
-			}
-			// A pending result is not an answer: the foreground wait expired (or the
-			// process died before finishing the call), and the questions stay
-			// answerable through `userQuestions/answer`.
-			if declaresPendingResult(result.Message.Content) || code == toolOutcomeUnknown {
-				item["state"] = "continued"
-				continue
-			}
-			// A refused or cancelled question disappears: no answer batch was ever
-			// recorded, so there is nothing to settle and nothing to answer.
-			if result.Message.IsError || result.Error != nil {
-				delete(pending, callID)
-				order = removeID(order, callID)
-				continue
-			}
-			answers, ok := answerBatchOf(result.Message.Content)
-			if !ok {
-				// A successful result that carries no batch (the tool reported text
-				// instead) leaves nothing to settle.
-				delete(pending, callID)
-				order = removeID(order, callID)
-				continue
-			}
-			settled = append(settled, map[string]any{"callId": callID, "answers": answers})
-			delete(pending, callID)
-			order = removeID(order, callID)
-		case EventUserMessage:
-			var message struct {
-				Source struct {
-					Kind   string `json:"kind"`
-					CallID string `json:"callId"`
-				} `json:"source"`
-				Content []textBlock `json:"content"`
-			}
-			if json.Unmarshal(event.Data, &message) != nil ||
-				message.Source.Kind != "user-question-reply" || message.Source.CallID == "" {
-				continue
-			}
-			callID := message.Source.CallID
-			if _, tracked := pending[callID]; !tracked {
-				// A reply to a question this session no longer holds changes
-				// nothing, which is what keeps a duplicated reply harmless.
-				continue
-			}
-			settled = append(settled, map[string]any{
-				"callId":  callID,
-				"answers": answersOf(message.Content),
-			})
-			delete(pending, callID)
-			order = removeID(order, callID)
-		}
+		fold.apply(event)
 	}
+	return fold.value()
+}
 
-	for _, callID := range order {
-		if item, ok := pending[callID]; ok {
+func (q *questionsFold) apply(event Event) {
+	switch event.Type {
+	case EventRequestHeader:
+		// The header records the exact schema list the model saw, so a header
+		// without the timed parameter describes calls that block instead.
+		q.timed = headerDeclaresTimedAsk(event.Data)
+	case EventToolCall:
+		if !q.timed {
+			// The blocking call does not return before the answer, so there is
+			// no answerable projection state to publish for it.
+			return
+		}
+		var call struct {
+			CallID    string `json:"callId"`
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		}
+		if json.Unmarshal(event.Data, &call) != nil || call.Name != askUserQuestionName || call.CallID == "" {
+			return
+		}
+		questions := questionItemsOf(call.Arguments)
+		if len(questions) == 0 {
+			// Unreadable arguments never reached the tool; there is no card.
+			return
+		}
+		if _, exists := q.pending[call.CallID]; !exists {
+			q.order = append(q.order, call.CallID)
+		}
+		q.pending[call.CallID] = map[string]any{
+			"callId":    call.CallID,
+			"questions": questions,
+			// The call is in flight: an answer submitted now still reaches it.
+			"state": "open",
+		}
+	case EventToolResult:
+		var result struct {
+			Message struct {
+				ToolCallID string      `json:"toolCallId"`
+				IsError    bool        `json:"isError"`
+				Content    []textBlock `json:"content"`
+			} `json:"message"`
+			Error *struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(event.Data, &result) != nil {
+			return
+		}
+		callID := result.Message.ToolCallID
+		item, tracked := q.pending[callID]
+		if !tracked {
+			return
+		}
+		code := ""
+		if result.Error != nil {
+			code = result.Error.Code
+		}
+		// A pending result is not an answer: the foreground wait expired (or the
+		// process died before finishing the call), and the questions stay
+		// answerable through `userQuestions/answer`.
+		if declaresPendingResult(result.Message.Content) || code == toolOutcomeUnknown {
+			item["state"] = "continued"
+			return
+		}
+		// A refused or cancelled question disappears: no answer batch was ever
+		// recorded, so there is nothing to settle and nothing to answer.
+		if result.Message.IsError || result.Error != nil {
+			delete(q.pending, callID)
+			q.order = removeID(q.order, callID)
+			return
+		}
+		answers, ok := answerBatchOf(result.Message.Content)
+		if !ok {
+			// A successful result that carries no batch (the tool reported text
+			// instead) leaves nothing to settle.
+			delete(q.pending, callID)
+			q.order = removeID(q.order, callID)
+			return
+		}
+		q.settled = append(q.settled, map[string]any{"callId": callID, "answers": answers})
+		delete(q.pending, callID)
+		q.order = removeID(q.order, callID)
+	case EventUserMessage:
+		var message struct {
+			Source struct {
+				Kind   string `json:"kind"`
+				CallID string `json:"callId"`
+			} `json:"source"`
+			Content []textBlock `json:"content"`
+		}
+		if json.Unmarshal(event.Data, &message) != nil ||
+			message.Source.Kind != "user-question-reply" || message.Source.CallID == "" {
+			return
+		}
+		callID := message.Source.CallID
+		if _, tracked := q.pending[callID]; !tracked {
+			// A reply to a question this session no longer holds changes
+			// nothing, which is what keeps a duplicated reply harmless.
+			return
+		}
+		q.settled = append(q.settled, map[string]any{
+			"callId":  callID,
+			"answers": answersOf(message.Content),
+		})
+		delete(q.pending, callID)
+		q.order = removeID(q.order, callID)
+	}
+}
+
+func (q *questionsFold) value() map[string]any {
+	active := make([]any, 0, 2)
+	for _, callID := range q.order {
+		if item, ok := q.pending[callID]; ok {
 			active = append(active, item)
 		}
 	}
-	return map[string]any{"active": active, "settled": settled}
+	return map[string]any{"active": active, "settled": q.settled}
 }
 
 // textBlock is one content block of a recorded message.

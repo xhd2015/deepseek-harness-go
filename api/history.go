@@ -263,7 +263,7 @@ func (s *Service) actOnHistory(opened *session.Session, requestID string) bool {
 // injectEvents builds the durable rows for one injected batch, validating tool
 // call/result pairing before anything is written.
 func (s *Service) injectEvents(opened *session.Session, messages []injectMessage) ([]session.Event, error) {
-	turn := nextTurn(opened.Events())
+	turn := nextTurn(opened.Events(session.EventTurnStart))
 	var events []session.Event
 	// A tool result cites its call by seq. DSH numbers the batch entries from the
 	// current head, so a call inside this batch is addressed by the seq it is about
@@ -272,7 +272,7 @@ func (s *Service) injectEvents(opened *session.Session, messages []injectMessage
 	batchCalls := map[int64]string{}
 	batchCallSeqs := map[int64]int64{}
 	head := opened.LastSeq() + 1
-	knownCalls := existingCallIDs(opened.Events())
+	knownCalls := existingCallIDs(opened.Events(session.EventToolCall))
 	for index, message := range messages {
 		switch message.Kind {
 		case "user":
@@ -300,7 +300,7 @@ func (s *Service) injectEvents(opened *session.Session, messages []injectMessage
 			events = append(events, session.Event{
 				Type: session.EventAssistantMessage,
 				Data: mustRaw(map[string]any{
-					"turn": nextTurnOf(opened.Events()),
+					"turn": nextTurnOf(opened.Events(session.EventTurnStart)),
 					"step": 1,
 					"message": map[string]any{
 						"role":    "assistant",
@@ -433,13 +433,6 @@ func (s *Service) edit(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	events := opened.Events()
-	messageSeqs := map[int64]string{}
-	for _, event := range events {
-		if event.SurfaceOp != nil && session.SurfaceEventTypes[event.Type] {
-			messageSeqs[event.Seq] = event.Type
-		}
-	}
 	seen := map[int64]bool{}
 	edits := make([]map[string]any, 0, len(request.Edits))
 	for _, change := range request.Edits {
@@ -457,7 +450,11 @@ func (s *Service) edit(args json.RawMessage) (any, error) {
 		if strings.TrimSpace(change.Text) == "" {
 			return nil, fail(CodeBadRequest, fmt.Sprintf("edit of seq %d has no text", change.Seq))
 		}
-		if _, ok := messageSeqs[change.Seq]; !ok {
+		present, err := opened.IsMessageSeq(context.Background(), change.Seq)
+		if err != nil {
+			return nil, fail(CodeInternal, err.Error())
+		}
+		if !present {
 			// A message that a later compaction shadowed is skipped rather than
 			// reported: a former legitimate edit must not become an error.
 			continue
@@ -501,8 +498,8 @@ func (s *Service) fork(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	events := source.Events()
-	if len(events) == 0 {
+	last := source.LastSeq()
+	if last < 0 {
 		return nil, &mux.Failure{
 			Code:    CodeForkUnavailable,
 			Message: "the session has no committed turn to fork",
@@ -511,17 +508,18 @@ func (s *Service) fork(args json.RawMessage) (any, error) {
 	}
 	boundary := int64(-1)
 	if request.AtSeq != nil {
-		if *request.AtSeq < 0 || *request.AtSeq >= int64(len(events)) {
+		if *request.AtSeq < 0 || *request.AtSeq > last {
 			return nil, fail(CodeBadRequest, "fork cut is outside the stored log")
 		}
 		boundary = *request.AtSeq
 	} else {
 		// Default: the latest completed turn.
-		for index := len(events) - 1; index >= 0; index-- {
-			if events[index].Type == session.EventTurnEnd {
-				boundary = events[index].Seq
-				break
-			}
+		event, found, err := source.FindEvent(context.Background(), session.EventTurnEnd, last, nil)
+		if err != nil {
+			return nil, fail(CodeInternal, err.Error())
+		}
+		if found {
+			boundary = event.Seq
 		}
 		if boundary < 0 {
 			return nil, &mux.Failure{
@@ -549,8 +547,7 @@ func (s *Service) fork(args json.RawMessage) (any, error) {
 			Details: map[string]any{"cwd": cwd},
 		}
 	}
-	seed := forkedPrefix(events, boundary)
-	child, err := s.cfg.Store.CreateSeeded(cwd, source.Header(), seed)
+	child, err := s.cfg.Store.Fork(context.Background(), cwd, source, boundary)
 	if err != nil {
 		if errors.Is(err, session.ErrAlreadyOwned) {
 			return nil, fail(CodeAlreadyOwned, err.Error())
@@ -559,34 +556,6 @@ func (s *Service) fork(args json.RawMessage) (any, error) {
 	}
 	s.Workspaces.Add(cwd)
 	return map[string]any{"sessionId": child.ID()}, nil
-}
-
-// forkedPrefix copies the inclusive prefix through boundary and closes it the way
-// DSH builds a fork seed (packages/core/session/src/fork.ts): the inherited marker is
-// pushed, then the same openTurnClosers a crash-repair uses, with the forked cause.
-//
-// Reusing that module is the point. A second hand-written closer here would drift from
-// it -- the two codes would merge again into one, and the model would lose the wording
-// that says the parent may have completed the call after the fork point, so it must
-// verify external state instead of retrying blindly.
-func forkedPrefix(events []session.Event, boundary int64) []session.Event {
-	prefix := make([]session.Event, 0, boundary+2)
-	for index := 0; index <= int(boundary) && index < len(events); index++ {
-		prefix = append(prefix, events[index])
-	}
-	marker := session.Event{
-		Type: session.EventSessionEndSeed,
-		Data: mustRaw(map[string]any{"inherited": true}),
-	}
-	if len(prefix) > 0 {
-		// The marker is a real event for the closer scan: its sequence continues the
-		// prefix and its time is the prefix's, so the closers stay deterministic.
-		last := prefix[len(prefix)-1]
-		marker.Seq = last.Seq + 1
-		marker.Time = last.Time
-	}
-	prefix = append(prefix, marker)
-	return append(prefix, session.OpenTurnClosers(prefix, session.CloseCauseForked)...)
 }
 
 // startWithModel answers the create path with an initial selection: the route is
@@ -606,7 +575,7 @@ func (s *Service) applyInitialSelection(opened *session.Session, selection *sess
 		return nil, fail(CodeBadRequest, err.Error())
 	}
 	accepted := sessionSelection(route.Selection)
-	for _, event := range opened.Events() {
+	for _, event := range opened.Events(session.EventModelSelection) {
 		if event.Type != session.EventModelSelection {
 			continue
 		}

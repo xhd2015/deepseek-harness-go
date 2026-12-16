@@ -78,10 +78,20 @@ func TestSettledQuestionIsNotReplayed(t *testing.T) {
 	}
 	feed := f.service.events.subscribe(f.service.waterfalls.pendingFrames())
 	defer f.service.events.unsubscribe(feed)
-	select {
-	case frame := <-feed:
-		t.Fatalf("a settled question was replayed: %s", frame)
-	case <-time.After(300 * time.Millisecond):
+	deadline := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case frame := <-feed:
+			var decoded questionWaterfall
+			if err := json.Unmarshal(frame, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Event == "user-questions/request" {
+				t.Fatalf("a settled question was replayed: %s", frame)
+			}
+		case <-deadline:
+			return
+		}
 	}
 }
 

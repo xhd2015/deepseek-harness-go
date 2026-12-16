@@ -138,14 +138,14 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 			return settle("success", "No compactable history yet.", 0)
 		}
 		// The source event is the summary's seq: the page scrolls to it.
-		state := session.FoldCompaction(opened.Events())
+		state := session.FoldCompaction(opened.Events(session.EventCompactionStart, session.EventCompactionSummary, session.EventCompactionEnd))
 		return settle("success", "Compacted older conversation history.", state.LastEndSeq)
 	case "permission":
 		if s.cfg.Runner == nil {
 			return settle("error", "Permissions are unavailable: this backend has no runner.", 0)
 		}
 		if rawInput == "" {
-			state := session.FoldPermission(opened.Events())
+			state := session.FoldPermission(opened.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy))
 			names := make([]string, 0, len(session.PermissionPresets()))
 			for _, preset := range session.PermissionPresets() {
 				names = append(names, preset.Name)

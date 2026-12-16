@@ -129,7 +129,7 @@ func decodePresentedFiles(args map[string]any) ([]presentedFile, error) {
 // currentTurn reports the turn a call belongs to, from the newest turn/start.
 func currentTurn(opened *session.Session) int64 {
 	var turn int64
-	for _, event := range opened.Events() {
+	for _, event := range opened.Events(session.EventTurnStart) {
 		if event.Type != session.EventTurnStart {
 			continue
 		}

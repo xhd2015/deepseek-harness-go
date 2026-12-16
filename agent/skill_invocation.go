@@ -64,7 +64,7 @@ func invokedSkillNames(sess *session.Session, stepStartSeq int64) []string {
 		return nil
 	}
 	var names []string
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventUserMessage) {
 		if event.Type != session.EventUserMessage || sourceKindOf(event) != "user" {
 			continue
 		}

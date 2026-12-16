@@ -151,7 +151,7 @@ func currentSelection(sess *session.Session, fallback modelconfig.Selection) mod
 		selection modelconfig.Selection
 		seq       int64 = -1
 	)
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventModelSelection) {
 		if event.Type != session.EventModelSelection || event.Seq <= seq {
 			continue
 		}

@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,8 +21,14 @@ var ErrNotFound = errors.New("session: not found")
 
 // Store owns the sessions under one root directory.
 type Store struct {
-	root        string
-	compression Compression
+	root         string
+	compression  Compression
+	sessionBytes int
+	idleTTL      time.Duration
+	idleTimer    *time.Timer
+	closed       bool
+	openLocks    [64]sync.Mutex
+	readSlots    chan struct{}
 
 	mu       sync.Mutex
 	createMu sync.Mutex
@@ -34,6 +42,11 @@ type Config struct {
 	// Compression selects the physical encoding for sessions this store
 	// creates. Empty detects an existing root and otherwise uses zstd.
 	Compression Compression
+	// SessionBytes limits retained read batches and the size of an event read.
+	// A zero value uses 32 MiB.
+	SessionBytes int
+	// IdleTTL is the idle lifetime of a session handle. Zero uses ten minutes.
+	IdleTTL time.Duration
 }
 
 // NewStore prepares root and returns a store that writes zstd, matching the
@@ -65,7 +78,20 @@ func NewStoreWithConfig(cfg Config) (*Store, error) {
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return nil, fmt.Errorf("session: create root: %w", err)
 	}
-	return &Store{root: abs, compression: compression, open: map[string]*Session{}}, nil
+	if cfg.SessionBytes < 0 || (cfg.SessionBytes > 0 && cfg.SessionBytes < 4<<20) {
+		return nil, fmt.Errorf("session: read budget must be at least 4 MiB")
+	}
+	if cfg.IdleTTL < 0 {
+		return nil, fmt.Errorf("session: idle lifetime must be positive")
+	}
+	if cfg.SessionBytes == 0 {
+		cfg.SessionBytes = defaultSessionBytes
+	}
+	if cfg.IdleTTL == 0 {
+		cfg.IdleTTL = 10 * time.Minute
+	}
+	return &Store{root: abs, compression: compression, open: map[string]*Session{},
+		sessionBytes: cfg.SessionBytes, idleTTL: cfg.IdleTTL, readSlots: make(chan struct{}, 4)}, nil
 }
 
 // detectCompression inspects an existing root and answers the encoding a session
@@ -257,9 +283,12 @@ func (s *Store) create(cwd, agentPreset, forcedID string) (*Session, error) {
 		_ = hold.release()
 		return nil, fmt.Errorf("session: sync log: %w", err)
 	}
-	opened := newSession(s, dir, path, header, s.compression, nil, file, encoder, hold)
+	opened, err := newSession(s, dir, path, header, s.compression, file, encoder, hold)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
-	s.open[id] = opened
+	s.trackLocked(opened)
 	s.mu.Unlock()
 	return opened, nil
 }
@@ -268,13 +297,57 @@ func (s *Store) create(cwd, agentPreset, forcedID string) (*Session, error) {
 // header records the parent lineage, and the inherited cut is marked in the log
 // by a session/end-seed event carrying inherited:true.
 func (s *Store) CreateSeeded(cwd string, parent Header, events []Event) (*Session, error) {
-	if !parent.IsSeeded {
-		// The caller asks for a child; mint a fresh identity for it.
-	}
-	return s.createSeeded(cwd, parent, events)
+	return s.createSeeded(cwd, parent, func(child *Session) error {
+		if len(events) == 0 {
+			return nil
+		}
+		_, err := child.AppendEvents(events)
+		return err
+	})
 }
 
-func (s *Store) createSeeded(cwd string, parent Header, events []Event) (*Session, error) {
+// Fork copies an inclusive durable prefix in bounded batches.
+func (s *Store) Fork(ctx context.Context, cwd string, source *Session, through int64) (*Session, error) {
+	return s.createSeeded(cwd, source.Header(), func(child *Session) error {
+		recovery := newTurnRecovery(CloseCauseForked)
+		var pending []Event
+		size := 0
+		flush := func() error {
+			if len(pending) == 0 {
+				return nil
+			}
+			_, err := child.AppendEvents(pending)
+			clear(pending)
+			pending, size = pending[:0], 0
+			return err
+		}
+		err := source.WalkThrough(ctx, through, func(event Event) error {
+			cost := len(event.Data) + 256 + len(event.SourceEventSeqs)*24
+			if size+cost > 512<<10 {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			recovery.observe(event)
+			pending = append(pending, event)
+			size += cost
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		marker := Event{Type: EventSessionEndSeed, Seq: recovery.last.Seq + 1, Time: recovery.last.Time,
+			Data: json.RawMessage(`{"inherited":true}`)}
+		recovery.observe(marker)
+		_, err = child.AppendEvents(append([]Event{marker}, recovery.closers()...))
+		return err
+	})
+}
+
+func (s *Store) createSeeded(cwd string, parent Header, appendSeed func(*Session) error) (*Session, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
 
@@ -330,15 +403,17 @@ func (s *Store) createSeeded(cwd string, parent Header, events []Event) (*Sessio
 		_ = hold.release()
 		return nil, fmt.Errorf("session: write header: %w", err)
 	}
-	opened := newSession(s, dir, path, header, s.compression, nil, file, encoder, hold)
-	if len(events) > 0 {
-		if _, err := opened.AppendEvents(events); err != nil {
-			_ = opened.Close()
-			return nil, err
-		}
+	opened, err := newSession(s, dir, path, header, s.compression, file, encoder, hold)
+	if err != nil {
+		return nil, err
+	}
+	if err := appendSeed(opened); err != nil {
+		_ = opened.Close()
+		_ = os.Remove(path)
+		return nil, err
 	}
 	s.mu.Lock()
-	s.open[id] = opened
+	s.trackLocked(opened)
 	s.mu.Unlock()
 	return opened, nil
 }
@@ -356,18 +431,30 @@ func (s *Store) OpenRead(id string) (*Session, error) {
 
 func (s *Store) openSession(id string, writable bool) (*Session, error) {
 	normalized := NormalizeSessionID(id)
+	lock := s.openLock(normalized)
+	lock.Lock()
+	defer lock.Unlock()
 	s.mu.Lock()
-	if existing, ok := s.open[normalized]; ok {
-		if !writable || existing.Writable() {
-			s.mu.Unlock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("session: store is closed")
+	}
+	existing := s.open[normalized]
+	s.mu.Unlock()
+	if existing != nil {
+		existing.mu.Lock()
+		if !existing.closed && (!writable || existing.Writable()) {
+			existing.lastAccess = time.Now()
+			existing.mu.Unlock()
 			return existing, nil
 		}
-		// A read handle cannot be promoted in place: drop it so the caller gets
-		// the write lease and a fresh append target.
+		if err := existing.closeLocked(); err != nil {
+			existing.mu.Unlock()
+			return nil, err
+		}
+		existing.mu.Unlock()
+		s.mu.Lock()
 		delete(s.open, normalized)
-		s.mu.Unlock()
-		_ = existing.Close()
-	} else {
 		s.mu.Unlock()
 	}
 
@@ -379,11 +466,7 @@ func (s *Store) openSession(id string, writable bool) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(artifact.path)
-	if err != nil {
-		return nil, fmt.Errorf("session: read log: %w", err)
-	}
-	header, events, _, err := decodeArtifact(raw, artifact.compression)
+	header, err := (artifactReader{artifact: artifact, budget: s.sessionBytes}).header()
 	if err != nil {
 		return nil, fmt.Errorf("session: %s: %w", artifact.path, err)
 	}
@@ -428,15 +511,17 @@ func (s *Store) openSession(id string, writable bool) (*Session, error) {
 			return nil, err
 		}
 	}
-	opened := newSession(s, dir, artifact.path, header, artifact.compression, events, file, encoder, hold)
-
+	opened, err := newSession(s, dir, artifact.path, header, artifact.compression, file, encoder, hold)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
-	if existing, ok := s.open[normalized]; ok {
+	if s.closed {
 		s.mu.Unlock()
 		_ = opened.Close()
-		return existing, nil
+		return nil, errors.New("session: store is closed")
 	}
-	s.open[normalized] = opened
+	s.trackLocked(opened)
 	s.mu.Unlock()
 	return opened, nil
 }
@@ -446,42 +531,48 @@ func (s *Store) openSession(id string, writable bool) (*Session, error) {
 // the new file is published by rename so a crash cannot leave a partial header.
 // The caller holds the session's write lease.
 func rewriteIdentity(selected artifact, header Header) error {
-	raw, err := os.ReadFile(selected.path)
+	source, err := os.Open(selected.path)
 	if err != nil {
-		return fmt.Errorf("session: read log: %w", err)
+		return err
 	}
-	plain, err := decodeLog(raw, selected.compression)
+	defer source.Close()
+	tmp, err := os.CreateTemp(selected.dir, ".identity-*")
 	if err != nil {
-		return fmt.Errorf("session: %s: %w", selected.path, err)
+		return err
 	}
-	_, rest, err := splitLine(plain)
-	if err != nil {
-		return fmt.Errorf("session: %s: %w", selected.path, err)
-	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
 	line, err := EncodeHeader(header)
 	if err != nil {
-		return fmt.Errorf("session: encode header: %w", err)
+		return err
 	}
-	body := append(append([]byte{}, line...), '\n')
-	body = append(body, rest...)
-	var encoded []byte
+	line = append(line, '\n')
 	if selected.compression == CompressionZstd {
-		encoded, err = encodeFrames(body[:len(line)+1], [][]byte{body[len(line)+1:]})
-		if err != nil {
+		if err := rewriteCompressedHeader(source, tmp, line); err != nil {
 			return err
 		}
 	} else {
-		encoded = body
+		reader := bufio.NewReaderSize(source, 32<<10)
+		if _, err := readLogLine(reader, headerMaxBytes); err != nil {
+			return err
+		}
+		if _, err := tmp.Write(line); err != nil {
+			return err
+		}
+		if _, err := io.Copy(tmp, reader); err != nil {
+			return err
+		}
 	}
-	tmp := selected.path + ".identity.tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
-		return fmt.Errorf("session: write repaired log: %w", err)
+	if err := tmp.Sync(); err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, selected.path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("session: publish repaired log: %w", err)
+	if err := tmp.Close(); err != nil {
+		return err
 	}
-	return nil
+	if err := source.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), selected.path)
 }
 
 // sameCwd compares working directories after cleaning so a retry with a
@@ -547,6 +638,11 @@ func (s *Store) CheckExists(id string) error {
 // Close closes every cached session.
 func (s *Store) Close() error {
 	s.mu.Lock()
+	s.closed = true
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
 	opened := s.open
 	s.open = map[string]*Session{}
 	s.mu.Unlock()

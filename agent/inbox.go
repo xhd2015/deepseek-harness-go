@@ -42,7 +42,7 @@ type QueuedPrompt struct {
 // inboxState folds the session's own log. Every read goes through here: the
 // queues are the log, so there is no second copy to keep in step.
 func (r *Runner) inboxState(sess *session.Session) (session.InboxState, error) {
-	return session.FoldInbox(sess.Events())
+	return sess.InboxState()
 }
 
 // inboxMessageOf renders one prompt as the pending message it will be committed as.
@@ -142,7 +142,7 @@ func (r *Runner) returnClaims(sess *session.Session) error {
 	// turn opened and committed it before the step that would have settled the
 	// claim. Putting it back would run the same prompt again, so the model reads
 	// it twice after a pause and resume.
-	committed := committedUserIDs(sess.Events())
+	committed := committedUserIDs(sess.Events(session.EventUserMessage))
 	inserted := make([]session.InboxMessage, 0, len(state.Pending))
 	for _, message := range state.Pending {
 		if !queued[message.ID] && !committed[message.ID] {
@@ -170,7 +170,7 @@ func (r *Runner) restoreInterruptedClaims(sess *session.Session) error {
 	for _, message := range append(append([]session.InboxMessage(nil), state.NextTurn...), state.NextStep...) {
 		queued[message.ID] = true
 	}
-	committed := committedUserIDs(sess.Events())
+	committed := committedUserIDs(sess.Events(session.EventUserMessage))
 	inserted := make([]session.InboxMessage, 0, len(state.Interrupted))
 	for _, message := range state.Interrupted {
 		if !queued[message.ID] && !committed[message.ID] {

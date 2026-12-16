@@ -331,7 +331,11 @@ const CodeBadAnswer = "userQuestions/bad-answer"
 // Only `continued` counts: `open` is answered through the live waterfall, and a call
 // the projection dropped was never answerable through this route.
 func continuedQuestion(opened *session.Session, callID string) ([]string, bool) {
-	values := session.Baseline(opened.Header(), opened.Events()).Values
+	baseline, err := opened.IndexBaseline(context.Background())
+	if err != nil {
+		return nil, false
+	}
+	values := baseline.Values
 	raw, ok := values[session.QuestionProjectionKey]
 	if !ok {
 		return nil, false

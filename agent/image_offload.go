@@ -13,6 +13,7 @@ package agent
 // an image the user sent is no longer in the request.
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -32,7 +33,7 @@ func offloadedImageIndexes(sess *session.Session) map[int64]map[int]bool {
 		return nil
 	}
 	out := map[int64]map[int]bool{}
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventImageOffload) {
 		if event.Type != session.EventImageOffload {
 			continue
 		}
@@ -58,25 +59,27 @@ func offloadedImageIndexes(sess *session.Session) map[int64]map[int]bool {
 
 // retainedImages lists every image still in the request, oldest first, with the
 // message it belongs to.
-func (r *Runner) retainedImages(sess *session.Session) []struct {
+func (r *Runner) retainedImages(sess *session.Session) ([]struct {
 	Seq   int64
 	Index int
 	Image llm.Image
-} {
+}, error) {
 	offloaded := offloadedImageIndexes(sess)
 	var out []struct {
 		Seq   int64
 		Index int
 		Image llm.Image
 	}
-	for _, event := range sess.Surface() {
-		if event.Type != session.EventUserMessage && event.Type != session.EventToolResult {
-			continue
-		}
+	used := 0
+	err := sess.WalkModelContextEvents(context.Background(), session.SeqRange{}, func(event session.Event) error {
 		images := r.imagesOfEvent(event)
 		for index, image := range images {
 			if offloaded[event.Seq][index] {
 				continue
+			}
+			used += len(image.Data) + 96
+			if used > sess.MaterializeLimit() {
+				return session.ErrReadBudget
 			}
 			out = append(out, struct {
 				Seq   int64
@@ -84,8 +87,9 @@ func (r *Runner) retainedImages(sess *session.Session) []struct {
 				Image llm.Image
 			}{Seq: event.Seq, Index: index, Image: image})
 		}
-	}
-	return out
+		return nil
+	}, session.EventUserMessage, session.EventToolResult)
+	return out, err
 }
 
 // offloadOldestImages records that the oldest count retained images are replaced.
@@ -94,7 +98,10 @@ func (r *Runner) offloadOldestImages(sess *session.Session, count int) (int, err
 	if count <= 0 {
 		return 0, nil
 	}
-	retained := r.retainedImages(sess)
+	retained, err := r.retainedImages(sess)
+	if err != nil {
+		return 0, err
+	}
 	if len(retained) == 0 {
 		return 0, nil
 	}
@@ -123,7 +130,10 @@ func (r *Runner) offloadOldestImages(sess *session.Session, count int) (int, err
 // route's image budget, the oldest images are recorded as offloaded before it is
 // built. It returns how many were dropped.
 func (r *Runner) enforceImageBudget(sess *session.Session, budget llm.ImageBudget) (int, error) {
-	retained := r.retainedImages(sess)
+	retained, err := r.retainedImages(sess)
+	if err != nil {
+		return 0, err
+	}
 	if len(retained) == 0 {
 		return 0, nil
 	}

@@ -896,7 +896,7 @@ func (e *ToolExecutor) policy() sandboxPolicy {
 // or the switch would appear to work while the gate kept using the old mode.
 func (e *ToolExecutor) policyFor(inv ToolInvocation) sandboxPolicy {
 	if inv.Session != nil {
-		if state := session.FoldPermission(inv.Session.Events()); state.Recorded {
+		if state := session.FoldPermission(inv.Session.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy)); state.Recorded {
 			return sandboxPolicy{Mode: state.Sandbox, Approval: state.Approval}
 		}
 	}

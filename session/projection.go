@@ -12,13 +12,54 @@ type ProjectionBaseline struct {
 // Baseline folds the durable events into projection values. Values the client
 // may omit are omitted here too rather than guessed.
 func Baseline(header Header, events []Event) ProjectionBaseline {
-	asOfSeq := int64(-1)
-	if len(events) > 0 {
-		asOfSeq = events[len(events)-1].Seq
+	fold := newBaselineFold(header)
+	for _, event := range events {
+		fold.apply(event)
 	}
+	return fold.value(fold.entry.LastSeq)
+}
+
+type baselineFold struct {
+	entry        ListEntry
+	questions    questionsFold
+	todos        any
+	autoContinue bool
+}
+
+func newBaselineFold(header Header) baselineFold {
+	return baselineFold{
+		entry:     ListEntry{Header: header, LastSeq: -1, UpdatedAt: header.CreatedAt, Blank: true},
+		questions: newQuestionsFold(),
+	}
+}
+
+func (f *baselineFold) apply(event Event) {
+	f.entry.applySummary(event)
+	f.questions.apply(event)
+	switch event.Type {
+	case EventTurnStart:
+		f.todos = nil
+	case EventTodoWrite:
+		var data struct {
+			Todos any `json:"todos"`
+		}
+		if json.Unmarshal(event.Data, &data) == nil {
+			f.todos = data.Todos
+		}
+	case ThinkingCapAutoContinueEvent:
+		var data struct {
+			Enabled bool `json:"enabled"`
+		}
+		if json.Unmarshal(event.Data, &data) == nil {
+			f.autoContinue = data.Enabled
+		}
+	}
+}
+
+func (f *baselineFold) value(asOfSeq int64) ProjectionBaseline {
+	entry := f.entry
 	values := map[string]any{}
 
-	entry := summarize(header, events)
 	if entry.Title != "" {
 		values["title"] = entry.Title
 	}
@@ -44,13 +85,9 @@ func Baseline(header Header, events []Event) ProjectionBaseline {
 		"lastUsed": lastUsed,
 		"next":     next,
 	}
-	values["todos"] = todosProjection(events)
-	// The question card is rendered from this face, so a backend that records an
-	// ask without folding it leaves the user with a question they cannot answer.
-	values[QuestionProjectionKey] = userQuestionsProjection(events)
-	// The policy reaches the client as one boolean: the streak is host-only state,
-	// and a client that saw it would start reasoning about a limit it cannot act on.
-	values[ThinkingCapProjectionKey] = FoldThinkingCapAutoContinue(events).Enabled
+	values["todos"] = f.todos
+	values[QuestionProjectionKey] = f.questions.value()
+	values[ThinkingCapProjectionKey] = f.autoContinue
 	return ProjectionBaseline{AsOfSeq: asOfSeq, Values: values}
 }
 
@@ -85,23 +122,47 @@ func SummaryProjections(entry ListEntry) map[string]any {
 	}
 }
 
-// todosProjection folds the most recent todo/write snapshot. A new turn clears
-// the list until the agent writes it again; the finished checklist remains
-// visible after turn/end.
-func todosProjection(events []Event) any {
-	var value any
-	for _, event := range events {
-		switch event.Type {
-		case EventTurnStart:
-			value = nil
-		case EventTodoWrite:
-			var data struct {
-				Todos any `json:"todos"`
-			}
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				value = data.Todos
-			}
-		}
+// baselineState stores derived values only. The events remain in the log.
+type baselineState struct {
+	Entry        ListEntry
+	Order        []string
+	Pending      map[string]map[string]any
+	Settled      []any
+	Timed        bool
+	Todos        any
+	AutoContinue bool
+}
+
+func (f *baselineFold) encode() ([]byte, error) {
+	return json.Marshal(baselineState{
+		Entry: f.entry, Order: f.questions.order, Pending: f.questions.pending,
+		Settled: f.questions.settled, Timed: f.questions.timed,
+		Todos: f.todos, AutoContinue: f.autoContinue,
+	})
+}
+
+func decodeBaseline(raw []byte) (baselineFold, error) {
+	var state baselineState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return baselineFold{}, err
 	}
-	return value
+	return baselineFold{
+		entry: state.Entry, todos: state.Todos, autoContinue: state.AutoContinue,
+		questions: questionsFold{
+			order: state.Order, pending: state.Pending, settled: state.Settled, timed: state.Timed,
+		},
+	}, nil
+}
+
+func (f *baselineFold) needsData(kind string) bool {
+	switch kind {
+	case EventRequestHeader, EventSessionTitle, EventModelSelection, EventTodoWrite, EventTurnStart, ThinkingCapAutoContinueEvent:
+		return true
+	case EventToolCall:
+		return f.questions.timed
+	case EventUserMessage, EventToolResult:
+		return len(f.questions.pending) != 0
+	default:
+		return false
+	}
 }

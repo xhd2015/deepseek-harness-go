@@ -39,36 +39,40 @@ func summarize(header Header, events []Event) ListEntry {
 		Blank:     true,
 	}
 	for _, event := range events {
-		entry.LastSeq = event.Seq
-		if event.Time > 0 {
-			entry.UpdatedAt = event.Time
-		}
-		switch event.Type {
-		case EventTurnStart:
-			entry.Blank = false
-		case EventSessionTitle:
-			if title, ok := eventData[struct {
-				Title string `json:"title"`
-			}](event); ok && strings.TrimSpace(title.Title) != "" {
-				entry.Title = title.Title
-			}
-		case EventUserMessage:
-			if event.SurfaceOp != nil && event.Time > 0 {
-				at := event.Time
-				entry.LastPromptAt = &at
-			}
-		case EventModelSelection:
-			if selection, ok := eventData[ModelSelection](event); ok && selection.Provider != "" {
-				current := selection
-				entry.ModelSelection = &current
-			}
-		case EventRequestHeader:
-			if used, ok := requestHeaderSelection(event); ok {
-				entry.LastUsed = used
-			}
-		}
+		entry.applySummary(event)
 	}
 	return entry
+}
+
+func (entry *ListEntry) applySummary(event Event) {
+	entry.LastSeq = event.Seq
+	if event.Time > 0 {
+		entry.UpdatedAt = event.Time
+	}
+	switch event.Type {
+	case EventTurnStart:
+		entry.Blank = false
+	case EventSessionTitle:
+		if title, ok := eventData[struct {
+			Title string `json:"title"`
+		}](event); ok && strings.TrimSpace(title.Title) != "" {
+			entry.Title = title.Title
+		}
+	case EventUserMessage:
+		if event.SurfaceOp != nil && event.Time > 0 {
+			at := event.Time
+			entry.LastPromptAt = &at
+		}
+	case EventModelSelection:
+		if selection, ok := eventData[ModelSelection](event); ok && selection.Provider != "" {
+			current := selection
+			entry.ModelSelection = &current
+		}
+	case EventRequestHeader:
+		if used, ok := requestHeaderSelection(event); ok {
+			entry.LastUsed = used
+		}
+	}
 }
 
 // requestHeaderSelection reads the route a committed request actually ran on.

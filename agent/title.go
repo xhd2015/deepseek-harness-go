@@ -86,12 +86,12 @@ func (r *Runner) maybeGenerateTitle(sess *session.Session, route modelconfig.Rou
 	if header.IsSeeded || header.DelegationDepth > 0 {
 		return
 	}
-	humans := titleHumanMessages(sess.Events())
+	humans := titleHumanMessages(sess.Events(session.EventUserMessage))
 	// Only the first human message names the session. Later ones are follow-ups.
 	if len(humans) != 1 {
 		return
 	}
-	if !titleIsOpen(sess.Events()) {
+	if !titleIsOpen(sess.Events(session.EventSessionTitle)) {
 		return
 	}
 	effort := ""
@@ -248,7 +248,7 @@ func (r *Runner) generateTitle(sess *session.Session, client *llm.Client, reques
 	}
 	// Re-read before writing: the reader may have renamed the session while the
 	// model was answering, and their name wins.
-	if !titleIsOpen(sess.Events()) {
+	if !titleIsOpen(sess.Events(session.EventSessionTitle)) {
 		return
 	}
 	if _, err := sess.Append(session.EventSessionTitle, map[string]any{

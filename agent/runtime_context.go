@@ -92,7 +92,7 @@ func (r *Runner) runtimeSectionsFor(sess *session.Session) []runtimeSection {
 	}
 	permission := session.DefaultPermission()
 	if sess != nil {
-		if recorded := session.FoldPermission(sess.Events()); recorded.Recorded {
+		if recorded := session.FoldPermission(sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy)); recorded.Recorded {
 			permission = recorded
 		}
 	}

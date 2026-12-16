@@ -36,40 +36,44 @@ type ThinkingCapAutoContinueState struct {
 func FoldThinkingCapAutoContinue(events []Event) ThinkingCapAutoContinueState {
 	state := ThinkingCapAutoContinueState{}
 	for _, event := range events {
-		switch event.Type {
-		case ThinkingCapAutoContinueEvent:
-			var payload struct {
-				Enabled bool `json:"enabled"`
-			}
-			if json.Unmarshal(event.Data, &payload) == nil {
-				state.Enabled = payload.Enabled
-			}
-		case EventAssistantMessage:
-			state.LastAssistantIsThinkingCapStop = isThinkingCapStop(event)
-		case EventTurnEnd:
-			if turnEndKind(event) == TurnMaxTokens {
-				state.PendingMaxTokens = true
-			} else {
-				state.PendingMaxTokens = false
-				state.ConsecutiveAutoContinues = 0
-			}
-		case EventUserMessage:
-			if !state.PendingMaxTokens {
-				if !isThinkingCapAutoContinueMessage(event) {
-					state.ConsecutiveAutoContinues = 0
-				}
-				continue
-			}
-			if isThinkingCapAutoContinueMessage(event) {
-				state.PendingMaxTokens = false
-				state.ConsecutiveAutoContinues++
-			} else {
-				state.PendingMaxTokens = false
-				state.ConsecutiveAutoContinues = 0
-			}
-		}
+		state.observe(event)
 	}
 	return state
+}
+
+func (s *ThinkingCapAutoContinueState) observe(event Event) {
+	switch event.Type {
+	case ThinkingCapAutoContinueEvent:
+		var payload struct {
+			Enabled bool `json:"enabled"`
+		}
+		if json.Unmarshal(event.Data, &payload) == nil {
+			s.Enabled = payload.Enabled
+		}
+	case EventAssistantMessage:
+		s.LastAssistantIsThinkingCapStop = isThinkingCapStop(event)
+	case EventTurnEnd:
+		if turnEndKind(event) == TurnMaxTokens {
+			s.PendingMaxTokens = true
+		} else {
+			s.PendingMaxTokens = false
+			s.ConsecutiveAutoContinues = 0
+		}
+	case EventUserMessage:
+		if !s.PendingMaxTokens {
+			if !isThinkingCapAutoContinueMessage(event) {
+				s.ConsecutiveAutoContinues = 0
+			}
+			return
+		}
+		if isThinkingCapAutoContinueMessage(event) {
+			s.PendingMaxTokens = false
+			s.ConsecutiveAutoContinues++
+		} else {
+			s.PendingMaxTokens = false
+			s.ConsecutiveAutoContinues = 0
+		}
+	}
 }
 
 // ShouldFollowupThinkingCap reports whether this stop earns a `continue(auto)`.

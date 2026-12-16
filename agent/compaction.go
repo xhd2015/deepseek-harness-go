@@ -287,20 +287,31 @@ func billedUsage(events []session.Event) (tokens int64, seq int64, ok bool) {
 // so a compaction can record why it fired instead of leaving the reader to guess
 // between two estimators.
 func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) {
-	events := opened.Events()
 	estimated := r.requestFrameTokens(opened)
-	billed, anchorSeq, ok := billedUsage(events)
-	if !ok {
+	ctx := context.Background()
+	var billed int64
+	anchor, found, err := opened.FindEvent(ctx, session.EventAssistantMessage, -1, func(event session.Event) bool {
+		var valid bool
+		billed, _, valid = billedUsage([]session.Event{event})
+		return valid
+	})
+	if err != nil || !found {
 		return estimated, "estimated", 0
 	}
-	anchorEstimate, ok := frameEstimateBefore(events, anchorSeq)
-	if ok {
-		// The frame was written before the request; the billed usage it anchors
-		// includes the answer that request produced, so the surface at the anchor
-		// includes that assistant row too.
-		if anchor, exists := eventAtSeq(events, anchorSeq); exists {
-			anchorEstimate += eventTokens(anchor)
+	anchorSeq := anchor.Seq
+	var anchorEstimate int64
+	var ok bool
+	if anchorSeq > 0 {
+		_, _, err = opened.FindEvent(ctx, session.EventRequestFrame, anchorSeq-1, func(event session.Event) bool {
+			anchorEstimate, ok = frameEstimateBefore([]session.Event{event}, anchorSeq)
+			return ok
+		})
+		if err != nil {
+			return estimated, "estimated", 0
 		}
+	}
+	if ok {
+		anchorEstimate += eventTokens(anchor)
 	}
 	// The provider's number is only an anchor when it is at least what the
 	// heuristic priced for that same request; otherwise the two disagree about
@@ -335,7 +346,10 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 // conservative: compacting too little costs one more later compaction, while
 // compacting too much removes the context the model was still using.
 func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
-	selected := compactableNodes(opened, budget)
+	selected, err := compactableNodes(ctx, opened, budget)
+	if err != nil {
+		return false, err
+	}
 	if len(selected) == 0 {
 		return false, r.compactionResultCheck(opened, budget)
 	}
@@ -346,7 +360,7 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		window = int64(answered.ContextWindow)
 	}
 	id := "compaction-" + session.NewID()
-	selected, err := r.fitSummaryNodes(opened, selected, window)
+	selected, err = r.fitSummaryNodes(ctx, opened, selected, window)
 	if err != nil {
 		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
@@ -495,7 +509,7 @@ func (r *Runner) summarizerRetain(opened *session.Session, budget *session.Compa
 	}
 	pressure, _, _ := r.pressureTokens(opened)
 	first := int64(0)
-	for _, event := range opened.Surface() {
+	for _, event := range opened.ModelContextEvents() {
 		if !session.SurfaceType(event.Type) || event.Type == session.EventSystemMessage {
 			continue
 		}
@@ -515,6 +529,10 @@ func (r *Runner) surfaceTokens(opened *session.Session) int64 {
 	// request and crossed the threshold again the moment it started. The history
 	// builder already knows what travels, so the estimate reads from it.
 	messages := r.history(opened)
+	return historyTokens(messages)
+}
+
+func historyTokens(messages []llm.Message) int64 {
 	measured := int64(0)
 	for i, message := range messages {
 		// The first message is the system prompt; requestFrameBreakdown measures it
@@ -539,10 +557,19 @@ func (r *Runner) requestFrameTokens(opened *session.Session) int64 {
 	return surface + system + tools
 }
 
+func (r *Runner) frameTokensForMessages(opened *session.Session, messages []llm.Message) int64 {
+	system, tools := r.frameFixedTokens(opened)
+	return historyTokens(messages) + system + tools
+}
+
 // requestFrameBreakdown is the three parts, for a diagnostic that has to say which
 // one is responsible.
 func (r *Runner) requestFrameBreakdown(opened *session.Session) (surface, system, tools int64) {
-	surface = r.surfaceTokens(opened)
+	system, tools = r.frameFixedTokens(opened)
+	return r.surfaceTokens(opened), system, tools
+}
+
+func (r *Runner) frameFixedTokens(opened *session.Session) (system, tools int64) {
 	if prompt := r.systemPromptFor(opened); prompt != "" {
 		system = estimateTokens(prompt)
 	}
@@ -551,7 +578,7 @@ func (r *Runner) requestFrameBreakdown(opened *session.Session) (surface, system
 			tools = estimateTokens(string(encoded))
 		}
 	}
-	return surface, system, tools
+	return system, tools
 }
 
 // CompactNow answers the manual `/compact` command.
@@ -599,7 +626,7 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 //
 // It ends before the retained tail and never touches a system message, an open
 // turn, or a span an earlier compaction already replaced.
-func compactableNodes(opened *session.Session, budget *session.CompactionBudget) []session.Event {
+func compactableNodes(ctx context.Context, opened *session.Session, budget *session.CompactionBudget) ([]session.Event, error) {
 	// Choose from the surface, never from the raw log.
 	//
 	// A replacement is resolved by seq *in the surface*: the reader looks
@@ -610,7 +637,10 @@ func compactableNodes(opened *session.Session, budget *session.CompactionBudget)
 	// replacement never lands, and the transcript keeps both the old messages and
 	// no checkpoint. Measuring the surface also keeps the next range starting at
 	// the previous checkpoint instead of restarting at seq 0.
-	surface := opened.Surface()
+	surface, err := opened.ReadModelContextEvents(ctx, session.SeqRange{})
+	if err != nil {
+		return nil, err
+	}
 	nodes := make([]session.Event, 0, len(surface))
 	for _, event := range surface {
 		if !session.SurfaceType(event.Type) {
@@ -623,7 +653,7 @@ func compactableNodes(opened *session.Session, budget *session.CompactionBudget)
 		nodes = append(nodes, event)
 	}
 	if len(nodes) < 2 {
-		return nil
+		return nil, nil
 	}
 	// Keep the tail: the newest messages are what the model is working on.
 	//
@@ -640,21 +670,24 @@ func compactableNodes(opened *session.Session, budget *session.CompactionBudget)
 	if budget != nil {
 		retainTokens = budget.RetainTokens
 	}
-	keepFrom := retainedFrom(candidates, opened.Events(), retainTokens, budget != nil)
+	keepFrom := retainedFrom(candidates, surface, retainTokens, true)
+	if budget == nil {
+		keepFrom = len(candidates) - min(int((opened.LastSeq()+1)/5), len(candidates))
+	}
 	if keepFrom > 0 {
 		// Never split a tool-call from its result: DSH walks the cut back until the
 		// pairing balances (compaction-basic/src/region.ts:194-205). A cut in the
 		// middle of a pair hands the model an orphaned call or result, and the
 		// provider refuses the next request for it.
-		cuts := balancedCuts(opened.Events(), nodes)
+		cuts := balancedCuts(opened.Events(session.EventStepEnd), nodes)
 		for keepFrom > 0 && !cuts[keepFrom] {
 			keepFrom--
 		}
 	}
 	if keepFrom == 0 {
-		return nil
+		return nil, nil
 	}
-	return nodes[:keepFrom]
+	return nodes[:keepFrom], nil
 }
 
 // retainedFrom returns the first index retained after compaction. It keeps

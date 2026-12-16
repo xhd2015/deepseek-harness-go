@@ -89,6 +89,8 @@ Options:
       --data-dir DIR       alias for --home
       --sessions-root DIR  override only the session storage directory
                            (default <home>/sessions)
+      --session-read-mib MIB
+                           per-session storage read budget (default 32)
       --session-compression zstd|none|auto
                            session artifact encoding (default auto: keep an
                            existing root's encoding, otherwise zstd)
@@ -156,7 +158,7 @@ Commands:
 var valueFlags = map[string]bool{
 	"-p": true, "--port": true, "-H": true, "--host": true,
 	"--home": true, "--data-dir": true, "--sessions-root": true,
-	"--session-compression": true, "--publish-listen-to": true,
+	"--session-compression": true, "--session-read-mib": true, "--publish-listen-to": true,
 	"--assets-dir": true, "--token": true, "--proxy-to": true,
 	"--provider": true, "--model": true, "--reasoning": true,
 	"--protocol": true, "--models": true, "--base-url": true,
@@ -222,6 +224,7 @@ func Main(args []string) {
 		String("--home,--data-dir", &opts.DataDir).
 		String("--sessions-root", &opts.SessionsRoot).
 		String("--session-compression", &opts.Compression).
+		Int("--session-read-mib", &opts.SessionReadMiB).
 		String("--publish-listen-to", &opts.PublishListenTo).
 		String("--assets-dir", &opts.AssetsDir).
 		String("--token", &opts.Token).

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -84,7 +85,10 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 		return PruneResult{}, err
 	}
 	result := PruneResult{}
-	surface := opened.Surface()
+	surface, err := opened.ReadModelContextEvents(context.Background(), session.SeqRange{}, session.EventToolResult)
+	if err != nil {
+		return result, err
+	}
 	for _, event := range surface {
 		if event.Type != session.EventToolResult {
 			continue

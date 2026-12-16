@@ -276,7 +276,7 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 
 // e_policyOf reads one session's folded permission state.
 func e_policyOf(r *Runner, sess *session.Session) session.PermissionState {
-	return session.FoldPermission(sess.Events())
+	return session.FoldPermission(sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy))
 }
 
 // neverSentenceFor exposes the policy statement the model is shown.

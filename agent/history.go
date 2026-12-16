@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -66,6 +67,14 @@ func (r *Runner) history(sess *session.Session) []llm.Message {
 // request is derived from, in order, with -1 standing for the system head; they
 // are what lets a caller select a prefix without guessing at message counts.
 func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]llm.Message, []int64) {
+	messages, sources, err := r.buildHistoryChecked(context.Background(), sess, span)
+	if err != nil {
+		r.logf("session %s: read model context: %v", sess.ID(), err)
+	}
+	return messages, sources
+}
+
+func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session, span session.SeqRange) ([]llm.Message, []int64, error) {
 	messages := []llm.Message{{Role: "system", Content: r.systemPromptFor(sess)}}
 	offloaded := offloadedImageIndexes(sess)
 	sources := []int64{-1}
@@ -73,14 +82,11 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 	// summary and the range it stands for; reading every event would hand the model
 	// the history the compaction exists to remove, which is why a session could
 	// "compact successfully" and still exceed the window on the next request.
-	surface := sess.Surface()
-	if span != (session.SeqRange{}) {
-		surface = span.SurfaceNodes(surface)
-		if len(surface) == 0 {
-			return nil, nil
-		}
-	}
-	for _, event := range surface {
+	var used int
+	seen := false
+	err := sess.WalkModelContextEvents(ctx, span, func(event session.Event) error {
+		seen = true
+		before := len(messages)
 		switch event.Type {
 		case session.EventCompactionSummary:
 			// The replacement text stands in for the span it shadowed. Without this
@@ -91,7 +97,7 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 				} `json:"summary"`
 			}
 			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				continue
+				return nil
 			}
 			var text strings.Builder
 			for _, block := range stored.Summary {
@@ -102,7 +108,7 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 				text.WriteString("\n")
 			}
 			if strings.TrimSpace(text.String()) == "" {
-				continue
+				return nil
 			}
 			messages = append(messages, llm.Message{
 				Role:    "system",
@@ -112,7 +118,7 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 		case session.EventUserMessage:
 			var stored transcriptMessage
 			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				continue
+				return nil
 			}
 			var text strings.Builder
 			for _, block := range stored.Content {
@@ -147,7 +153,7 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 				Message transcriptMessage `json:"message"`
 			}
 			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				continue
+				return nil
 			}
 			message := llm.Message{
 				Role:    "assistant",
@@ -173,7 +179,7 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 				Message transcriptMessage `json:"message"`
 			}
 			if err := json.Unmarshal(event.Data, &stored); err != nil {
-				continue
+				return nil
 			}
 			callID := stored.Message.ToolCallID
 			if callID == "" {
@@ -188,8 +194,37 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 			})
 			sources = append(sources, event.Seq)
 		}
+		for _, message := range messages[before:] {
+			used += historyMessageBytes(message)
+			if used > sess.MaterializeLimit() {
+				return session.ErrReadBudget
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	return applyMessageEdits(messages, sources, sess.Events())
+	if !seen && span != (session.SeqRange{}) {
+		return nil, nil, nil
+	}
+	edits, err := sess.ReadEvents(ctx, session.EventMessageEdit)
+	if err != nil {
+		return nil, nil, err
+	}
+	messages, sources = applyMessageEdits(messages, sources, edits)
+	return messages, sources, nil
+}
+
+func historyMessageBytes(message llm.Message) int {
+	size := 256 + len(message.Content) + len(message.Replay) + len(message.PrefixDigest) + len(message.ToolCallID)
+	for _, block := range message.Blocks {
+		size += 128 + len(block.Text) + len(block.ID) + len(block.Name) + len(block.Arguments) + len(block.Signature)
+	}
+	for _, image := range message.Images {
+		size += 64 + len(image.Data) + len(image.Name) + len(image.MediaType)
+	}
+	return size
 }
 
 // applyMessageEdits applies every committed message/edit record. A target that
@@ -346,15 +381,13 @@ func (r *Runner) systemPromptFor(sess *session.Session) string {
 // session written before this backend recorded them has none, and the caller
 // falls back to computing one -- which is why an old session still starts a turn
 // with the prompt it was created under instead of an empty one.
-func committedSystemPrompt(sess *session.Session) (string, bool) {
-	if sess == nil {
-		return "", false
+func committedSystemPrompt(ctx context.Context, sess *session.Session) (string, bool, error) {
+	events, err := sess.ReadModelContextEvents(ctx, session.SeqRange{}, session.EventSystemMessage)
+	if err != nil {
+		return "", false, err
 	}
-	for i := len(sess.Surface()) - 1; i >= 0; i-- {
-		event := sess.Surface()[i]
-		if event.Type != session.EventSystemMessage {
-			continue
-		}
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
 		var stored struct {
 			Message struct {
 				Content []struct {
@@ -379,9 +412,9 @@ func committedSystemPrompt(sess *session.Session) (string, bool) {
 		if strings.TrimSpace(text.String()) == "" {
 			continue
 		}
-		return text.String(), true
+		return text.String(), true, nil
 	}
-	return "", false
+	return "", false, nil
 }
 
 // commitSystemPrompt writes the system prompt when it differs from the one in
@@ -393,14 +426,15 @@ func (r *Runner) commitSystemPrompt(sess *session.Session, turn, step int) error
 	// head"), and a session whose head is a user message is unreadable there.
 	// The request's system prompt is computed at request time either way, so a
 	// later change needs no row.
-	if len(sess.Surface()) > 0 {
+	present, err := sess.HasModelContext(context.Background())
+	if err != nil {
+		return err
+	}
+	if present {
 		return nil
 	}
 	rendered := renderPromptSections(r.promptSectionsFor(sess))
-	if committed, ok := committedSystemPrompt(sess); ok && committed == rendered {
-		return nil
-	}
-	_, err := sess.AppendSurface(session.EventSystemMessage, map[string]any{
+	_, err = sess.AppendSurface(session.EventSystemMessage, map[string]any{
 		"turn": turn,
 		"step": step,
 		"message": map[string]any{
@@ -423,7 +457,7 @@ func presetIDOf(sess *session.Session) string {
 		return DefaultPresetID
 	}
 	id := sess.Header().AgentPreset
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventAgentPreset) {
 		if event.Type != session.EventAgentPreset {
 			continue
 		}

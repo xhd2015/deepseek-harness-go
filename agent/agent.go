@@ -576,7 +576,7 @@ func (r *Runner) Close() {
 
 func (r *Runner) ensurePreamble(sess *session.Session) error {
 	seen := map[string]bool{}
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy, session.EventModelSelection) {
 		seen[event.Type] = true
 	}
 	steps := []struct {
@@ -622,7 +622,7 @@ func (r *Runner) currentSelection(sess *session.Session) modelconfig.Selection {
 		seq       int64 = -1
 	)
 	catalog := r.Catalog()
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventModelSelection) {
 		if event.Type != session.EventModelSelection || event.Seq <= seq {
 			continue
 		}
@@ -675,7 +675,7 @@ func selectionEffort(sess *session.Session) string   { return lastSelection(sess
 
 func lastSelection(sess *session.Session) modelconfig.Selection {
 	var selection modelconfig.Selection
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventModelSelection) {
 		if event.Type != session.EventModelSelection {
 			continue
 		}
@@ -709,7 +709,11 @@ func (r *Runner) startTurn(sess *session.Session, req PromptRequest, turn int) (
 	// dangling tool call -- and tells the model an interrupted call's outcome is
 	// unknown rather than safe to retry. It runs here, before turn/start, because
 	// after that this very turn is the open one.
-	if closers := session.OpenTurnClosers(sess.Events(), session.CloseCauseInterrupted); len(closers) > 0 {
+	closers, err := sess.OpenTurnClosers(context.Background(), session.CloseCauseInterrupted)
+	if err != nil {
+		return req, err
+	}
+	if len(closers) > 0 {
 		if _, err := sess.AppendEvents(closers); err != nil {
 			return req, err
 		}
@@ -869,7 +873,7 @@ func (r *Runner) appendPendingNotices(sess *session.Session) {
 }
 
 func (r *Runner) ensureTitle(sess *session.Session, text string, messageSeq int64) error {
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventSessionTitle) {
 		if event.Type == session.EventSessionTitle {
 			return nil
 		}

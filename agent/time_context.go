@@ -15,6 +15,7 @@ package agent
 // the same place.
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -136,24 +137,18 @@ func timeContextStateOf(sess *session.Session, stepStartSeq int64) timeContextSt
 	if sess == nil {
 		return state
 	}
-	events := sess.Events()
+	ctx := context.Background()
+	events := sess.Events(session.EventUserMessage)
 	turnStart := int64(-1)
-	for index := len(events) - 1; index >= 0; index-- {
-		if events[index].Type == session.EventTurnStart {
-			turnStart = events[index].Seq
-			break
-		}
+	if turn, found, _ := sess.FindEvent(ctx, session.EventTurnStart, -1, nil); found {
+		turnStart = turn.Seq
 	}
-	for _, event := range events {
-		switch event.Type {
-		case session.EventUserMessage, session.EventAssistantMessage, session.EventToolResult:
-			if stepStartSeq > 0 && event.Seq >= stepStartSeq {
-				continue
-			}
-			if event.Time > state.lastMessageTime.UnixMilli() {
-				state.lastMessageTime = time.UnixMilli(event.Time)
-			}
-		}
+	through := int64(-1)
+	if stepStartSeq > 0 {
+		through = stepStartSeq - 1
+	}
+	if latest, _ := sess.LatestMessageTime(ctx, through); latest > 0 {
+		state.lastMessageTime = time.UnixMilli(latest)
 	}
 	for _, event := range events {
 		if event.Type != session.EventUserMessage || sourceKindOf(event) != timeContextKind {

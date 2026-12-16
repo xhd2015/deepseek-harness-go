@@ -132,7 +132,7 @@ func instructionStateOf(sess *session.Session) instructionState {
 	if sess == nil {
 		return state
 	}
-	for _, event := range sess.Events() {
+	for _, event := range sess.Events(session.EventUserMessage) {
 		if event.Type != session.EventUserMessage || sourceKindOf(event) != instructionsKind {
 			continue
 		}

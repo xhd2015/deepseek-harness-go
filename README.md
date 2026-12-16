@@ -219,6 +219,22 @@ The Anthropic Messages client retries invalid tool arguments under the active mo
 
 Compaction sends a complete conversation prefix within the summarizer's estimated context budget. An automatic trigger issues at most one summary request and reports failures on the turn. See [compaction behavior](docs/alignment-compaction.md).
 
+### Session index and memory budget
+
+Session logs stay in their existing JSONL or Zstandard format. A rebuildable
+SQLite index under `<session-dir>/sink/session-index-v3.sqlite` stores event locations,
+model context order, derived state and the agent-pro replay checkpoint. A cold
+index folds complete batches. On reopen, the same checkpoint resumes at the last
+committed byte offset. History pages and follow snapshots read the required turn
+window from disk.
+
+Idle session handles are closed after ten minutes. Their log and index stay on
+disk. `--session-read-mib` sets the per-session storage read budget (default 32
+MiB). The store limits concurrent indexing and payload readers, and returns an
+explicit budget error when a single record cannot fit. Model context construction
+streams events and bounds the materialized messages separately from the on-disk
+history. Embedded callers can configure the read budget via `host.Options`.
+
 ## Runtime profiling
 
 `dsh-go server pprof` contacts the standalone server on loopback port 8300 by

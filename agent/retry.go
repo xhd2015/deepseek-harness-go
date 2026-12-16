@@ -110,8 +110,12 @@ func (r *Runner) streamWithRetry(
 			if !compacted && pruned.Pruned == 0 {
 				return completion, attempt, err
 			}
-			request.Messages = r.history(sess)
-			request.ModelMaxTokens = int(clampOutputToContext(int64(route.MaxTokens), r.requestFrameTokens(sess), int64(route.ContextWindow)))
+			messages, _, historyErr := r.buildHistoryChecked(ctx, sess, session.SeqRange{})
+			if historyErr != nil {
+				return completion, attempt, historyErr
+			}
+			request.Messages, _ = r.bindThinkingToPrefix(sess, messages)
+			request.ModelMaxTokens = int(clampOutputToContext(int64(route.MaxTokens), r.frameTokensForMessages(sess, request.Messages), int64(route.ContextWindow)))
 			settle(attempt)
 			continue
 		}
@@ -161,7 +165,7 @@ func (r *Runner) streamWithRetry(
 // retryIDOf reuses the session's open retry group so one step's retries share an
 // id, the way DSH keeps a retryId per (provider, policy) until it succeeds.
 func retryIDOf(sess *session.Session) string {
-	events := sess.Events()
+	events := sess.Events(session.EventLlmRetry, session.EventLlmRetryStarted)
 	for i := len(events) - 1; i >= 0; i-- {
 		event := events[i]
 		if event.Type != session.EventLlmRetry && event.Type != session.EventLlmRetryStarted {

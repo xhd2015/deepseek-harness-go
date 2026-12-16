@@ -13,9 +13,11 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,11 +102,14 @@ type Session struct {
 	hold        *lease
 	writable    bool
 
-	mu     sync.Mutex
-	events []Event
-	file   *os.File
-	subs   map[uint64]chan Event
-	nextID uint64
+	mu         sync.Mutex
+	index      *logIndex
+	lastSeq    int64
+	torn       bool
+	lastAccess time.Time
+	file       *os.File
+	subs       map[uint64]chan Event
+	nextID     uint64
 
 	feedSubs       map[uint64]chan FeedItem
 	nextFeedID     uint64
@@ -132,20 +137,19 @@ func (s *Session) Header() Header { return s.header }
 // Cwd reports the directory this session's calls resolve against: the newest
 // recorded change, or the header's when the model never moved it.
 func (s *Session) Cwd() string {
-	s.mu.Lock()
-	events := make([]Event, len(s.events))
-	copy(events, s.events)
-	s.mu.Unlock()
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Type != EventWorkingDirectory {
-			continue
-		}
+	var cwd string
+	_, _, _ = s.FindEvent(context.Background(), EventWorkingDirectory, -1, func(event Event) bool {
 		var payload struct {
 			Cwd string `json:"cwd"`
 		}
-		if json.Unmarshal(events[i].Data, &payload) == nil && payload.Cwd != "" {
-			return payload.Cwd
+		if json.Unmarshal(event.Data, &payload) != nil || payload.Cwd == "" {
+			return false
 		}
+		cwd = payload.Cwd
+		return true
+	})
+	if cwd != "" {
+		return cwd
 	}
 	return s.header.Cwd
 }
@@ -161,25 +165,26 @@ func (s *Session) LastSeq() int64 {
 }
 
 func (s *Session) lastSeqLocked() int64 {
-	if len(s.events) == 0 {
-		return -1
-	}
-	return s.events[len(s.events)-1].Seq
+	return s.lastSeq
 }
 
-// Events returns a copy of every durable event.
-func (s *Session) Events() []Event {
+// Events materializes selected durable events. Deprecated: use ReadEvents to
+// propagate storage errors and enforce the configured read budget.
+func (s *Session) Events(types ...string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Event, len(s.events))
-	copy(out, s.events)
-	return out
+	events, err := s.readEventsLocked(context.Background(), s.lastSeq, false, types, s.MaterializeLimit())
+	if err != nil {
+		log.Printf("session %s: legacy event read: %v", s.ID(), err)
+	}
+	return events
 }
 
 // SetBusy records whether an agent run currently owns this session.
 func (s *Session) SetBusy(busy bool) {
 	s.mu.Lock()
 	s.busy = busy
+	s.lastAccess = time.Now()
 	s.mu.Unlock()
 }
 
@@ -245,6 +250,10 @@ func (s *Session) AppendEvents(events []Event) ([]Event, error) {
 	if !s.writable {
 		return nil, errors.New("session: log is read-only")
 	}
+	if s.torn {
+		return nil, fmt.Errorf("session: cannot append after an incomplete record: %w", errTornTail)
+	}
+	s.lastAccess = time.Now()
 	committed := make([]Event, 0, len(events))
 	next := s.lastSeqLocked() + 1
 	var lines []byte
@@ -261,6 +270,9 @@ func (s *Session) AppendEvents(events []Event) ([]Event, error) {
 		if err != nil {
 			return nil, fmt.Errorf("session: encode event: %w", err)
 		}
+		if len(line)+1 > s.store.sessionBytes/4 || len(lines)+len(line)+1 > s.store.sessionBytes/2 {
+			return nil, ErrReadBudget
+		}
 		lines = append(lines, line...)
 		lines = append(lines, '\n')
 		committed = append(committed, event)
@@ -268,9 +280,7 @@ func (s *Session) AppendEvents(events []Event) ([]Event, error) {
 	if err := s.writeFrameLocked(lines); err != nil {
 		return nil, err
 	}
-	for _, event := range committed {
-		s.events = append(s.events, event)
-	}
+	s.lastSeq = committed[len(committed)-1].Seq
 	for _, event := range committed {
 		s.notifyLocked(event)
 	}
@@ -350,8 +360,10 @@ func (s *Session) Subscribe() (<-chan Event, func()) {
 // duplicate between the snapshot and the live tail.
 func (s *Session) SnapshotSubscribe() ([]Event, <-chan Event, func()) {
 	s.mu.Lock()
-	events := make([]Event, len(s.events))
-	copy(events, s.events)
+	events, err := s.readEventsLocked(context.Background(), s.lastSeq, false, nil, 0)
+	if err != nil {
+		log.Printf("session %s: legacy snapshot read: %v", s.ID(), err)
+	}
 	if s.nextID == 0 {
 		s.nextID = 1
 	}
@@ -378,9 +390,17 @@ func (s *Session) SnapshotSubscribe() ([]Event, <-chan Event, func()) {
 // baseline, and registers one ordered live feed in a single critical section.
 func (s *Session) FollowSnapshot() ([]Event, AssistantStreamBaseline, <-chan FeedItem, func()) {
 	s.mu.Lock()
-	events := make([]Event, len(s.events))
-	copy(events, s.events)
+	events, err := s.readEventsLocked(context.Background(), s.lastSeq, false, nil, 0)
+	if err != nil {
+		log.Printf("session %s: legacy snapshot read: %v", s.ID(), err)
+	}
 	baseline := s.assistantBaselineLocked()
+	ch, cancel := s.followLocked()
+	s.mu.Unlock()
+	return events, baseline, ch, cancel
+}
+
+func (s *Session) followLocked() (<-chan FeedItem, func()) {
 	if s.nextFeedID == 0 {
 		s.nextFeedID = 1
 	}
@@ -391,7 +411,6 @@ func (s *Session) FollowSnapshot() ([]Event, AssistantStreamBaseline, <-chan Fee
 		s.feedSubs = map[uint64]chan FeedItem{}
 	}
 	s.feedSubs[id] = ch
-	s.mu.Unlock()
 	cancel := func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -400,13 +419,17 @@ func (s *Session) FollowSnapshot() ([]Event, AssistantStreamBaseline, <-chan Fee
 			close(ch)
 		}
 	}
-	return events, baseline, ch, cancel
+	return ch, cancel
 }
 
 // Close flushes and releases the log file and the write lease.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closeLocked()
+}
+
+func (s *Session) closeLocked() error {
 	if s.closed {
 		return nil
 	}
@@ -437,6 +460,11 @@ func (s *Session) Close() error {
 		firstErr = err
 	}
 	s.hold = nil
+	if s.index != nil {
+		if err := s.index.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
@@ -579,59 +607,40 @@ func (s *Store) logDir(id string) (string, error) {
 }
 
 func newSession(store *Store, dir, path string, header Header, compression Compression,
-	events []Event, file *os.File, encoder *frameEncoder, hold *lease) *Session {
-	return &Session{
+	file *os.File, encoder *frameEncoder, hold *lease) (*Session, error) {
+	opened := &Session{
 		store: store, dir: dir, path: path, header: header,
-		compression: compression, events: events, file: file,
-		encoder: encoder, hold: hold, writable: file != nil,
+		compression: compression, file: file, encoder: encoder, hold: hold,
+		writable: file != nil, lastSeq: -1, lastAccess: time.Now(),
 	}
+	idx, err := openLogIndex(path, compression, store.sessionBytes, store.readSlots)
+	if err != nil {
+		_ = opened.Close()
+		return nil, err
+	}
+	opened.index = idx
+	if err := opened.syncIndexLocked(context.Background()); err != nil {
+		_ = opened.Close()
+		return nil, err
+	}
+	return opened, nil
 }
 
-// Surface reports the events the model is currently shown, in the order it sees
-// them.
-//
-// A compaction replaces a span rather than deleting it, so the surface is what a
-// reader reconstructs from the replace ops — not the raw log. It is what a
-// pressure check must measure, because bytes already replaced are no longer sent.
-//
-// A replacement takes the *position* of the span it stands for: DSH's fold
-// splices the new node into the replaced slot (core/session/src/surface.ts:
-// `state.nodes.splice(plan.startIdx, ...)`). Keeping log order instead puts the
-// checkpoint after the tail it summarizes, so the model read a summary of the
-// oldest turns last — and the next compaction's range started after the
-// checkpoint rather than at it.
-func (s *Session) Surface() []Event {
-	events := s.Events()
-	bySeq := make(map[int64]Event, len(events))
-	nodes := make([]int64, 0, len(events))
-	for _, event := range events {
-		bySeq[event.Seq] = event
-		if !SurfaceType(event.Type) {
-			continue
-		}
-		if event.SurfaceOp != nil && event.SurfaceOp.IsReplace() {
-			start := indexOfSeq(nodes, event.SurfaceOp.StartSeq)
-			end := indexOfSeq(nodes, event.SurfaceOp.EndSeq)
-			if start < 0 || end < start {
-				// An op this log cannot resolve leaves the surface as it was; the
-				// replacement is still in the log for a reader that can.
-				continue
-			}
-			next := make([]int64, 0, len(nodes)-(end-start))
-			next = append(next, nodes[:start]...)
-			next = append(next, event.Seq)
-			next = append(next, nodes[end+1:]...)
-			nodes = next
-			continue
-		}
-		nodes = append(nodes, event.Seq)
+// ModelContextEvents returns the current model context in projection order.
+// Call ReadModelContextEvents for a byte budget and an explicit error result.
+func (s *Session) ModelContextEvents() []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	events, err := s.readEventsLocked(context.Background(), s.lastSeq, true, nil, s.MaterializeLimit())
+	if err != nil {
+		log.Printf("session %s: legacy model context read: %v", s.ID(), err)
 	}
-	surface := make([]Event, 0, len(nodes))
-	for _, seq := range nodes {
-		surface = append(surface, bySeq[seq])
-	}
-	return surface
+	return events
 }
+
+// Surface returns the current model context.
+// Deprecated: Use ModelContextEvents.
+func (s *Session) Surface() []Event { return s.ModelContextEvents() }
 
 // indexOfSeq finds one seq in the surface node list.
 func indexOfSeq(nodes []int64, seq int64) int {

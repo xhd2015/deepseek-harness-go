@@ -190,7 +190,7 @@ func (s *Service) sessionRoute(sessionID string) (modelconfig.Route, bool) {
 	// applies when it starts a turn.
 	selection := catalog.Default
 	if sess, err := s.cfg.Store.Open(sessionID); err == nil && sess != nil {
-		if picked, ok := lastModelSelection(sess.Events()); ok {
+		if picked, ok := lastModelSelection(sess.Events(session.EventModelSelection)); ok {
 			if _, err := catalog.Resolve(picked); err == nil {
 				selection = picked
 			}

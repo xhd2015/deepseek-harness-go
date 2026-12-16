@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -51,7 +52,7 @@ func (s *Service) compaction(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	events := opened.Events()
+	events := opened.Events(session.EventCompactionStart, session.EventCompactionSummary, session.EventCompactionEnd, session.EventCompactionPrune)
 	state := session.FoldCompaction(events)
 
 	compactedSeqs := make([]int64, 0, len(state.CompactedSeqs))
@@ -178,7 +179,7 @@ func (s *Service) compactionSummary(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	summary, found, ok := readCompactionSummaryEvent(opened.Events(), compactionID, commandID)
+	summary, found, ok := readCompactionSummaryEvent(opened.Events(session.EventCompactionStart, session.EventCompactionSummary, session.EventCompactionEnd), compactionID, commandID)
 	if !ok {
 		// The fold is not in this log at all: the reader's row and this session
 		// disagree, which is a different answer from "it wrote no text".
@@ -327,8 +328,15 @@ func (s *Service) compactIntoNew(args json.RawMessage) (any, error) {
 	// A reset does not compact first: the surface already carries whatever
 	// compaction produced, and with no context pressure a fresh /compact retains
 	// nothing and would swallow the turns this seed exists to keep.
-	events := source.Events()
-	surface := source.Surface()
+	surface, err := source.ReadModelContextEvents(context.Background(), session.SeqRange{})
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
+	metadata, err := source.ReadEvents(context.Background(), session.EventMessageEdit)
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
+	events := append(append([]session.Event(nil), surface...), metadata...)
 	tokensBefore := compactedSeedTokens(surface)
 	hadCheckpoint := false
 	for _, event := range surface {
@@ -357,7 +365,7 @@ func (s *Service) compactIntoNew(args json.RawMessage) (any, error) {
 		// a summary was part of what it kept.
 		"compacted": hadCheckpoint,
 	}
-	if removed := tokensBefore - compactedSeedTokens(child.Events()); removed > 0 {
+	if removed := tokensBefore - compactedSeedTokens(seed); removed > 0 {
 		value["compactedTokens"] = removed
 	}
 	return value, nil

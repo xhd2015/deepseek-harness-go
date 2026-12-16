@@ -398,7 +398,7 @@ func (r *Runner) RestoreWaitingQuestions(sess *session.Session, callIDs []string
 		return ErrNoSuchQuestion
 	}
 	sessionID := sess.ID()
-	questions := questionItemsFromLog(sess.Events())
+	questions := questionItemsFromLog(sess.Events(session.EventToolCall))
 	for _, callID := range callIDs {
 		callID = strings.TrimSpace(callID)
 		if callID == "" {
@@ -439,12 +439,12 @@ func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQue
 		// session stays parked, which is what the handoff record describes.
 		return
 	}
-	turn, step, ok := openStepOf(sess.Events())
+	turn, step, ok := openStepOf(sess.Events(session.EventTurnStart, session.EventTurnEnd, session.EventStepStart, session.EventStepEnd))
 	if !ok {
 		r.logf("session %s: question %s answered with no open step to resume", sess.ID(), callID)
 		return
 	}
-	call, found := pendingCallOf(sess.Events(), turn, step, callID)
+	call, found := pendingCallOf(sess.Events(session.EventToolCall), turn, step, callID)
 	if !found {
 		r.logf("session %s: question %s has no recorded tool call", sess.ID(), callID)
 		return
@@ -452,7 +452,7 @@ func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQue
 	r.appendToolResult(sess, turn, step, call, ToolOutcome{Text: QuestionAnswerText(wait.reply)})
 	// The rest of the batch still needs an answer before the model can be asked
 	// again: a request carries the whole step, and a gap makes it invalid.
-	calls, err := pendingCallsOf(sess.Events(), turn, step)
+	calls, err := pendingCallsOf(sess.Events(session.EventToolCall), turn, step)
 	if err != nil {
 		r.logf("session %s: rebuild step calls: %v", sess.ID(), err)
 		return

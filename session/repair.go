@@ -198,50 +198,64 @@ func (r *toolRecovery) results() []Event {
 // cause is CloseCauseInterrupted for crash recovery and CloseCauseForked for a fork
 // seed; the wording differs because what the model should assume differs.
 func OpenTurnClosers(events []Event, cause string) []Event {
-	recovery := newToolRecovery(cause)
-	openTurn, openStep := -1, -1
+	recovery := newTurnRecovery(cause)
 	for _, event := range events {
 		recovery.observe(event)
-		switch event.Type {
-		case EventTurnStart:
-			var stored struct {
-				Turn int `json:"turn"`
-			}
-			if json.Unmarshal(event.Data, &stored) == nil {
-				openTurn, openStep = stored.Turn, -1
-			}
-		case EventTurnEnd:
-			openTurn, openStep = -1, -1
-		case EventStepStart:
-			var stored struct {
-				Step int `json:"step"`
-			}
-			if json.Unmarshal(event.Data, &stored) == nil {
-				openStep = stored.Step
-			}
-		case EventStepEnd:
-			openStep = -1
+	}
+	return recovery.closers()
+}
+
+type turnRecovery struct {
+	recovery           *toolRecovery
+	openTurn, openStep int
+	last               Event
+}
+
+func newTurnRecovery(cause string) *turnRecovery {
+	return &turnRecovery{recovery: newToolRecovery(cause), openTurn: -1, openStep: -1}
+}
+
+func (r *turnRecovery) observe(event Event) {
+	r.last = Event{Seq: event.Seq, Time: event.Time}
+	r.recovery.observe(event)
+	switch event.Type {
+	case EventTurnStart:
+		var stored struct {
+			Turn int `json:"turn"`
 		}
+		if json.Unmarshal(event.Data, &stored) == nil {
+			r.openTurn, r.openStep = stored.Turn, -1
+		}
+	case EventTurnEnd:
+		r.openTurn, r.openStep = -1, -1
+	case EventStepStart:
+		var stored struct {
+			Step int `json:"step"`
+		}
+		if json.Unmarshal(event.Data, &stored) == nil {
+			r.openStep = stored.Step
+		}
+	case EventStepEnd:
+		r.openStep = -1
 	}
-	last := Event{}
-	if len(events) > 0 {
-		last = events[len(events)-1]
-	}
-	if openTurn < 0 || len(events) == 0 {
+}
+
+func (r *turnRecovery) closers() []Event {
+	if r.openTurn < 0 {
 		return nil
 	}
-	closers := recovery.results()
-	seq := last.Seq + int64(len(closers)) + 1
-	time := last.Time
-	if openStep >= 0 {
-		if raw, err := EncodeData(map[string]any{"turn": openTurn, "step": openStep}); err == nil {
+	closers := r.recovery.results()
+	seq := r.last.Seq + int64(len(closers)) + 1
+	time := r.last.Time
+	if r.openStep >= 0 {
+		if raw, err := EncodeData(map[string]any{"turn": r.openTurn, "step": r.openStep}); err == nil {
 			closers = append(closers, Event{Type: EventStepEnd, Seq: seq, Time: time, Data: raw})
 			seq++
 		}
 	}
 	if raw, err := EncodeData(map[string]any{
-		"turn":   openTurn,
-		"reason": map[string]any{"kind": cause},
+		"turn":   r.openTurn,
+		"reason": map[string]any{"kind": r.recovery.cause},
 	}); err == nil {
 		closers = append(closers, Event{Type: EventTurnEnd, Seq: seq, Time: time, Data: raw})
 	}

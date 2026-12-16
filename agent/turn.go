@@ -26,7 +26,7 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) (stopQueue bool) {
 		r.logf("session %s: preamble: %v", sess.ID(), err)
 	}
 	for {
-		turn := nextTurn(sess.Events())
+		turn := nextTurn(sess.Events(session.EventTurnStart))
 		// A bug in one model turn must cost that turn, not the process: without
 		// this, a decoder fault leaves the turn open and takes every other session
 		// down with it.
@@ -222,7 +222,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// The header this step is about to write replaces the one the model has
 		// seen. Capture the old one first: a producer that reports a change must
 		// compare against what was sent, not against what is being sent now.
-		previousHeader, _ := lastRequestHeader(sess.Events())
+		previousHeader, _ := indexedLastRequestHeader(sess)
 		if err := r.logRequestHeader(sess, route, turn, step); err != nil {
 			r.finishStepError(sess, turn, step, err)
 			return
@@ -276,7 +276,18 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// DSH sizes each request's output cap against what the window has left
 		// (pi-ai clampMaxTokensToContext); asking for the model's whole allowance
 		// while the prompt already fills the window is a refusal waiting to happen.
-		outputCap := clampOutputToContext(int64(route.MaxTokens), r.requestFrameTokens(sess), int64(route.ContextWindow))
+		messages, _, err := r.buildHistoryChecked(ctx, sess, session.SeqRange{})
+		if err != nil {
+			if ctx.Err() != nil {
+				r.endStep(sess, turn, step)
+				r.endTurn(sess, turn, haltedReason(ctx))
+			} else {
+				r.finishStepError(sess, turn, step, err)
+			}
+			return false
+		}
+		messages, _ = r.bindThinkingToPrefix(sess, messages)
+		outputCap := clampOutputToContext(int64(route.MaxTokens), r.frameTokensForMessages(sess, messages), int64(route.ContextWindow))
 		completion, attempt, streamErr := r.streamWithRetry(ctx, sess, turn, step, route, client, llm.Request{
 			Model: route.Model,
 			// The model's own output cap, not a number invented here: a turn cut
@@ -284,7 +295,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			// that ran out of things to say, and sends the person to the wrong place.
 			ModelMaxTokens:  int(outputCap),
 			ReasoningEffort: route.ReasoningEffort,
-			Messages:        r.history(sess),
+			Messages:        messages,
 			Tools:           r.tools.toolsFor(presetIDOf(sess)),
 			SessionID:       sess.ID(),
 		}, func() *session.AssistantAttempt {
@@ -769,7 +780,11 @@ func emptyUsage(usage llm.Usage) bool {
 // must not start its streak over, and the log is the only thing that survives a
 // restart.
 func (r *Runner) followupThinkingCap(ctx context.Context, sess *session.Session) {
-	state := session.FoldThinkingCapAutoContinue(sess.Events())
+	state, err := sess.ThinkingCapState(ctx)
+	if err != nil {
+		r.logf("session %s: read thinking cap policy: %v", sess.ID(), err)
+		return
+	}
 	if !session.ShouldFollowupThinkingCap(state) {
 		return
 	}
@@ -827,7 +842,7 @@ func (r *Runner) logRequestHeader(sess *session.Session, route modelconfig.Route
 		return err
 	}
 	header = normalized
-	previous, hasPrevious := lastRequestHeader(sess.Events())
+	previous, hasPrevious := indexedLastRequestHeader(sess)
 	if hasPrevious && sameRequestHeader(previous, header) {
 		return nil
 	}
@@ -865,7 +880,7 @@ func (r *Runner) logRequestContext(sess *session.Session, route modelconfig.Rout
 		Model:         route.Model,
 		ContextWindow: route.ContextWindow,
 	}
-	if previous, ok := lastRequestContext(sess.Events()); ok && previous == current {
+	if previous, ok := indexedLastRequestContext(sess); ok && previous == current {
 		return nil
 	}
 	_, err := sess.Append(session.EventRequestContext, current)
@@ -873,6 +888,26 @@ func (r *Runner) logRequestContext(sess *session.Session, route modelconfig.Rout
 }
 
 // lastRequestContext reads the most recently recorded context row.
+func indexedLastRequestHeader(sess *session.Session) (map[string]any, bool) {
+	var value map[string]any
+	_, found, _ := sess.FindEvent(context.Background(), session.EventRequestHeader, -1, func(event session.Event) bool {
+		var ok bool
+		value, ok = lastRequestHeader([]session.Event{event})
+		return ok
+	})
+	return value, found
+}
+
+func indexedLastRequestContext(sess *session.Session) (requestContext, bool) {
+	var value requestContext
+	_, found, _ := sess.FindEvent(context.Background(), session.EventRequestContext, -1, func(event session.Event) bool {
+		var ok bool
+		value, ok = lastRequestContext([]session.Event{event})
+		return ok
+	})
+	return value, found
+}
+
 func lastRequestContext(events []session.Event) (requestContext, bool) {
 	for index := len(events) - 1; index >= 0; index-- {
 		if events[index].Type != session.EventRequestContext {
@@ -968,14 +1003,20 @@ func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int,
 	if len(calls) == 0 {
 		return
 	}
-	answered := map[int64]bool{}
-	for _, event := range sess.Events() {
-		if event.Type != session.EventToolResult {
-			continue
-		}
+	answered := make(map[int64]bool, len(calls))
+	for _, call := range calls {
+		answered[call.seq] = false
+	}
+	if err := sess.WalkEvents(context.Background(), func(event session.Event) error {
 		for _, source := range event.SourceEventSeqs {
-			answered[source] = true
+			if _, wanted := answered[source]; wanted {
+				answered[source] = true
+			}
 		}
+		return nil
+	}, session.EventToolResult); err != nil {
+		r.logf("session %s: read tool results: %v", sess.ID(), err)
+		return
 	}
 	for _, call := range calls {
 		if answered[call.seq] {

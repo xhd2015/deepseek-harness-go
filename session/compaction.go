@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -149,13 +150,12 @@ func (s *Session) Compact(input CompactionInput) error {
 	if strings.TrimSpace(input.Summary) == "" {
 		return fmt.Errorf("compaction summary is empty")
 	}
-	selected := input.Range.SurfaceNodes(s.Surface())
-	if len(selected) == 0 {
-		return fmt.Errorf("compaction range is missing from the surface or already shadowed")
+	seqs, err := s.ModelContextSeqs(context.Background(), input.Range)
+	if err != nil {
+		return err
 	}
-	seqs := make([]int64, len(selected))
-	for i, event := range selected {
-		seqs[i] = event.Seq
+	if len(seqs) == 0 {
+		return fmt.Errorf("compaction range is missing from the surface or already shadowed")
 	}
 	if len(input.ShadowedSeqs) > 0 && !slices.Equal(input.ShadowedSeqs, seqs) {
 		return fmt.Errorf("compaction range changed on the surface before its summary could be recorded")

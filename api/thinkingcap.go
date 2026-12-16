@@ -28,7 +28,7 @@ func (s *Service) setThinkingCapAutoContinue(args json.RawMessage) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	events := opened.Events()
+	events := opened.Events(session.ThinkingCapAutoContinueEvent)
 	current := session.FoldThinkingCapAutoContinue(events).Enabled
 	if current == request.Enabled {
 		seq := opened.LastSeq()

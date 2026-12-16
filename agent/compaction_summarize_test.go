@@ -84,6 +84,52 @@ func replayFixture(t *testing.T, texts ...string) (*Runner, *session.Session, se
 	return runner, opened, span
 }
 
+func TestSpanReplayReadsRecordedPromptWithinBudget(t *testing.T) {
+	store, err := session.NewStoreWithConfig(session.Config{Root: t.TempDir(), SessionBytes: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	opened := newTestSession(t, store)
+	runner := New(Config{Store: store})
+	const prompt = "Recorded system instructions."
+	if _, err := opened.AppendSurface(session.EventSystemMessage, map[string]any{
+		"message": map[string]any{
+			"content": []map[string]string{{"type": "text", "text": prompt}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	appendUser := func(text string) session.Event {
+		t.Helper()
+		event, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+			"content": []map[string]string{{"type": "text", "text": text}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	first := appendUser("Summarize this.")
+	for range 5 {
+		appendUser(strings.Repeat("x", 512<<10))
+	}
+
+	span := session.SeqRange{Start: first.Seq, End: first.Seq}
+	messages, _, err := runner.spanReplay(t.Context(), opened, span, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 3 || messages[0].Content != prompt || messages[1].Content != "Summarize this." {
+		t.Fatal("span replay lost the recorded system prompt or read beyond the selected message")
+	}
+	_, _, err = runner.spanReplay(t.Context(), opened, session.SeqRange{}, nil)
+	if !errors.Is(err, session.ErrReadBudget) {
+		t.Fatalf("replay error = %v, want %v", err, session.ErrReadBudget)
+	}
+}
+
 // replayTexts is the message contents one replay sent, system head excluded.
 func replayTexts(replayed []llm.Message) []string {
 	texts := make([]string, 0, len(replayed))
@@ -103,7 +149,10 @@ func replayTexts(replayed []llm.Message) []string {
 func TestSpanReplayCoversTheWholeSpanOnABigWindow(t *testing.T) {
 	ask := "ASK: why does the app keep showing this dialog? " + strings.Repeat("a", 1000)
 	runner, opened, span := replayFixture(t, ask, strings.Repeat("b", 800_000), strings.Repeat("c", 800_000), strings.Repeat("d", 800_000))
-	replayed, sources := runner.spanReplay(opened, span, nil)
+	replayed, sources, err := runner.spanReplay(t.Context(), opened, span, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	texts := replayTexts(replayed[:len(sources)])
 	if len(texts) != 4 {
 		t.Fatalf("replayed %d messages, want all 4", len(texts))
@@ -117,7 +166,7 @@ func TestSpanReplayFitsWholePrefix(t *testing.T) {
 	runner, opened, span := replayFixture(t, "oldest", strings.Repeat("b", 16_000), "middle",
 		strings.Repeat("c", 75_000), "recent")
 	selected := span.SurfaceNodes(opened.Surface())
-	fitted, err := runner.fitSummaryNodes(opened, selected, 12_000)
+	fitted, err := runner.fitSummaryNodes(t.Context(), opened, selected, 12_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +174,10 @@ func TestSpanReplayFitsWholePrefix(t *testing.T) {
 		t.Fatalf("selected %d messages, want the three complete messages before the oversized node", len(fitted))
 	}
 	fittedSpan := session.SeqRange{Start: span.Start, End: fitted[len(fitted)-1].Seq}
-	replayed, sources := runner.spanReplay(opened, fittedSpan, nil)
+	replayed, sources, err := runner.spanReplay(t.Context(), opened, fittedSpan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	texts := replayTexts(replayed[:len(sources)])
 	if len(texts) != 3 || texts[0] != "oldest" || len(texts[1]) != 16_000 || texts[2] != "middle" {
 		t.Fatalf("the full prefix was not replayed in order")
@@ -162,14 +214,17 @@ func TestSpanReplayFitsBalancedPrefixAfterMessageDeletion(t *testing.T) {
 		},
 	})
 	selected := (session.SeqRange{Start: span.Start, End: result.Seq}).SurfaceNodes(opened.Surface())
-	fitted, err := runner.fitSummaryNodes(opened, selected, 5_000)
+	fitted, err := runner.fitSummaryNodes(t.Context(), opened, selected, 5_000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(fitted) != 2 || fitted[len(fitted)-1].Seq >= call.Seq {
 		t.Fatalf("summary selected %d nodes, want the whole prefix before the tool pair", len(fitted))
 	}
-	replayed, sources := runner.spanReplay(opened, span, nil)
+	replayed, sources, err := runner.spanReplay(t.Context(), opened, span, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(sources) != 2 || sources[1] != span.Start || len(replayed) != 3 || replayed[1].Content != "oldest" {
 		t.Fatalf("replay after deletion lost the live message or its source")
 	}
@@ -225,7 +280,10 @@ func TestSpanReplayIsTheRequestPrefix(t *testing.T) {
 	span := session.SeqRange{Start: first.Seq, End: result.Seq}
 
 	request := runner.history(opened)
-	replayed, sources := runner.spanReplay(opened, span, nil)
+	replayed, sources, err := runner.spanReplay(t.Context(), opened, span, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	replayed = replayed[:len(sources)]
 	if len(replayed) != len(request)-1 {
 		// The span ends at the tool result, so the request's last user message is
@@ -347,7 +405,10 @@ func TestSpanReplayKeepsLateToolResultReplacement(t *testing.T) {
 	if replacements[0].Seq <= end.Seq {
 		t.Fatal("fixture must append the replacement after the span endpoint")
 	}
-	messages, sources := runner.spanReplay(opened, session.SeqRange{Start: call.Seq, End: end.Seq}, nil)
+	messages, sources, err := runner.spanReplay(t.Context(), opened, session.SeqRange{Start: call.Seq, End: end.Seq}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	messages = messages[:len(sources)]
 	if len(messages) != 4 {
 		t.Fatalf("got %d messages; want system, assistant, replacement result, user", len(messages))

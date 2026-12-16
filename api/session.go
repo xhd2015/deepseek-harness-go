@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -378,15 +379,19 @@ func (s *Service) page(args json.RawMessage) (any, error) {
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
 	}
-	_, err := s.resolveAddress(request.Address)
+	opened, err := s.resolveAddress(request.Address)
 	if err != nil {
 		return nil, err
 	}
-	events, err := s.eventsOf(request.Address.SessionID)
-	if err != nil {
-		return nil, err
+	opts := request.pageRequest()
+	opts.ThroughSeq = math.MaxInt64
+	if request.ThroughSeq != nil {
+		opts.ThroughSeq = *request.ThroughSeq
 	}
-	window := pageOf(request, events)
+	window, err := opened.ReadPage(context.Background(), opts)
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
 	return map[string]any{
 		"records": recordsOf(window.Records),
 		"hasMore": window.HasMore,
@@ -405,7 +410,10 @@ func (s *Service) projections(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	baseline := session.Baseline(opened.Header(), opened.Events())
+	baseline, err := opened.IndexBaseline(context.Background())
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
 	values := baseline.Values
 	if values == nil {
 		values = map[string]any{}
@@ -429,7 +437,7 @@ func (s *Service) projections(args json.RawMessage) (any, error) {
 
 // inboxProjection renders the pending queues of one session from its log.
 func inboxProjection(opened *session.Session) (nextTurn, nextStep []agent.QueuedPrompt) {
-	state, err := session.FoldInbox(opened.Events())
+	state, err := opened.InboxState()
 	if err != nil {
 		return nil, nil
 	}
@@ -458,18 +466,14 @@ func (s *Service) follow(ctx context.Context, args json.RawMessage) (mux.Stream,
 	if err != nil {
 		return nil, err
 	}
-	events, assistantBaseline, live, cancel := opened.FollowSnapshot()
-
-	cursor := int64(-1)
-	if len(events) > 0 {
-		cursor = events[len(events)-1].Seq
-	}
-	window := session.PageEvents(events, session.PageRequest{
-		ThroughSeq:  cursor,
+	window, baseline, assistantBaseline, live, cancel, err := opened.FollowPage(ctx, session.PageRequest{
 		MaxMessages: request.MaxMessages,
 		TurnWindow:  turnWindowOf(request.TurnWindow),
 	})
-	baseline := session.Baseline(opened.Header(), events)
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
+	cursor := baseline.AsOfSeq
 	snapshotData := map[string]any{
 		"type":        "snapshot",
 		"header":      opened.Header().Wire(),
@@ -515,15 +519,6 @@ func turnWindowOf(window *turnWindow) *session.TurnWindow {
 	return &session.TurnWindow{MinMessages: window.MinMessages, MinTurns: window.MinTurns}
 }
 
-// eventsOf reads the durable log of one known session.
-func (s *Service) eventsOf(id string) ([]session.Event, error) {
-	opened, err := s.openSession(id)
-	if err != nil {
-		return nil, err
-	}
-	return opened.Events(), nil
-}
-
 func (s *Service) defaultCwd() string {
 	if s.cfg.DefaultCwd != "" {
 		return s.cfg.DefaultCwd
@@ -556,11 +551,19 @@ func (s *Service) attachment(args json.RawMessage) (any, error) {
 	if strings.TrimSpace(request.AttachmentID) == "" {
 		return nil, fail(CodeBadRequest, "attachmentId is required")
 	}
-	events, err := s.eventsOf(request.SessionID)
+	opened, err := s.openSession(request.SessionID)
 	if err != nil {
 		return nil, err
 	}
-	ref, referenced := referencedAttachment(events, request.AttachmentID)
+	var ref map[string]any
+	_, referenced, err := opened.FindEvent(context.Background(), "", -1, func(event session.Event) bool {
+		var found bool
+		ref, found = referencedAttachment([]session.Event{event}, request.AttachmentID)
+		return found
+	})
+	if err != nil {
+		return nil, fail(CodeInternal, err.Error())
+	}
 	if !referenced {
 		return nil, fail("ATTACHMENT_NOT_REFERENCED", "Image is not referenced by this session.")
 	}

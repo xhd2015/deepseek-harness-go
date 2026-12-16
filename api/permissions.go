@@ -36,7 +36,7 @@ func (s *Service) permissionPresetsCatalog(args json.RawMessage) (any, error) {
 	current := session.DefaultPermission().Preset
 	if request.SessionID != "" {
 		if opened, err := s.openSession(request.SessionID); err == nil {
-			current = session.FoldPermission(opened.Events()).Preset
+			current = session.FoldPermission(opened.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy)).Preset
 		}
 	}
 	return map[string]any{

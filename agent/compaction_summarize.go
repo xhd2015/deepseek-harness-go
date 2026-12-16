@@ -131,7 +131,10 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		return SummaryCall{}, err
 	}
 	req := r.summaryRequest(opened, route, nil)
-	replayed, sources := r.spanReplay(opened, span, req.Tools)
+	replayed, sources, err := r.spanReplay(ctx, opened, span, req.Tools)
+	if err != nil {
+		return SummaryCall{}, err
+	}
 	if len(sources) <= 1 {
 		return SummaryCall{}, errors.New("compaction range has no messages to replay")
 	}
@@ -228,11 +231,7 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 // latest header, then the agent options). Using the catalog default here made a
 // grok session summarize on whatever model happened to be first.
 func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.Selection, route modelconfig.Route, client *llm.Client, err error) {
-	for i := len(opened.Events()) - 1; i >= 0; i-- {
-		event := opened.Events()[i]
-		if event.Type != session.EventAssistantMessage {
-			continue
-		}
+	_, found, err := opened.FindEvent(context.Background(), session.EventAssistantMessage, -1, func(event session.Event) bool {
 		var stored struct {
 			Message struct {
 				Source struct {
@@ -241,20 +240,21 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 				} `json:"source"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(event.Data, &stored) != nil {
-			continue
+		if json.Unmarshal(event.Data, &stored) != nil || stored.Message.Source.Provider == "" || stored.Message.Source.Model == "" {
+			return false
 		}
-		if stored.Message.Source.Provider == "" || stored.Message.Source.Model == "" {
-			continue
+		candidate := modelconfig.Selection{Provider: stored.Message.Source.Provider, Model: stored.Message.Source.Model}
+		resolved, resolvedClient, resolveErr := r.resolve(candidate)
+		if resolveErr != nil {
+			return false
 		}
-		candidate := modelconfig.Selection{
-			Provider: stored.Message.Source.Provider,
-			Model:    stored.Message.Source.Model,
-		}
-		if resolved, resolvedClient, resolveErr := r.resolve(candidate); resolveErr == nil {
-			return candidate, resolved, resolvedClient, nil
-		}
+		selection, route, client = candidate, resolved, resolvedClient
+		return true
+	})
+	if err != nil || found {
+		return selection, route, client, err
 	}
+
 	fallback := lastSelection(opened)
 	if fallback.Provider == "" || fallback.Model == "" {
 		fallback = r.Catalog().Default
@@ -269,18 +269,22 @@ func (r *Runner) answeredRoute(opened *session.Session) (selection modelconfig.S
 // spanReplay projects the entire selected prefix in surface order. The final
 // instruction belongs to the request and prevents replay of stale thinking in
 // a tool round that happens to end the prefix.
-func (r *Runner) spanReplay(opened *session.Session, span session.SeqRange, tools []llm.ToolDef) ([]llm.Message, []int64) {
-	messages, sources := r.buildHistory(opened, span)
-	if len(messages) == 0 {
-		return nil, nil
+func (r *Runner) spanReplay(ctx context.Context, opened *session.Session, span session.SeqRange, tools []llm.ToolDef) ([]llm.Message, []int64, error) {
+	messages, sources, err := r.buildHistoryChecked(ctx, opened, span)
+	if err != nil || len(messages) == 0 {
+		return nil, nil, err
 	}
-	if prompt, ok := committedSystemPrompt(opened); ok {
+	prompt, ok, err := committedSystemPrompt(ctx, opened)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ok {
 		messages[0].Content = prompt
 	}
 	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})
 	toolSchema, _ := json.Marshal(tools)
 	messages, _ = bindThinkingToPrefix(messages, toolSchema)
-	return messages, sources
+	return messages, sources, nil
 }
 
 func estimateSummaryEnvelope(system llm.Message, tools []llm.ToolDef) int64 {
@@ -306,13 +310,16 @@ func summaryWindowError(promptTokens, window int64) error {
 
 // fitSummaryNodes moves the cut earlier when the projected prompt would exceed
 // the summarizer's window. Only a complete, tool-balanced prefix can be replaced.
-func (r *Runner) fitSummaryNodes(opened *session.Session, selected []session.Event, window int64) ([]session.Event, error) {
+func (r *Runner) fitSummaryNodes(ctx context.Context, opened *session.Session, selected []session.Event, window int64) ([]session.Event, error) {
 	if window <= 0 {
 		return selected, nil
 	}
 	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
 	tools := r.lastRequestTools(opened)
-	messages, sources := r.spanReplay(opened, span, tools)
+	messages, sources, err := r.spanReplay(ctx, opened, span, tools)
+	if err != nil {
+		return nil, err
+	}
 	if len(sources) <= 1 {
 		return nil, errors.New("compaction range has no messages to replay")
 	}
@@ -329,7 +336,7 @@ func (r *Runner) fitSummaryNodes(opened *session.Session, selected []session.Eve
 		return selected, nil
 	}
 
-	cuts := balancedCuts(opened.Events(), selected)
+	cuts := balancedCuts(opened.Events(session.EventStepEnd), selected)
 	tokens := envelope
 	keep := 0
 	for i, node := range selected {
@@ -356,7 +363,7 @@ func (r *Runner) fitSummaryNodes(opened *session.Session, selected []session.Eve
 // sent, so a toolset that changed since the last step cannot silently reshape the
 // replay.
 func (r *Runner) lastRequestTools(opened *session.Session) []llm.ToolDef {
-	header, ok := lastRequestHeader(opened.Events())
+	header, ok := lastRequestHeader(opened.Events(session.EventRequestHeader))
 	if !ok {
 		return nil
 	}

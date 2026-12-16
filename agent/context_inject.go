@@ -16,6 +16,7 @@ package agent
 // what the model reads.
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -139,7 +140,7 @@ type retainedState struct {
 // newestOnSurface finds the newest user message a producer committed and whether
 // it is still on the surface.
 //
-// Session.Surface() already folds every replacement op, so membership there is
+// The context index folds each replacement op, so membership there is
 // the same answer DSH gets from isReplacementSurfaceEvent plus the event's
 // source list, without re-reading either.
 func newestOnSurface(sess *session.Session, kind string) retainedState {
@@ -152,32 +153,18 @@ func newestOnSurfaceWhere(sess *session.Session, kind string, accept func(map[st
 	if sess == nil {
 		return retainedState{}
 	}
-	events := sess.Events()
-	var newest *session.Event
-	for index := len(events) - 1; index >= 0; index-- {
-		if events[index].Type != session.EventUserMessage {
-			continue
-		}
-		if sourceKindOf(events[index]) != kind {
-			continue
-		}
-		if accept != nil && !accept(storedSourceOf(events[index])) {
-			continue
-		}
-		newest = &events[index]
-		break
-	}
-	if newest == nil {
+	ctx := context.Background()
+	newest, found, err := sess.FindEvent(ctx, session.EventUserMessage, -1, func(event session.Event) bool {
+		return sourceKindOf(event) == kind && (accept == nil || accept(storedSourceOf(event)))
+	})
+	if err != nil || !found {
 		return retainedState{}
 	}
-	state := retainedState{event: *newest, found: true}
-	for _, event := range sess.Surface() {
-		if event.Seq == newest.Seq {
-			state.onSurface = true
-			break
-		}
+	active, err := sess.OnModelContext(ctx, newest.Seq)
+	if err != nil {
+		return retainedState{}
 	}
-	return state
+	return retainedState{event: newest, found: true, onSurface: active}
 }
 
 // sourceKindOf reads the `source.kind` a durable message carries.

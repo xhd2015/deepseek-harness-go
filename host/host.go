@@ -78,6 +78,8 @@ type Options struct {
 	// Compression is the session artifact encoding: zstd, none, or empty to
 	// detect an existing root and otherwise write zstd.
 	Compression string
+	// SessionReadMiB sets the per-session storage read budget. Zero uses 32 MiB.
+	SessionReadMiB int
 	// ListenRecord asks the server to write a listen record under the data dir.
 	ListenRecord bool
 	// PublishListenTo additionally writes the record into this directory, so
@@ -289,9 +291,13 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	if err := opts.ApplyDefaults(); err != nil {
 		return nil, nil, err
 	}
+	if opts.SessionReadMiB < 0 || opts.SessionReadMiB > int(^uint(0)>>1)/(1<<20) {
+		return nil, nil, fmt.Errorf("session read budget is out of range")
+	}
 	store, err := session.NewStoreWithConfig(session.Config{
-		Root:        opts.SessionsRoot,
-		Compression: session.Compression(opts.Compression),
+		Root:         opts.SessionsRoot,
+		Compression:  session.Compression(opts.Compression),
+		SessionBytes: opts.SessionReadMiB * (1 << 20),
 	})
 	if err != nil {
 		return nil, nil, err

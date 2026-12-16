@@ -111,3 +111,55 @@ func TestModelContextProjectionCatchesUpAndRebuilds(t *testing.T) {
 		})
 	}
 }
+
+func TestModelContextRejectsStaleRequestCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s, err := store.Create(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := s.AppendSurface(EventUserMessage, map[string]string{"id": "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() *ModelContextSnapshot {
+		t.Helper()
+		view, err := s.OpenModelContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(view.Close)
+		return view
+	}
+	first := open()
+	checkpoint := ModelRequestCheckpoint{Order: message.Seq, OpenToolOrder: -1, Digest: "original", Tokens: 1}
+	if err := first.SaveRequestCheckpoints(ctx, "seed", checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	warm := open()
+	read := func(view *ModelContextSnapshot, want int64) {
+		t.Helper()
+		state, err := view.RequestCheckpoint(ctx, "seed", -1)
+		if err != nil || state.Order != want {
+			t.Fatalf("checkpoint = %+v, want order %d: %v", state, want, err)
+		}
+	}
+	read(warm, message.Seq)
+	if _, err := s.Append(EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": message.Seq, "text": "updated"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	edited := open()
+	read(warm, message.Seq)
+	read(edited, -1)
+	if err := warm.SaveRequestCheckpoints(ctx, "seed", checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	read(open(), -1)
+}

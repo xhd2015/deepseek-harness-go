@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -77,5 +81,153 @@ func TestRequestContextRecordsTheResolvedWindow(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no request/context row was recorded")
+	}
+}
+
+func TestRequestContextIncrementalMeasurement(t *testing.T) {
+	runner, opened := newTestAgent(t, &fakeModel{answer: "ok"})
+	ctx := t.Context()
+	prompt := "system"
+	tools := []llm.ToolDef{{Name: "read"}}
+	appendEvent := func(kind, data string) session.Event {
+		t.Helper()
+		event, err := opened.AppendSurface(kind, json.RawMessage(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	check := func(wantResume int64, wantSigned bool) {
+		t.Helper()
+		frame, err := runner.openRequestContext(ctx, opened, prompt, tools, session.SeqRange{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer frame.close()
+		seed := requestMeasurementVersion + historyPrefixSeed(&frame.system, frame.tools)
+		start, err := frame.snapshot.RequestCheckpoint(ctx, seed, frame.openToolOrder)
+		if err != nil || start.Order != wantResume {
+			t.Fatalf("resumed at %d, want %d: %v", start.Order, wantResume, err)
+		}
+		if err := frame.measureRequest(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+
+		full, err := runner.openRequestContext(ctx, opened, prompt, tools, session.SeqRange{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer full.close()
+		if err := full.measure(ctx, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		if frame.tokens != full.tokens || frame.digest != full.digest || frame.wireSystem != full.wireSystem {
+			t.Fatalf("incremental measurement differs from full walk: tokens %d/%d, digest %s/%s, system %q/%q",
+				frame.tokens, full.tokens, frame.digest, full.digest, frame.wireSystem, full.wireSystem)
+		}
+		var signed bool
+		if err := frame.source(ctx, func(message llm.Message) error {
+			signed = signed || signedReasoning(message)
+			return nil
+		}); err != nil || signed != wantSigned {
+			t.Fatalf("request carried signed thinking = %v, want %v: %v", signed, wantSigned, err)
+		}
+	}
+	head := appendEvent(session.EventUserMessage, `{"content":[{"type":"text","text":"head"}]}`)
+	assistant := appendEvent(session.EventAssistantMessage, `{"message":{
+		"content":[{"type":"reasoning","text":"stale thinking"},{"type":"tool-call","id":"call","name":"read","arguments":"{}"}],
+		"source":{"replayState":{"response":{"prefixDigest":"stale"},"blocks":[{"type":"reasoning","signature":"sig"},{"type":"tool-call"}]}}
+	}}`)
+	check(-1, false)
+	check(assistant.Seq, false)
+
+	result := appendEvent(session.EventToolResult, `{"message":{"toolCallId":"call","content":[{"type":"text","text":"result"}]}}`)
+	check(head.Seq, true)
+	check(result.Seq, true)
+	tail := appendEvent(session.EventUserMessage, `{"content":[{"type":"text","text":"next"}]}`)
+	check(assistant.Seq, false)
+	check(tail.Seq, false)
+
+	appendEvent(session.EventMessageEdit, `{"edits":[{"seq":`+strconv.FormatInt(tail.Seq, 10)+`,"text":"changed"}]}`)
+	check(assistant.Seq, false)
+	appendEvent(session.EventMessageEdit, `{"edits":[{"seq":`+strconv.FormatInt(tail.Seq, 10)+`,"deleted":true}]}`)
+	check(result.Seq, true)
+
+	replacement, err := opened.AppendReplacing(session.EventUserMessage,
+		[]byte(`{"content":[{"type":"text","text":"compacted"}]}`), session.SeqRange{Start: head.Seq, End: result.Seq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(-1, false)
+	// Replacements keep their original model position despite their later event sequence.
+	check(head.Seq, false)
+	if replacement.Seq <= tail.Seq {
+		t.Fatal("test requires a replacement appended after its original range")
+	}
+	prompt = "another system"
+	check(-1, false)
+	tools = []llm.ToolDef{{Name: "write"}}
+	check(-1, false)
+}
+
+func TestRequestContextMeasuresExternalAttachmentAgain(t *testing.T) {
+	runner, opened := newTestAgent(t, &fakeModel{answer: "ok"})
+	ctx := t.Context()
+	home := t.TempDir()
+	runner.tools.SetDSHHome(home)
+	image := []byte("attachment bytes")
+	id, err := runner.tools.storeAttachment(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.TrimPrefix(id, "sha256:")
+	path := filepath.Join(home, "attachments", "v1", "objects", digest[:2], digest)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	appendUser := func(blocks []transcriptBlock) session.Event {
+		t.Helper()
+		event, err := opened.AppendSurface(session.EventUserMessage, transcriptMessage{Content: blocks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	head := appendUser([]transcriptBlock{{Type: "text", Text: "head"}})
+	user := appendUser([]transcriptBlock{{Type: "image", Attachment: &attachmentRef{
+		AttachmentID: id, MediaType: "image/png", Name: "image",
+	}}})
+	measure := func(wantResume int64) string {
+		t.Helper()
+		req, err := runner.openRequestContext(ctx, opened, "system", nil, session.SeqRange{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer req.close()
+		seed := requestMeasurementVersion + historyPrefixSeed(&req.system, req.tools)
+		state, err := req.snapshot.RequestCheckpoint(ctx, seed, req.openToolOrder)
+		if err != nil || state.Order != wantResume {
+			t.Fatalf("checkpoint = %+v, want order %d: %v", state, wantResume, err)
+		}
+		if err := req.measureRequest(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		return req.digest
+	}
+	missing := measure(-1)
+	if err := os.WriteFile(path, image, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if present := measure(head.Seq); present == missing {
+		t.Fatal("restoring the attachment did not change the digest")
+	}
+	if _, err := opened.Append(session.EventImageOffload, map[string]any{
+		"targets": []map[string]any{{"seq": user.Seq, "imageIndexes": []int{0}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	offloaded := measure(head.Seq)
+	if offloaded == missing {
+		t.Fatal("offload placeholder did not reach the digest")
 	}
 }

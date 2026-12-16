@@ -167,6 +167,9 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 				}
 				if first.Valid && last.Valid && first.Int64 <= last.Int64 {
 					if cacheReady {
+						if _, err := tx.Exec("DELETE FROM model_request_checkpoint WHERE context_order>=?", first.Int64); err != nil {
+							return err
+						}
 						if _, err := tx.Exec(`DELETE FROM model_context_item WHERE seq IN
 							(SELECT seq FROM event WHERE context_order BETWEEN ? AND ?)`, first.Int64, last.Int64); err != nil {
 							return err

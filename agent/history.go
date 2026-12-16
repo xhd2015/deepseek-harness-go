@@ -87,7 +87,7 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 	err := sess.WalkModelContextEvents(ctx, span, func(event session.Event) error {
 		seen = true
 		before := len(messages)
-		if message, ok := r.modelMessage(event, offloaded[event.Seq]); ok {
+		if message, ok, _ := r.modelMessage(event, offloaded[event.Seq]); ok {
 			messages = append(messages, message)
 			sources = append(sources, event.Seq)
 		}
@@ -113,8 +113,9 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 	return messages, sources, nil
 }
 
-// modelMessage builds the provider-neutral message represented by a context event.
-func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.Message, bool) {
+// modelMessage builds the provider-neutral message and reports whether resolving
+// its content consulted an attachment outside the pinned event snapshot.
+func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (message llm.Message, ok, external bool) {
 	switch event.Type {
 	case session.EventCompactionSummary:
 		// The replacement text stands in for the span it shadowed. Without this
@@ -125,7 +126,7 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.
 			} `json:"summary"`
 		}
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return llm.Message{}, false
+			return llm.Message{}, false, false
 		}
 		var text strings.Builder
 		for _, block := range stored.Summary {
@@ -136,16 +137,16 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.
 			text.WriteString("\n")
 		}
 		if strings.TrimSpace(text.String()) == "" {
-			return llm.Message{}, false
+			return llm.Message{}, false, false
 		}
 		return llm.Message{
 			Role:    "system",
 			Content: "Earlier conversation, compacted:\n\n" + strings.TrimSpace(text.String()),
-		}, true
+		}, true, false
 	case session.EventUserMessage:
 		var stored transcriptMessage
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return llm.Message{}, false
+			return llm.Message{}, false, false
 		}
 		var text strings.Builder
 		for _, block := range stored.Content {
@@ -173,13 +174,13 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.
 			Role:    "user",
 			Content: text.String(),
 			Images:  images,
-		}, true
+		}, true, hasImageAttachment(stored.Content)
 	case session.EventAssistantMessage:
 		var stored struct {
 			Message transcriptMessage `json:"message"`
 		}
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return llm.Message{}, false
+			return llm.Message{}, false, false
 		}
 		message := llm.Message{
 			Role:    "assistant",
@@ -187,13 +188,13 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.
 			Blocks:  transcriptBlocks(stored.Message.Content),
 		}
 		restoreRequestReplay(&message, stored.Message.Source.ReplayState)
-		return message, true
+		return message, true, false
 	case session.EventToolResult:
 		var stored struct {
 			Message transcriptMessage `json:"message"`
 		}
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
-			return llm.Message{}, false
+			return llm.Message{}, false, false
 		}
 		callID := stored.Message.ToolCallID
 		if callID == "" {
@@ -205,9 +206,18 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (llm.
 			Images:     r.toolImages(stored.Message.Content),
 			ToolCallID: callID,
 			IsError:    stored.Message.IsError,
-		}, true
+		}, true, hasImageAttachment(stored.Message.Content)
 	}
-	return llm.Message{}, false
+	return llm.Message{}, false, false
+}
+
+func hasImageAttachment(blocks []transcriptBlock) bool {
+	for _, block := range blocks {
+		if block.Type == "image" && block.Attachment != nil && block.Attachment.AttachmentID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func historyMessageBytes(message llm.Message) int {

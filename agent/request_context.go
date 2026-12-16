@@ -12,16 +12,16 @@ import (
 // modelRequestContext retains one stable view for preflight and every retry of
 // the same request. The actual messages are visited one at a time.
 type modelRequestContext struct {
-	runner      *Runner
-	snapshot    *session.ModelContextSnapshot
-	tools       json.RawMessage
-	system      string
-	wireSystem  string
-	instruction string
-	span        session.SeqRange
-	tokens      int64
-	digest      string
-	openTool    int64
+	runner        *Runner
+	snapshot      *session.ModelContextSnapshot
+	tools         json.RawMessage
+	system        string
+	wireSystem    string
+	instruction   string
+	span          session.SeqRange
+	tokens        int64
+	digest        string
+	openToolOrder int64
 }
 
 func (r *Runner) openRequestContext(ctx context.Context, sess *session.Session, prompt string, tools []llm.ToolDef, span session.SeqRange, instruction string) (*modelRequestContext, error) {
@@ -38,9 +38,9 @@ func (r *Runner) openRequestContext(ctx context.Context, sess *session.Session, 
 		return nil, err
 	}
 	req := &modelRequestContext{runner: r, system: prompt, span: span, instruction: instruction,
-		snapshot: snapshot, tools: schema, openTool: -1}
+		snapshot: snapshot, tools: schema, openToolOrder: -1}
 	if instruction == "" {
-		req.openTool, err = snapshot.OpenToolAssistant(ctx)
+		req.openToolOrder, err = snapshot.OpenToolAssistantOrder(ctx)
 		if err != nil {
 			req.close()
 			return nil, err
@@ -54,7 +54,7 @@ func (r *Runner) prepareModelRequest(ctx context.Context, sess *session.Session,
 	if err != nil {
 		return nil, err
 	}
-	if err := req.measure(ctx, anthropic, nil); err != nil {
+	if err := req.measureRequest(ctx, anthropic); err != nil {
 		req.close()
 		return nil, err
 	}
@@ -71,14 +71,8 @@ func (s *modelRequestContext) measure(ctx context.Context, anthropic bool, price
 				price(seq, tokens)
 			}
 		}
-		if anthropic && (message.Role == "system" || message.Role == "developer") && message.Content != "" {
-			if system.Len()+len(message.Content)+2 > llm.RequestBufferLimit {
-				return session.ErrReadBudget
-			}
-			if system.Len() > 0 {
-				system.WriteString("\n\n")
-			}
-			system.WriteString(message.Content)
+		if anthropic {
+			return appendWireSystem(&system, message)
 		}
 		return nil
 	}, &s.digest)
@@ -97,24 +91,8 @@ func (s *modelRequestContext) walk(ctx context.Context, visit func(int64, llm.Me
 	if err := visit(-1, llm.Message{Role: "system", Content: s.system}); err != nil {
 		return err
 	}
-	err := s.snapshot.Walk(ctx, s.span, func(item session.ModelContextItem) error {
-		message, ok := s.runner.modelMessage(item.Event, item.Offloads)
-		if !ok {
-			return nil
-		}
-		if item.Edit != nil {
-			message.Content = *item.Edit
-			message.Blocks = nil
-			message.Images = nil
-		}
-		if historyMessageBytes(message) > llm.RequestBufferLimit {
-			return session.ErrReadBudget
-		}
-		if message.Role == "assistant" && item.Event.Seq != s.openTool &&
-			signedReasoning(message) && message.PrefixDigest != digest {
-			message = withoutSignedReasoning(message)
-		}
-		digest = chainPrefixDigest(digest, prefixMessageOf(message))
+	err := s.walkHistory(ctx, digest, -1, func(item session.ModelContextItem, message llm.Message, nextDigest string, _ bool) error {
+		digest = nextDigest
 		return visit(item.Event.Seq, message)
 	})
 	if err != nil {
@@ -127,4 +105,51 @@ func (s *modelRequestContext) walk(ctx context.Context, visit func(int64, llm.Me
 		return visit(-2, llm.Message{Role: "user", Content: s.instruction})
 	}
 	return nil
+}
+
+func appendWireSystem(system *strings.Builder, message llm.Message) error {
+	if (message.Role != "system" && message.Role != "developer") || message.Content == "" {
+		return nil
+	}
+	if system.Len()+len(message.Content)+2 > llm.RequestBufferLimit {
+		return session.ErrReadBudget
+	}
+	if system.Len() > 0 {
+		system.WriteString("\n\n")
+	}
+	system.WriteString(message.Content)
+	return nil
+}
+
+func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder int64, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
+	walk := func(item session.ModelContextItem) error {
+		message, ok, external := s.contextMessage(item)
+		if !ok {
+			return nil
+		}
+		if historyMessageBytes(message) > llm.RequestBufferLimit {
+			return session.ErrReadBudget
+		}
+		if message.Role == "assistant" && item.Order != s.openToolOrder &&
+			signedReasoning(message) && message.PrefixDigest != digest {
+			message = withoutSignedReasoning(message)
+		}
+		digest = chainPrefixDigest(digest, prefixMessageOf(message))
+		return visit(item, message, digest, external)
+	}
+	if s.span != (session.SeqRange{}) {
+		return s.snapshot.Walk(ctx, s.span, walk)
+	}
+	return s.snapshot.WalkAfter(ctx, afterOrder, walk)
+}
+
+func (s *modelRequestContext) contextMessage(item session.ModelContextItem) (llm.Message, bool, bool) {
+	message, ok, external := s.runner.modelMessage(item.Event, item.Offloads)
+	if item.Edit != nil {
+		message.Content = *item.Edit
+		message.Blocks = nil
+		message.Images = nil
+		external = false
+	}
+	return message, ok, external
 }

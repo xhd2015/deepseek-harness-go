@@ -16,6 +16,11 @@ const modelContextSchema = `
 CREATE TABLE IF NOT EXISTS model_context_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS model_context_item (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS model_context_edit (seq INTEGER PRIMARY KEY, text TEXT NOT NULL, deleted INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS model_request_checkpoint (
+	context_order INTEGER PRIMARY KEY, seed TEXT NOT NULL, open_tool_order INTEGER NOT NULL,
+	digest TEXT NOT NULL, tokens INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS model_request_checkpoint_seed ON model_request_checkpoint(seed,context_order);
 CREATE TABLE IF NOT EXISTS model_context_offload (
 	seq INTEGER NOT NULL, image_index INTEGER NOT NULL, PRIMARY KEY(seq,image_index)
 );
@@ -24,7 +29,7 @@ CREATE TABLE IF NOT EXISTS model_context_offload (
 const modelContextReady = `SELECT EXISTS(SELECT 1 FROM model_context_ready r
 	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=1)`
 
-const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload;`
+const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint;`
 
 func modelContextPayload(kind string) bool {
 	return SurfaceType(kind) || kind == EventCompactionSummary
@@ -58,6 +63,9 @@ func cacheModelContextEvent(tx *sql.Tx, event Event) error {
 			return nil
 		}
 		for _, edit := range body.Edits {
+			if err := invalidateRequestCheckpointsAtSeq(tx, edit.Seq); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`INSERT INTO model_context_edit(seq,text,deleted) VALUES(?,?,?)
 				ON CONFLICT(seq) DO UPDATE SET text=excluded.text,deleted=deleted OR excluded.deleted`,
 				edit.Seq, edit.Text, edit.Deleted); err != nil {
@@ -75,6 +83,12 @@ func cacheModelContextEvent(tx *sql.Tx, event Event) error {
 			return nil
 		}
 		for _, target := range body.Targets {
+			if len(target.Indexes) == 0 {
+				continue
+			}
+			if err := invalidateRequestCheckpointsAtSeq(tx, target.Seq); err != nil {
+				return err
+			}
 			for _, index := range target.Indexes {
 				if _, err := tx.Exec("INSERT OR IGNORE INTO model_context_offload(seq,image_index) VALUES(?,?)", target.Seq, index); err != nil {
 					return err
@@ -182,6 +196,8 @@ func (i *logIndex) ensureModelContext(ctx context.Context) error {
 // while the reader serves an earlier version.
 type ModelContextSnapshot struct {
 	db     *sql.DB
+	writer *sql.DB
+	cursor []byte
 	tx     *sql.Tx
 	reader artifactReader
 }
@@ -189,6 +205,7 @@ type ModelContextSnapshot struct {
 // ModelContextItem is one projected event and its current message overrides.
 type ModelContextItem struct {
 	Event    Event
+	Order    int64
 	Edit     *string
 	Offloads map[int]bool
 }
@@ -215,16 +232,15 @@ func (s *Session) OpenModelContext(ctx context.Context) (*ModelContextSnapshot, 
 		db.Close()
 		return nil, err
 	}
-	snapshot := &ModelContextSnapshot{db: db, tx: tx, reader: s.index.reader}
+	snapshot := &ModelContextSnapshot{db: db, writer: s.index.db, tx: tx, reader: s.index.reader}
 	// The first read pins the WAL snapshot before the session lock is released.
-	var ready bool
-	if err := tx.QueryRowContext(ctx, modelContextReady).Scan(&ready); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT c.value FROM checkpoint c
+		JOIN model_context_ready r ON r.cursor=c.value WHERE c.id=1 AND r.version=1`).Scan(&snapshot.cursor); err != nil {
 		snapshot.Close()
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("session: model context cache fell behind while opening a request")
+		}
 		return nil, err
-	}
-	if !ready {
-		snapshot.Close()
-		return nil, fmt.Errorf("session: model context cache fell behind while opening a request")
 	}
 	return snapshot, nil
 }
@@ -239,21 +255,37 @@ func (s *ModelContextSnapshot) Close() {
 const orderedModelContext = ` FROM event e INDEXED BY context_events
 	CROSS JOIN model_context_item m ON m.seq=e.seq`
 
-const activeModelContext = orderedModelContext + `
+const modelContextEdits = `
 	LEFT JOIN model_context_edit edit ON edit.seq=m.seq
 	WHERE e.context_order IS NOT NULL AND COALESCE(edit.deleted,0)=0`
+
+const activeModelContext = orderedModelContext + modelContextEdits
 
 // Walk visits effective context items in model order. A zero span includes all
 // items. It leaves event bodies on disk until their item is visited.
 func (s *ModelContextSnapshot) Walk(ctx context.Context, span SeqRange, visit func(ModelContextItem) error) error {
-	query := `SELECT e.seq,e.type,m.data,edit.text,
-		COALESCE((SELECT group_concat(image_index) FROM model_context_offload WHERE seq=m.seq),'')` + activeModelContext
-	var args []any
-	if span != (SeqRange{}) {
-		query += ` AND e.context_order BETWEEN (SELECT context_order FROM event WHERE seq=?)
-			AND (SELECT context_order FROM event WHERE seq=?)`
-		args = []any{span.Start, span.End}
+	if span == (SeqRange{}) {
+		return s.walk(ctx, activeModelContext, nil, visit)
 	}
+	return s.walk(ctx, activeModelContext+` AND e.context_order BETWEEN (SELECT context_order FROM event WHERE seq=?)
+		AND (SELECT context_order FROM event WHERE seq=?)`, []any{span.Start, span.End}, visit)
+}
+
+// WalkAfter visits effective context items strictly after a checkpoint's model order.
+func (s *ModelContextSnapshot) WalkAfter(ctx context.Context, order int64, visit func(ModelContextItem) error) error {
+	return s.walk(ctx, activeModelContext+" AND e.context_order>?", []any{order}, visit)
+}
+
+// WalkSummaries visits effective compaction summaries in model order.
+func (s *ModelContextSnapshot) WalkSummaries(ctx context.Context, visit func(ModelContextItem) error) error {
+	const summaries = ` FROM event e INDEXED BY event_by_type
+		CROSS JOIN model_context_item m ON m.seq=e.seq` + modelContextEdits + ` AND e.type=?`
+	return s.walk(ctx, summaries, []any{EventCompactionSummary}, visit)
+}
+
+func (s *ModelContextSnapshot) walk(ctx context.Context, from string, args []any, visit func(ModelContextItem) error) error {
+	query := `SELECT e.seq,e.type,e.context_order,m.data,edit.text,
+		COALESCE((SELECT group_concat(image_index) FROM model_context_offload WHERE seq=m.seq),'')` + from
 	rows, err := s.tx.QueryContext(ctx, query+" ORDER BY e.context_order", args...)
 	if err != nil {
 		return err
@@ -263,7 +295,7 @@ func (s *ModelContextSnapshot) Walk(ctx context.Context, span SeqRange, visit fu
 		var item ModelContextItem
 		var edit sql.NullString
 		var offloads string
-		if err := rows.Scan(&item.Event.Seq, &item.Event.Type, &item.Event.Data, &edit, &offloads); err != nil {
+		if err := rows.Scan(&item.Event.Seq, &item.Event.Type, &item.Order, &item.Event.Data, &edit, &offloads); err != nil {
 			return err
 		}
 		if edit.Valid {
@@ -338,22 +370,32 @@ func (s *ModelContextSnapshot) WalkToolResults(ctx context.Context, visit func(E
 	return rows.Err()
 }
 
-// OpenToolAssistant reports the assistant event preceding a trailing tool round.
+// OpenToolAssistant reports the sequence preceding a trailing tool round, or -1.
 func (s *ModelContextSnapshot) OpenToolAssistant(ctx context.Context) (int64, error) {
+	seq, _, err := s.openToolAssistant(ctx)
+	return seq, err
+}
+
+// OpenToolAssistantOrder reports the model order preceding a trailing tool round, or -1.
+func (s *ModelContextSnapshot) OpenToolAssistantOrder(ctx context.Context) (int64, error) {
+	_, order, err := s.openToolAssistant(ctx)
+	return order, err
+}
+
+func (s *ModelContextSnapshot) openToolAssistant(ctx context.Context) (seq, order int64, err error) {
 	var kind string
-	err := s.tx.QueryRowContext(ctx, "SELECT e.type"+activeModelContext+
+	err = s.tx.QueryRowContext(ctx, "SELECT e.type"+activeModelContext+
 		" AND e.type NOT IN (?,?) ORDER BY e.context_order DESC LIMIT 1", EventSystemMessage, "developer/message").Scan(&kind)
 	if err == sql.ErrNoRows || (err == nil && kind != EventToolResult) {
-		return -1, nil
+		return -1, -1, nil
 	}
 	if err != nil {
-		return -1, err
+		return -1, -1, err
 	}
-	var seq int64
-	err = s.tx.QueryRowContext(ctx, "SELECT e.seq,e.type"+activeModelContext+
-		" AND e.type NOT IN (?,?,?) ORDER BY e.context_order DESC LIMIT 1", EventSystemMessage, "developer/message", EventToolResult).Scan(&seq, &kind)
+	err = s.tx.QueryRowContext(ctx, "SELECT e.seq,e.type,e.context_order"+activeModelContext+
+		" AND e.type NOT IN (?,?,?) ORDER BY e.context_order DESC LIMIT 1", EventSystemMessage, "developer/message", EventToolResult).Scan(&seq, &kind, &order)
 	if err == sql.ErrNoRows || (err == nil && kind != EventAssistantMessage) {
-		return -1, nil
+		return -1, -1, nil
 	}
-	return seq, err
+	return seq, order, err
 }

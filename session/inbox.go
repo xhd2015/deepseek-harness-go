@@ -107,47 +107,52 @@ func (s InboxState) Queued() bool {
 // what the next turn will consume, so a log this build cannot read must not
 // become a queue that quietly lost an entry.
 func FoldInbox(events []Event) (InboxState, error) {
-	state := InboxState{}
+	var state InboxState
 	for _, event := range events {
-		switch event.Type {
-		case EventAgentInboxSpliced:
-			var splice InboxSplice
-			if err := json.Unmarshal(event.Data, &splice); err != nil {
-				return InboxState{}, fmt.Errorf("inbox splice at seq %d: %w", event.Seq, err)
-			}
-			if err := state.apply(splice); err != nil {
-				return InboxState{}, fmt.Errorf("inbox splice at seq %d: %w", event.Seq, err)
-			}
-		case EventStepStart:
-			// The claimed batch is running now.
-			state.Pending = nil
-		case EventTurnEnd:
-			var stored struct {
-				Reason struct {
-					Kind string `json:"kind"`
-				} `json:"reason"`
-			}
-			_ = json.Unmarshal(event.Data, &stored)
-			if stored.Reason.Kind == CloseCauseInterrupted {
-				state.Interrupted = state.Pending
-			} else {
-				state.Interrupted = nil
-			}
-			state.Pending = nil
-		case EventSessionEndSeed:
-			var stored struct {
-				Inherited bool `json:"inherited"`
-			}
-			_ = json.Unmarshal(event.Data, &stored)
-			if stored.Inherited {
-				// A fork inherits the queue, never a claim the parent's turn left
-				// unopened: that batch belongs to a turn this session does not have.
-				state.Pending = nil
-				state.Interrupted = nil
-			}
+		if err := state.foldEvent(event); err != nil {
+			return InboxState{}, err
 		}
 	}
 	return state, nil
+}
+
+func (s *InboxState) foldEvent(event Event) error {
+	switch event.Type {
+	case EventAgentInboxSpliced:
+		var splice InboxSplice
+		if err := json.Unmarshal(event.Data, &splice); err != nil {
+			return fmt.Errorf("inbox splice at seq %d: %w", event.Seq, err)
+		}
+		if err := s.apply(splice); err != nil {
+			return fmt.Errorf("inbox splice at seq %d: %w", event.Seq, err)
+		}
+	case EventStepStart:
+		// The claimed batch is running now.
+		s.Pending = nil
+	case EventTurnEnd:
+		var stored struct {
+			Reason struct {
+				Kind string `json:"kind"`
+			} `json:"reason"`
+		}
+		_ = json.Unmarshal(event.Data, &stored)
+		if stored.Reason.Kind == CloseCauseInterrupted {
+			s.Interrupted = s.Pending
+		} else {
+			s.Interrupted = nil
+		}
+		s.Pending = nil
+	case EventSessionEndSeed:
+		var stored struct {
+			Inherited bool `json:"inherited"`
+		}
+		_ = json.Unmarshal(event.Data, &stored)
+		if stored.Inherited {
+			s.Pending = nil
+			s.Interrupted = nil
+		}
+	}
+	return nil
 }
 
 // apply folds one splice into the state.

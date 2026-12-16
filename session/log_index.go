@@ -58,7 +58,7 @@ func openLogIndex(path string, compression Compression, budget int, readSlots ch
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema + toolResultSchema); err != nil {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;" + indexSchema + modelContextSchema + toolResultSchema + inboxSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	defer tx.Rollback()
 	if reset {
-		if _, err := tx.Exec("DELETE FROM event; DELETE FROM tool_result_source;" + clearModelContext); err != nil {
+		if _, err := tx.Exec("DELETE FROM event; DELETE FROM tool_result_source; DELETE FROM inbox_projection;" + clearModelContext); err != nil {
 			return err
 		}
 	}
@@ -147,7 +147,9 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 		return err
 	}
 	defer insert.Close()
+	var inboxChanged bool
 	for _, event := range batch.Events {
+		inboxChanged = inboxChanged || isInboxEvent(event.Type)
 		var op *SurfaceOp
 		if len(event.SurfaceOp) > 0 {
 			if err := json.Unmarshal(event.SurfaceOp, &op); err != nil {
@@ -245,6 +247,15 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 	}
 	if toolResultReady {
 		if _, err := tx.Exec(markToolResultsReady, checkpoint); err != nil {
+			return err
+		}
+	}
+	if !reset {
+		var firstSeq int64
+		if inboxChanged {
+			firstSeq = batch.Events[0].Seq
+		}
+		if err := i.advanceInbox(tx, checkpoint, firstSeq, inboxChanged); err != nil {
 			return err
 		}
 	}

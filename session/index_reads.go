@@ -199,15 +199,6 @@ func (s *Session) HasModelContext(ctx context.Context) (bool, error) {
 	return exists, err
 }
 
-// InboxState folds only the events that can change the queue.
-func (s *Session) InboxState() (InboxState, error) {
-	events, err := s.ReadEvents(context.Background(), EventAgentInboxSpliced, EventStepStart, EventTurnEnd, EventSessionEndSeed)
-	if err != nil {
-		return InboxState{}, err
-	}
-	return FoldInbox(events)
-}
-
 // LatestMessageTime returns the maximum recorded conversation timestamp through
 // the given sequence. A negative value includes the whole committed log.
 func (s *Session) LatestMessageTime(ctx context.Context, through int64) (int64, error) {

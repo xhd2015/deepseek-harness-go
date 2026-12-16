@@ -174,8 +174,8 @@ func (r *Runner) steerQueued(sess *session.Session) bool {
 	if r == nil || sess == nil {
 		return false
 	}
-	state, err := r.inboxState(sess)
-	return err == nil && len(state.NextStep) > 0
+	pending, err := sess.InboxHasNextStep()
+	return err == nil && pending
 }
 
 // notifyYield wakes the waits of one session after a steer was queued.
@@ -200,8 +200,7 @@ func (r *Runner) clearYieldWait(sessionID string) {
 // hint, and a call that starts after the hint was consumed must still see the
 // message.
 func (r *Runner) hasPendingSteer(sess *session.Session) bool {
-	state, err := r.inboxState(sess)
-	return err == nil && len(state.NextStep) > 0
+	return r.steerQueued(sess)
 }
 
 // recordInterrupt writes the durable record of one yielded call and reports

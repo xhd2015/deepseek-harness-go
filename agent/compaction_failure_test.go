@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -26,7 +27,7 @@ func compactionFixture(t *testing.T, handler http.Handler) (*Runner, *session.Se
 		Default: modelconfig.Selection{Provider: "p", Model: "m"},
 		Providers: []modelconfig.Provider{{
 			ID: "p", Name: "p", Protocol: "anthropic-messages",
-			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 8_000}},
+			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 12_000}},
 		}},
 	}
 	store := newTestStore(t)
@@ -217,9 +218,8 @@ func TestSummarizerRefusalKeepsHistoryAndNamesTheRoute(t *testing.T) {
 	}
 }
 
-// TestCompactUnderPressureKeepsHistoryWhenTheSummarizerFails: the automatic path
-// logs and continues the turn (DSH: "step compaction failed: …; continuing the
-// turn"), and records the attempt so the next reading has a reason to show.
+// TestCompactUnderPressureKeepsHistoryWhenTheSummarizerFails records the
+// failed attempt and leaves the selected span available for the next turn.
 func TestCompactUnderPressureKeepsHistoryWhenTheSummarizerFails(t *testing.T) {
 	runner, opened := thresholdFixture(t, 500_000, 0)
 	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
@@ -229,7 +229,9 @@ func TestCompactUnderPressureKeepsHistoryWhenTheSummarizerFails(t *testing.T) {
 	before := len(opened.Surface())
 	turn := int64(1)
 
-	runner.compactUnderPressure(context.Background(), opened, &turn)
+	if err := runner.compactUnderPressure(context.Background(), opened, &turn); !errors.Is(err, ErrCompactionSummary) {
+		t.Fatalf("automatic compaction returned %v", err)
+	}
 
 	var starts, ends, summaries, replaces int
 	for _, event := range opened.Events() {
@@ -457,5 +459,118 @@ func TestTheSummaryRequestDoesNotForwardReasoningEffort(t *testing.T) {
 	}
 	if req.MaxTokens != compactionSummaryMaxTokens {
 		t.Fatalf("MaxTokens = %d, want %d", req.MaxTokens, compactionSummaryMaxTokens)
+	}
+}
+
+func TestCompactUnderPressureReportsOneFailedSummary(t *testing.T) {
+	truncated := summaryAnswer("an incomplete checkpoint")
+	truncated[len(truncated)-2] = `{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`
+	for _, tc := range []struct {
+		name   string
+		code   string
+		events []string
+	}{
+		{"empty response", "EMPTY_RESPONSE", []string{
+			`{"type":"message_start","message":{"model":"m"}}`,
+			`{"type":"message_stop"}`,
+		}},
+		{"truncated summary", "MAX_TOKENS", truncated},
+		{"non-shrinking summary", "summary is not smaller", summaryAnswer(strings.Repeat("x", 50_000))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			runner, opened := compactionFixture(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				if req.Header.Get("x-deepseek-harness-compact") != "1" {
+					t.Error("sent the conversation request after compaction failed")
+				}
+				var request struct{ Tools []json.RawMessage }
+				if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+					t.Errorf("decode summary request: %v", err)
+				}
+				if len(request.Tools) != 1 {
+					t.Errorf("summary included %d tools, want the recorded schema", len(request.Tools))
+				}
+				writeSSE(w, tc.events)
+			}))
+			if _, err := opened.Append(session.EventRequestHeader, map[string]any{
+				"header": map[string]any{
+					"config": map[string]any{"provider": "p", "model": "m"},
+					"tools":  []llm.ToolDef{{Name: "read", Parameters: map[string]any{"type": "object"}}},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := runRetryTurn(t, runner, opened)
+			if err == nil || err.Error() != "COMPACTION_FAILED" {
+				t.Fatalf("turn error = %v, want COMPACTION_FAILED", err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("HTTP requests = %d, want one summary request", calls.Load())
+			}
+			var turnEnds, compactionEnds int
+			for _, event := range opened.Events() {
+				switch event.Type {
+				case session.EventTurnEnd:
+					turnEnds++
+					if !strings.Contains(string(event.Data), tc.code) {
+						t.Errorf("turn/end did not include the summary failure %s: %s", tc.code, event.Data)
+					}
+				case session.EventCompactionEnd:
+					compactionEnds++
+					if !strings.Contains(string(event.Data), tc.code) {
+						t.Errorf("compaction/end did not record the summary failure %s: %s", tc.code, event.Data)
+					}
+				case session.EventCompactionSummary:
+					t.Fatal("committed a checkpoint from a failed summary")
+				}
+			}
+			if turnEnds != 1 || compactionEnds != 1 {
+				t.Fatalf("turn/end = %d, compaction/end = %d; want one each", turnEnds, compactionEnds)
+			}
+			inbox, err := runner.inboxState(opened)
+			if err != nil || len(inbox.NextTurn) != 1 {
+				t.Fatalf("the opening prompt did not return to the inbox: %+v, %v", inbox, err)
+			}
+		})
+	}
+}
+
+func TestCompactUnderPressureStopsAfterOneInsufficientCheckpoint(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	seedAnchoredPressure(t, runner, opened, 800_000)
+	calls := 0
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		calls++
+		return "summary", nil
+	})
+	turn := int64(1)
+	err := runner.compactUnderPressure(t.Context(), opened, &turn)
+	if !errors.Is(err, ErrCompactionSummary) || !strings.Contains(err.Error(), "still above threshold") {
+		t.Fatalf("compaction returned %v, want an above-threshold error", err)
+	}
+	if calls != 1 || len(checkpoints(t, opened)) != 1 {
+		t.Fatalf("want one summary call and one committed checkpoint, got %d calls", calls)
+	}
+}
+
+func TestCompactReportsUnsummarizablePrefixWithoutRequestingModel(t *testing.T) {
+	var calls atomic.Int32
+	runner, opened := compactionFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writeSSE(w, summaryAnswer("unexpected summary"))
+	}))
+	oldest := opened.Surface()[0]
+	if _, err := opened.Append(session.EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": oldest.Seq, "text": strings.Repeat("a", 60_000)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := runner.CompactCommand(opened.ID(), "too-large")
+	if compacted || !errors.Is(err, ErrCompactionSummary) || !strings.Contains(err.Error(), "summary input budget for a 12000-token window") {
+		t.Fatalf("compact = %v, %v, want the summary input budget error", compacted, err)
+	}
+	if calls.Load() != 0 || len(checkpoints(t, opened)) != 0 {
+		t.Fatalf("unsendable prefix caused %d HTTP requests or a checkpoint", calls.Load())
 	}
 }

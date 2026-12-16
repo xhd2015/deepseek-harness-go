@@ -103,11 +103,8 @@ func replayTexts(replayed []llm.Message) []string {
 func TestSpanReplayCoversTheWholeSpanOnABigWindow(t *testing.T) {
 	ask := "ASK: why does the app keep showing this dialog? " + strings.Repeat("a", 1000)
 	runner, opened, span := replayFixture(t, ask, strings.Repeat("b", 800_000), strings.Repeat("c", 800_000), strings.Repeat("d", 800_000))
-	replayed, truncated, chars := runner.spanReplay(opened, span, 1_000_000)
-	if truncated {
-		t.Fatalf("a 1M window replayed only %d of the span's characters", chars)
-	}
-	texts := replayTexts(replayed)
+	replayed, sources := runner.spanReplay(opened, span, nil)
+	texts := replayTexts(replayed[:len(sources)])
 	if len(texts) != 4 {
 		t.Fatalf("replayed %d messages, want all 4", len(texts))
 	}
@@ -116,32 +113,65 @@ func TestSpanReplayCoversTheWholeSpanOnABigWindow(t *testing.T) {
 	}
 }
 
-// TestSpanReplayKeepsBothEndsWhenTheWindowIsSmall pins the rule for a span the
-// route cannot hold: the head survives because the ask lives there, the newest
-// messages survive because the retained tail continues from them, and the gap says
-// so instead of reading as continuity.
-func TestSpanReplayKeepsBothEndsWhenTheWindowIsSmall(t *testing.T) {
-	ask := "ASK: find the source of the popup"
-	runner, opened, span := replayFixture(t, ask, strings.Repeat("b", 800_000), strings.Repeat("c", 800_000), "NEWEST: the popup is triggered by the poller")
-	replayed, truncated, _ := runner.spanReplay(opened, span, 32_000)
-	if !truncated {
-		t.Fatal("a 32k window replayed a 1.6MB span whole")
+func TestSpanReplayFitsWholePrefix(t *testing.T) {
+	runner, opened, span := replayFixture(t, "oldest", strings.Repeat("b", 16_000), "middle",
+		strings.Repeat("c", 75_000), "recent")
+	selected := span.SurfaceNodes(opened.Surface())
+	fitted, err := runner.fitSummaryNodes(opened, selected, 12_000)
+	if err != nil {
+		t.Fatal(err)
 	}
-	texts := replayTexts(replayed)
-	if !strings.Contains(texts[0], ask) {
-		t.Fatalf("the request was cut from the head: %q", texts[0][:60])
+	if len(fitted) != 3 {
+		t.Fatalf("selected %d messages, want the three complete messages before the oversized node", len(fitted))
 	}
-	if last := texts[len(texts)-1]; !strings.Contains(last, "NEWEST") {
-		t.Fatalf("the newest message was cut: %q", last[:60])
+	fittedSpan := session.SeqRange{Start: span.Start, End: fitted[len(fitted)-1].Seq}
+	replayed, sources := runner.spanReplay(opened, fittedSpan, nil)
+	texts := replayTexts(replayed[:len(sources)])
+	if len(texts) != 3 || texts[0] != "oldest" || len(texts[1]) != 16_000 || texts[2] != "middle" {
+		t.Fatalf("the full prefix was not replayed in order")
 	}
-	var gap bool
-	for _, text := range texts {
-		if strings.Contains(text, "omitted here") {
-			gap = true
+}
+
+func TestSpanReplayFitsBalancedPrefixAfterMessageDeletion(t *testing.T) {
+	runner, opened, span := replayFixture(t, "oldest", strings.Repeat("x", 25_000))
+	appendSurface := func(kind string, payload any) session.Event {
+		t.Helper()
+		event, err := opened.AppendSurface(kind, payload)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return event
 	}
-	if !gap {
-		t.Fatal("a cut replay must say that the middle was omitted")
+	if _, err := opened.Append(session.EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": span.End, "deleted": true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call := appendSurface(session.EventAssistantMessage, map[string]any{
+		"turn": 1, "step": 1, "message": map[string]any{
+			"role": "assistant", "content": []map[string]any{
+				{"type": "tool-call", "id": "call-read", "name": "read", "arguments": "{}"},
+			},
+		},
+	})
+	result := appendSurface(session.EventToolResult, map[string]any{
+		"turn": 1, "step": 1, "message": map[string]any{
+			"role": "tool", "toolCallId": "call-read", "content": []map[string]any{
+				{"type": "text", "text": strings.Repeat("y", 30_000)},
+			},
+		},
+	})
+	selected := (session.SeqRange{Start: span.Start, End: result.Seq}).SurfaceNodes(opened.Surface())
+	fitted, err := runner.fitSummaryNodes(opened, selected, 5_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fitted) != 2 || fitted[len(fitted)-1].Seq >= call.Seq {
+		t.Fatalf("summary selected %d nodes, want the whole prefix before the tool pair", len(fitted))
+	}
+	replayed, sources := runner.spanReplay(opened, span, nil)
+	if len(sources) != 2 || sources[1] != span.Start || len(replayed) != 3 || replayed[1].Content != "oldest" {
+		t.Fatalf("replay after deletion lost the live message or its source")
 	}
 }
 
@@ -195,7 +225,8 @@ func TestSpanReplayIsTheRequestPrefix(t *testing.T) {
 	span := session.SeqRange{Start: first.Seq, End: result.Seq}
 
 	request := runner.history(opened)
-	replayed, _, _ := runner.spanReplay(opened, span, 1_000_000)
+	replayed, sources := runner.spanReplay(opened, span, nil)
+	replayed = replayed[:len(sources)]
 	if len(replayed) != len(request)-1 {
 		// The span ends at the tool result, so the request's last user message is
 		// the one message the replay must not carry.
@@ -250,21 +281,6 @@ func TestLastRequestToolsIsTheSchemaThatSent(t *testing.T) {
 	tools := runner.lastRequestTools(opened)
 	if len(tools) != 1 || tools[0].Name != "bash" {
 		t.Fatalf("tools = %+v, want the schema the request sent", tools)
-	}
-}
-
-// TestSummaryReplayCharsFollowsTheRouteWindow keeps the budget tied to the model
-// that will answer: a bigger window is a bigger read, not a fixed cap.
-func TestSummaryReplayCharsFollowsTheRouteWindow(t *testing.T) {
-	if got, want := summaryReplayChars(0), compactionSummaryInputChars; got != want {
-		t.Fatalf("unknown window = %d, want the fallback %d", got, want)
-	}
-	small, big := summaryReplayChars(32_000), summaryReplayChars(1_000_000)
-	if small >= big {
-		t.Fatalf("budgets do not follow the window: 32k -> %d, 1M -> %d", small, big)
-	}
-	if small < 32_000*charsPerToken/2 {
-		t.Fatalf("a 32k window may send at least half of itself: %d", small)
 	}
 }
 
@@ -331,7 +347,8 @@ func TestSpanReplayKeepsLateToolResultReplacement(t *testing.T) {
 	if replacements[0].Seq <= end.Seq {
 		t.Fatal("fixture must append the replacement after the span endpoint")
 	}
-	messages, _, _ := runner.spanReplay(opened, session.SeqRange{Start: call.Seq, End: end.Seq}, 1000000)
+	messages, sources := runner.spanReplay(opened, session.SeqRange{Start: call.Seq, End: end.Seq}, nil)
+	messages = messages[:len(sources)]
 	if len(messages) != 4 {
 		t.Fatalf("got %d messages; want system, assistant, replacement result, user", len(messages))
 	}

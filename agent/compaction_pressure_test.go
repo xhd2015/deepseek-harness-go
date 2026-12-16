@@ -133,6 +133,9 @@ func TestCompactionLandsInsideTheTurn(t *testing.T) {
 	// A Compaction config has to exist for automatic pressure to be measured at
 	// all; the window itself comes from the runner's default catalog.
 	runner.SetCompactionWindow(100_000)
+	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
+		return "summary", nil
+	})
 	// 30 x 16,000 characters is ~120,000 estimated tokens: over the 128k default
 	// catalog's 102,400 trigger, and enough that folding leaves a retained tail.
 	for i := 0; i < 30; i++ {

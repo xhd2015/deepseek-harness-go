@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,7 +109,19 @@ func TestSummaryReplaysTheConversationPrefix(t *testing.T) {
 // the output cap, the provider usage, the raw output and the stream flag, plus
 // the command that asked for a manual compaction.
 func TestCompactRecordsTheSummaryCall(t *testing.T) {
+	var sent struct {
+		MaxTokens int64 `json:"max_tokens"`
+		System    string
+		Messages  []struct {
+			Content []struct {
+				Text string
+			}
+		}
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Errorf("decode summary request: %v", err)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		events := []string{
 			`{"type":"message_start","message":{"model":"m"}}`,
@@ -127,7 +140,7 @@ func TestCompactRecordsTheSummaryCall(t *testing.T) {
 		Default: modelconfig.Selection{Provider: "p", Model: "m"},
 		Providers: []modelconfig.Provider{{
 			ID: "p", Name: "p", Protocol: "anthropic-messages",
-			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 8_000}},
+			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 10_000}},
 		}},
 	}
 	store := newTestStore(t)
@@ -142,14 +155,26 @@ func TestCompactRecordsTheSummaryCall(t *testing.T) {
 	})
 	runner.SetSummarizeCall(runner.SummarizeSpanCall)
 	opened := newTestSession(t, store)
+	const system = "System prompt recorded by the previous request."
+	if _, err := opened.AppendSurface(session.EventSystemMessage, map[string]any{
+		"message": map[string]any{"role": "system", "id": session.NewID(),
+			"content": []any{map[string]any{"type": "text", "text": system}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	textBySeq := make(map[int64]string)
 	for i := 0; i < 20; i++ {
-		if _, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
+		text := fmt.Sprintf("message %02d %s", i, strings.Repeat("x", 2_000))
+		event, err := opened.AppendSurface(session.EventUserMessage, map[string]any{
 			"role": "user", "id": session.NewID(),
-			"content": []any{map[string]any{"type": "text", "text": strings.Repeat("x", 2_000)}},
+			"content": []any{map[string]any{"type": "text", "text": text}},
 			"source":  map[string]any{"kind": "user"},
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		textBySeq[event.Seq] = text
 	}
 	budget := runner.compactionBudget(opened)
 	if budget == nil {
@@ -164,10 +189,11 @@ func TestCompactRecordsTheSummaryCall(t *testing.T) {
 			continue
 		}
 		var stored struct {
-			SourceCommandID string `json:"sourceCommandId"`
-			MaxTokens       int64  `json:"maxTokens"`
-			RawOutput       []any  `json:"rawOutput"`
-			LLMStreamCall   bool   `json:"llmStreamCall"`
+			SourceCommandID string  `json:"sourceCommandId"`
+			ShadowedSeqs    []int64 `json:"shadowedSeqs"`
+			MaxTokens       int64   `json:"maxTokens"`
+			RawOutput       []any   `json:"rawOutput"`
+			LLMStreamCall   bool    `json:"llmStreamCall"`
 			Usage           struct {
 				OutputTokens int `json:"outputTokens"`
 			} `json:"usage"`
@@ -175,11 +201,24 @@ func TestCompactRecordsTheSummaryCall(t *testing.T) {
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
 			t.Fatal(err)
 		}
-		if stored.SourceCommandID != "command-1" || stored.MaxTokens != compactionSummaryMaxTokens {
+		if stored.SourceCommandID != "command-1" || stored.MaxTokens != sent.MaxTokens || sent.MaxTokens <= 0 || sent.MaxTokens >= 10_000 {
 			t.Fatalf("envelope = %+v", stored)
 		}
 		if !stored.LLMStreamCall || len(stored.RawOutput) == 0 {
 			t.Fatalf("call facts = %+v", stored)
+		}
+		if sent.System != system || len(sent.Messages) != len(stored.ShadowedSeqs)+1 {
+			t.Fatalf("summary prompt system = %q, %d messages for %d replaced nodes", sent.System, len(sent.Messages), len(stored.ShadowedSeqs))
+		}
+		for i, seq := range stored.ShadowedSeqs {
+			want, exists := textBySeq[seq]
+			if !exists || len(sent.Messages[i].Content) != 1 || sent.Messages[i].Content[0].Text != want {
+				t.Fatalf("summary message %d did not replay the complete node %d", i, seq)
+			}
+		}
+		instruction := sent.Messages[len(sent.Messages)-1].Content
+		if len(instruction) != 1 || instruction[0].Text != compactionInstruction {
+			t.Fatal("compaction instruction was not the final message")
 		}
 		if stored.Usage.OutputTokens != 7 {
 			t.Fatalf("usage = %+v", stored.Usage)

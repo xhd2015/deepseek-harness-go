@@ -54,18 +54,13 @@ type transcriptMessage struct {
 // edit changes what the agent reads without changing any message's identity.
 func (r *Runner) history(sess *session.Session) []llm.Message {
 	messages, _ := r.buildHistory(sess, session.SeqRange{})
+	messages, _ = r.bindThinkingToPrefix(sess, messages)
 	return messages
 }
 
-// buildHistory is history() without the output cap, optionally restricted to one
-// seq span, and it reports where each message came from.
-//
-// A summarization call has to replay exactly what the request sent — the same
-// per-event projection, the same edits, the same signatures — or its prompt stops
-// being a prefix of the conversation and the provider's cache misses every time.
-// Writing a second projection for it is how dsh-go once dropped tool calls,
-// images and message edits from every checkpoint, so both callers share this one:
-// `history()` adds the cap, the summarizer adds the instruction.
+// buildHistory projects the current conversation or one selected span, including
+// edits and image offloads. Callers bind signed thinking to their own prompt and
+// tool schemas before sending it.
 //
 // A zero span means the whole surface. The sources are the surface seqs the
 // request is derived from, in order, with -1 standing for the system head; they
@@ -194,15 +189,13 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 			sources = append(sources, event.Seq)
 		}
 	}
-	messages = applyMessageEdits(messages, sources, sess.Events())
-	messages, _ = r.bindThinkingToPrefix(sess, messages)
-	return messages, sources
+	return applyMessageEdits(messages, sources, sess.Events())
 }
 
 // applyMessageEdits applies every committed message/edit record. A target that
 // is no longer a current node is skipped: a later compaction can shadow the
 // node an older edit names, and refusing would make a valid log unreadable.
-func applyMessageEdits(messages []llm.Message, sources []int64, events []session.Event) []llm.Message {
+func applyMessageEdits(messages []llm.Message, sources []int64, events []session.Event) ([]llm.Message, []int64) {
 	type edit struct {
 		Seq     int64  `json:"seq"`
 		Text    string `json:"text"`
@@ -240,16 +233,18 @@ func applyMessageEdits(messages []llm.Message, sources []int64, events []session
 		}
 	}
 	if len(deleted) == 0 {
-		return messages
+		return messages, sources
 	}
 	out := make([]llm.Message, 0, len(messages)-len(deleted))
+	outSources := make([]int64, 0, cap(out))
 	for index, message := range messages {
 		if deleted[index] {
 			continue
 		}
 		out = append(out, message)
+		outSources = append(outSources, sources[index])
 	}
-	return out
+	return out, outSources
 }
 
 // toolImages reloads inline image blocks referenced by a stored tool result.

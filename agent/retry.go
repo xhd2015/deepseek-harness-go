@@ -88,32 +88,30 @@ func (r *Runner) streamWithRetry(
 			}
 		}
 		code := failureCodeOf(err)
-		if code == llm.CodeContextWindowExceeded && overflowRetries < maxOverflowRetries {
-			overflowRetries++
+		if code == llm.CodeContextWindowExceeded {
 			budget := r.compactionBudget(sess)
-			if budget != nil {
-				stepTurn := int64(turn)
-				// Prune first, then compact regardless of the threshold: the provider
-				// has already refused this prompt, so "under the threshold" is not the
-				// question any more.
-				if pruned, pruneErr := r.PruneSession(sess); pruneErr != nil {
-					r.logf("session %s: overflow prune: %v", sess.ID(), pruneErr)
-				} else if pruned.Pruned > 0 {
-					r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
-				}
-				// Keep enough recent tail that the summarizer request still fits the
-				// routed window: a zero tail re-summarizes the previous checkpoint and
-				// frees nothing (compaction-basic/src/index.ts, context-overflow).
-				budget.RetainTokens = r.summarizerRetain(sess, budget)
-				if compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, ""); compactErr != nil {
-					r.logf("session %s: overflow compaction: %v", sess.ID(), compactErr)
-				} else if compacted {
-					r.logf("session %s: compacted after the provider refused the prompt", sess.ID())
-				}
+			if overflowRetries >= maxOverflowRetries || budget == nil {
+				return completion, attempt, err
 			}
-			// The next attempt carries the surface as it stands now, so the request
-			// is rebuilt rather than resent with the prompt the provider just rejected.
+			overflowRetries++
+			pruned, pruneErr := r.PruneSession(sess)
+			if pruneErr != nil {
+				return completion, attempt, fmt.Errorf("%w: prune tool results: %v", ErrCompactionSummary, pruneErr)
+			}
+			if pruned.Pruned > 0 {
+				r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
+			}
+			budget.RetainTokens = r.summarizerRetain(sess, budget)
+			stepTurn := int64(turn)
+			compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, "")
+			if compactErr != nil {
+				return completion, attempt, compactErr
+			}
+			if !compacted && pruned.Pruned == 0 {
+				return completion, attempt, err
+			}
 			request.Messages = r.history(sess)
+			request.ModelMaxTokens = int(clampOutputToContext(int64(route.MaxTokens), r.requestFrameTokens(sess), int64(route.ContextWindow)))
 			settle(attempt)
 			continue
 		}

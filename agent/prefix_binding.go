@@ -111,20 +111,23 @@ func openToolRoundAssistant(messages []llm.Message) int {
 	return -1
 }
 
-// bindThinkingToPrefix drops stale signed thinking and returns the digest of
-// the request this message list will produce.
-//
-// `messages[0]` is the system prompt and seeds the chain instead of being
-// chained as a message, the way DSH seeds with {systemPrompt, tools}.
 func (r *Runner) bindThinkingToPrefix(sess *session.Session, messages []llm.Message) ([]llm.Message, string) {
+	var tools json.RawMessage
+	if r.tools != nil {
+		tools, _ = json.Marshal(r.tools.toolsFor(presetIDOf(sess)))
+	}
+	return bindThinkingToPrefix(messages, tools)
+}
+
+// bindThinkingToPrefix drops stale signed thinking and returns the digest of
+// the request produced by the messages and tool schemas.
+func bindThinkingToPrefix(messages []llm.Message, tools json.RawMessage) ([]llm.Message, string) {
 	seed := map[string]any{}
 	if len(messages) > 0 && messages[0].Role == "system" {
 		seed["system"] = messages[0].Content
 	}
-	if r.tools != nil {
-		if encoded, err := json.Marshal(r.tools.toolsFor(presetIDOf(sess))); err == nil {
-			seed["tools"] = json.RawMessage(encoded)
-		}
+	if len(tools) != 0 {
+		seed["tools"] = tools
 	}
 	digest := chainPrefixDigest(prefixDigestSeed, seed)
 	first := 0

@@ -19,8 +19,8 @@ type pendingCall struct {
 	seq   int64
 }
 
-// run executes one accepted prompt to its durable turn/end.
-func (r *Runner) run(ctx context.Context, req PromptRequest) {
+// run executes queued prompts and reports whether automatic follow-ups must wait.
+func (r *Runner) run(ctx context.Context, req PromptRequest) (stopQueue bool) {
 	sess := req.Session
 	if err := r.ensurePreamble(sess); err != nil {
 		r.logf("session %s: preamble: %v", sess.ID(), err)
@@ -32,12 +32,9 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) {
 		// down with it.
 		func() {
 			defer r.recoverTurn(sess, turn)
-			r.driveTurn(ctx, req, sess, turn)
+			stopQueue = r.driveTurn(ctx, req, sess, turn)
 		}()
-		if ctx.Err() != nil {
-			// A paused or cancelled turn keeps its queue: the reader's unsent work
-			// must survive a suspension, which is what DSH's keepInbox means. Taking
-			// a prompt here would drop it, because this turn is over.
+		if stopQueue || ctx.Err() != nil {
 			return
 		}
 		// A prompt queued for the next turn runs without waiting for the page to ask
@@ -61,8 +58,9 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) {
 	}
 }
 
-// driveTurn runs one turn, from its opening event to its close.
-func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session.Session, turn int) {
+// driveTurn runs one turn and reports whether the queue needs to wait for
+// the user before opening another turn.
+func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session.Session, turn int) (stopQueue bool) {
 	started := r.startTurn
 	if req.Continuation {
 		// A continuation acts on history that was already committed (an injected
@@ -109,7 +107,7 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 		return
 	}
 	// The claimed input is committed by drive(), after the pre-step compaction.
-	r.drive(ctx, sess, turn, route, client, req, claimed)
+	return r.drive(ctx, sess, turn, route, client, req, claimed)
 }
 
 // recoverTurn closes a turn that panicked and reports the fault, so the log
@@ -137,7 +135,7 @@ func (r *Runner) startContinuationTurn(sess *session.Session, req PromptRequest,
 	return req, nil
 }
 
-func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, route modelconfig.Route, client *llm.Client, req PromptRequest, claimed []session.InboxMessage) {
+func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, route modelconfig.Route, client *llm.Client, req PromptRequest, claimed []session.InboxMessage) (stopQueue bool) {
 	// A turn is bounded by what the model asks for, not by a step count: it runs
 	// while each step returns tool calls and ends at the first step that returns
 	// none. That is the rule DSH uses -- its loop is `while (true)` and exits on a
@@ -163,8 +161,14 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			// rather than continuing to a request the provider would refuse. The
 			// compaction/end event already records why; this is what makes the surface
 			// show it instead of a session that merely looks stuck.
-			r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
-			return
+			if ctx.Err() != nil {
+				r.endTurn(sess, turn, haltedReason(ctx))
+			} else {
+				r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+			}
+			// The opening prompt may have been returned to the queue because
+			// compaction failed before its step. Leave it for the user to resume.
+			return true
 		}
 		if step > 1 {
 			// A model selected mid-turn takes effect here, at the boundary: swapping
@@ -291,7 +295,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		})
 		if streamErr != nil {
 			r.settleFailedAttempt(ctx, sess, turn, step, route, attempt, completion, streamErr)
-			return
+			return errors.Is(streamErr, ErrCompactionSummary)
 		}
 		content := assistantContent(completion.Blocks, true)
 		seq, err := r.appendAssistantMessage(sess, turn, step, route, completion, content, attempt, false)

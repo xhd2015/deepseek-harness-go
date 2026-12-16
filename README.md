@@ -216,6 +216,8 @@ DSH_GO_PROVIDER=commandcode \
 
 The Anthropic Messages client retries invalid tool arguments under the active model retry policy. A failed attempt is recorded in the session, and its tool calls cannot execute.
 
+Compaction sends a complete conversation prefix within the summarizer's estimated context budget. An automatic trigger issues at most one summary request and reports failures on the turn. See [compaction behavior](docs/alignment-compaction.md).
+
 ## Development
 
 A running DeepSeek Harness web UI is the source of truth for the frontend and a

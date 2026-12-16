@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
@@ -54,13 +55,19 @@ func (m *overflowModel) count() int {
 func overflowFixture(t *testing.T, model http.Handler, refusals int) (*Runner, *session.Session, *overflowModel) {
 	t.Helper()
 	fake := &overflowModel{refusals: refusals}
-	server := httptest.NewServer(fake)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if model != nil && req.Header.Get("x-deepseek-harness-compact") == "1" {
+			model.ServeHTTP(w, req)
+			return
+		}
+		fake.ServeHTTP(w, req)
+	}))
 	t.Cleanup(server.Close)
 	catalog := &modelconfig.Catalog{
 		Default: modelconfig.Selection{Provider: "p", Model: "m"},
 		Providers: []modelconfig.Provider{{
 			ID: "p", Name: "p", Protocol: "anthropic-messages",
-			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 5_000}},
+			Models: []modelconfig.Model{{ID: "m", Name: "m", ContextWindow: 8_000}},
 		}},
 	}
 	store := newTestStore(t)
@@ -143,5 +150,34 @@ func TestOverflowRecoveryIsBounded(t *testing.T) {
 	}
 	if !strings.Contains(reason, llm.CodeContextWindowExceeded) {
 		t.Fatalf("turn end = %s, want %s", reason, llm.CodeContextWindowExceeded)
+	}
+}
+
+func TestOverflowFailureStopsWithoutResendingConversation(t *testing.T) {
+	var summaries atomic.Int32
+	runner, opened, model := overflowFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		summaries.Add(1)
+		writeSSE(w, []string{
+			`{"type":"message_start","message":{"model":"m"}}`,
+			`{"type":"message_stop"}`,
+		})
+	}), 1)
+	runner.SetSummarizeCall(runner.SummarizeSpanCall)
+	err := runRetryTurn(t, runner, opened)
+	if err == nil || err.Error() != "COMPACTION_FAILED" {
+		t.Fatalf("overflow turn error = %v, want COMPACTION_FAILED", err)
+	}
+	if model.count() != 1 || summaries.Load() != 1 {
+		t.Fatalf("conversation requests = %d, summary requests = %d, want one each", model.count(), summaries.Load())
+	}
+	for _, event := range opened.Events() {
+		switch event.Type {
+		case session.EventTurnEnd:
+			if !strings.Contains(string(event.Data), "EMPTY_RESPONSE") {
+				t.Errorf("turn/end lacks the summary failure: %s", event.Data)
+			}
+		case session.EventCompactionSummary:
+			t.Fatal("committed a checkpoint from an empty summary")
+		}
 	}
 }

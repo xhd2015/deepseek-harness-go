@@ -519,15 +519,18 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	}
 
 	go func() {
+		stopQueue := false
 		defer func() {
 			r.mu.Lock()
 			delete(r.cancels, id)
 			req.Session.SetBusy(false)
 			r.notifyStatusLocked(id, false)
 			r.mu.Unlock()
-			r.wakeIdle(req.Session)
+			if !stopQueue {
+				r.wakeIdle(req.Session)
+			}
 		}()
-		r.run(ctx, req)
+		stopQueue = r.run(ctx, req)
 	}()
 	return true
 }
@@ -884,6 +887,9 @@ func (r *Runner) ensureTitle(sess *session.Session, text string, messageSeq int6
 }
 
 func failureOf(err error) map[string]any {
+	if errors.Is(err, ErrCompactionSummary) {
+		return map[string]any{"code": "COMPACTION_FAILED", "message": err.Error()}
+	}
 	var failure *llm.Failure
 	if errors.As(err, &failure) && failure != nil {
 		code := failure.Code

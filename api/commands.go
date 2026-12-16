@@ -127,7 +127,7 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 		// command row pointed at a fold the log could not find.
 		compacted, compactErr := s.cfg.Runner.CompactCommand(request.SessionID, commandID)
 		if compactErr != nil {
-			if errors.Is(compactErr, agent.ErrCompactionSummary) {
+			if !compacted && errors.Is(compactErr, agent.ErrCompactionSummary) {
 				// DSH's own wording (packages/compaction/command-compact): the row
 				// says what happened, the recorded attempt carries the reason.
 				return settle("error", "Compaction could not produce a useful summary. The attempt is recorded in the session log.", 0)

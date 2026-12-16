@@ -456,11 +456,11 @@ func TestCompactionSummarySaysWhenTheLogHasNoSuchFold(t *testing.T) {
 	}).mustFail(t, CodeNotFound)
 }
 
-// fillPressured writes a history that exceeds the fixture model's window, so a
-// compaction has something to replace.
+// fillPressured exceeds the fixture window while leaving a prefix that can
+// bring the remaining conversation under the window in one compaction.
 func fillPressured(t *testing.T, opened *session.Session) {
 	t.Helper()
-	fillHistorySized(t, opened, 16, strings.Repeat("q", 40000), strings.Repeat("a", 40000))
+	fillHistorySized(t, opened, 16, strings.Repeat("q", 12_000), strings.Repeat("a", 12_000))
 }
 
 // TestCompactionSpansNameTheCommandThatAsked: a manual fold's visible row is the

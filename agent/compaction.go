@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -19,13 +18,7 @@ import (
 // write the same four events, so a reader cannot tell them apart except by the
 // reason recorded on the start event.
 
-// ErrCompactionSummary marks a compaction that produced no summary.
-//
-// The attempt is recorded in the session log and the history is untouched, so a
-// caller can tell this apart from a compaction that failed before it could pick
-// a range (no window, an empty result) and report DSH's own wording for it
-// (packages/compaction/command-compact: "Compaction could not produce a useful
-// summary. The attempt is recorded in the session log.").
+// ErrCompactionSummary marks an unavailable, failed, or insufficient checkpoint.
 var ErrCompactionSummary = errors.New("compaction could not produce a useful summary")
 
 // Compaction defaults, matching DSH's basic backend.
@@ -39,13 +32,8 @@ const (
 	// compactionHeadroomTokens is the slack DSH keeps below the ratio so the
 	// retained tail and the next step still have room after a compaction.
 	compactionHeadroomTokens = 65_536
-	// compactionMinMessages is the shortest span worth compacting. Replacing two
-	// messages with a summary costs more than it saves.
+	// compactionMinMessages is the preferred minimum number of recent nodes to retain.
 	compactionMinMessages = 6
-	// compactionRetries is how many extra compaction passes one trigger may spend,
-	// DSH's `compactionRetries` default. One pass can leave the session above the
-	// threshold when the summarizable span was smaller than the excess.
-	compactionRetries = 1
 )
 
 // CompactionConfig configures the runner's automatic compaction.
@@ -349,10 +337,18 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
 	selected := compactableNodes(opened, budget)
 	if len(selected) == 0 {
-		// Nothing worth replacing — but "nothing to replace" and "still too big" can
-		// both be true, and that combination is exactly a compaction that reports
-		// success while the next prompt is refused. The check runs either way.
 		return false, r.compactionResultCheck(opened, budget)
+	}
+	provider, model := r.Provider(), r.Model()
+	var window int64
+	if _, answered, _, err := r.answeredRoute(opened); err == nil {
+		provider, model = answered.Provider, answered.Model
+		window = int64(answered.ContextWindow)
+	}
+	id := "compaction-" + session.NewID()
+	selected, err := r.fitSummaryNodes(opened, selected, window)
+	if err != nil {
+		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
 	// A range that is nothing but a previous checkpoint cannot close an excess: the
 	// summary would summarize a summary, paying a model call to keep the same
@@ -361,36 +357,13 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	if budget != nil {
 		pressure, _, _ := r.pressureTokens(opened)
 		if err := checkpointOnlyRefusal(selected, budget, pressure); err != nil {
-			return false, err
+			return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
 		}
 	}
-	// The fold's identity exists before the model is asked, so a failed attempt
-	// and a successful one describe the same span, route and command.
 	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
-	id := "compaction-" + session.NewID()
 	summary, call, err := r.summarizeForCompaction(ctx, opened, span)
 	if err != nil {
-		// A summarizer failure is not a compaction. DSH records the attempt and
-		// closes it with an error, leaving every message in place
-		// (compaction-basic/src/region.ts: summarize throws, region appends
-		// `compaction/end` with `error`). Fabricating a notice instead replaced
-		// hundreds of messages with one line, and the log called it a success.
-		r.logf("session %s: summarize span: %v", opened.ID(), err)
-		if recordErr := opened.FailCompaction(session.CompactionFailureInput{
-			CompactionID:    id,
-			Turn:            turn,
-			Budget:          budget,
-			SourceCommandID: sourceCommandID,
-			Error:           err.Error(),
-			RawResponse:     summarizerRawResponseOf(err),
-		}); recordErr != nil {
-			r.logf("session %s: record failed compaction: %v", opened.ID(), recordErr)
-		}
-		return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
-	}
-	if budget != nil && budget.RetainTokens > 0 {
-		r.logf("session %s: compacted span %d..%d, window %d tokens (%s), retained %d",
-			opened.ID(), span.Start, span.End, budget.ContextWindowTokens, budget.WindowSource, budget.RetainTokens)
+		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
 	tokenCount := int64(0)
 	shadowedSeqs := make([]int64, len(selected))
@@ -400,12 +373,15 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		// shadow price is: derived messages, not the event envelopes.
 		tokenCount += eventTokens(event)
 	}
-	// The route that wrote the summary is the one that last answered, the same
-	// choice the summarizer made; recording the deployment default here made the
-	// event name a model that never saw the span.
-	provider, model := r.Provider(), r.Model()
-	if answered, _, _, routeErr := r.answeredRoute(opened); routeErr == nil {
-		provider, model = answered.Provider, answered.Model
+	replayedTokens := tokenCount
+	if call.InputChars > 0 {
+		replayedTokens = int64(call.InputChars / charsPerToken)
+	}
+	checkpointTokens := estimateMessageTokens(llm.Message{Role: "user", Content: summary})
+	if checkpointTokens >= replayedTokens {
+		err := fmt.Errorf("summary is not smaller than the selected history (%d estimated tokens, selected %d)",
+			checkpointTokens, replayedTokens)
+		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
 	// An automatic compaction records the reading that admitted it; a manual one
 	// (turn is nil) has no threshold behind it and nothing to explain.
@@ -433,7 +409,11 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		InputChars:         call.InputChars,
 		InputTruncated:     call.InputTruncated,
 	}); err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
+	}
+	if budget != nil && budget.RetainTokens > 0 {
+		r.logf("session %s: compacted span %d..%d, window %d tokens (%s), retain target %d",
+			opened.ID(), span.Start, span.End, budget.ContextWindowTokens, budget.WindowSource, budget.RetainTokens)
 	}
 	// Measure the result with the same estimator the next request is measured with.
 	//
@@ -442,6 +422,18 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	// still refused for length. The two numbers go in the error so the claim can be
 	// checked instead of believed.
 	return true, r.compactionResultCheck(opened, budget)
+}
+
+// recordCompactionFailure closes the failed attempt without replacing its span.
+func (r *Runner) recordCompactionFailure(opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID, id string, err error) error {
+	r.logf("session %s: summarize span: %v", opened.ID(), err)
+	if recordErr := opened.FailCompaction(session.CompactionFailureInput{
+		CompactionID: id, Turn: turn, Budget: budget, SourceCommandID: sourceCommandID,
+		Error: err.Error(), RawResponse: summarizerRawResponseOf(err),
+	}); recordErr != nil {
+		err = fmt.Errorf("%v (failed to record compaction: %w)", err, recordErr)
+	}
+	return fmt.Errorf("%w: %v", ErrCompactionSummary, err)
 }
 
 // compactionResultCheck reports the session as unusable when the surface still
@@ -455,10 +447,10 @@ func (r *Runner) compactionResultCheck(opened *session.Session, budget *session.
 		return nil
 	}
 	surface, system, tools := r.requestFrameBreakdown(opened)
-	if remaining := surface + system + tools; remaining > budget.ContextWindowTokens {
+	if remaining := surface + system + tools; remaining >= budget.ContextWindowTokens {
 		return fmt.Errorf(
-			"compaction/ineffective: needs %d tokens (surface %d + system %d + tools %d), window %d (%s)",
-			remaining, surface, system, tools, budget.ContextWindowTokens, budget.WindowSource)
+			"%w: compaction/ineffective: needs %d input tokens (surface %d + system %d + tools %d), window %d (%s)",
+			ErrCompactionSummary, remaining, surface, system, tools, budget.ContextWindowTokens, budget.WindowSource)
 	}
 	return nil
 }
@@ -476,11 +468,7 @@ func summarizerRetainTokens(totalTokens, contextWindow, surfaceTokens, firstComp
 	if contextWindow <= 0 {
 		return 0
 	}
-	safety := int64(math.Floor(float64(contextWindow) * 0.08))
-	if safety < 1 {
-		safety = 1
-	}
-	computed := totalTokens - contextWindow + safety
+	computed := totalTokens - summaryPromptLimit(contextWindow)
 	if computed < 0 {
 		computed = 0
 	}
@@ -498,21 +486,13 @@ func summarizerRetainTokens(totalTokens, contextWindow, surfaceTokens, firstComp
 	return limit
 }
 
-// summarizerRetain is summarizerRetainTokens for one session: the current
-// pressure, the conversation it would send, and the first node a compaction may
-// replace.
-//
-// The fit is a *lower* bound on the tail in DSH, because its summarizer replays
-// the selected range and that range has to fit the window. dsh-go's summarizer
-// budgets its replay from the same window (summaryReplayChars), so the bound is
-// met there too -- by cutting the middle of a range that is still too large, which
-// the summary event records. What the tail still decides is how much recent
-// history survives: keeping more than the pressure share would retain more than the
-// window itself on a session far over it, and the result check would then report
-// `compaction/ineffective` -- a forced compaction that freed nothing usable. So
-// the forced paths take the smaller of the two budgets DSH defines: the
-// summarizer fit, and the pressure share.
+// summarizerRetain keeps enough recent history out of a forced summary to
+// account for the summarizer's window and the observed request pressure.
 func (r *Runner) summarizerRetain(opened *session.Session, budget *session.CompactionBudget) int64 {
+	window := budget.ContextWindowTokens
+	if _, route, _, err := r.answeredRoute(opened); err == nil && route.ContextWindow > 0 {
+		window = int64(route.ContextWindow)
+	}
 	pressure, _, _ := r.pressureTokens(opened)
 	first := int64(0)
 	for _, event := range opened.Surface() {
@@ -522,11 +502,7 @@ func (r *Runner) summarizerRetain(opened *session.Session, budget *session.Compa
 		first = eventTokens(event)
 		break
 	}
-	fit := summarizerRetainTokens(pressure, budget.ContextWindowTokens, r.surfaceTokens(opened), first)
-	if fit > budget.RetainTokens {
-		return budget.RetainTokens
-	}
-	return fit
+	return summarizerRetainTokens(pressure, window, r.surfaceTokens(opened), first)
 }
 
 // surfaceTokens is the size of the conversation part of the next request.
@@ -614,9 +590,7 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 	if budget == nil {
 		return false, fmt.Errorf("compaction needs a known context window; this session's model declares none")
 	}
-	// A manual compaction is a forced one: its tail is the smaller of the
-	// summarizer fit and the pressure share, the two budgets DSH defines for these
-	// paths (compaction-basic/src/index.ts: retainFromProjectedWindow).
+	// The forced path retains the tail needed to fit the summary request.
 	budget.RetainTokens = r.summarizerRetain(opened, budget)
 	return r.compactSurface(context.Background(), opened, budget, nil, sourceCommandID)
 }
@@ -648,7 +622,7 @@ func compactableNodes(opened *session.Session, budget *session.CompactionBudget)
 		}
 		nodes = append(nodes, event)
 	}
-	if len(nodes) < compactionMinMessages*2 {
+	if len(nodes) < 2 {
 		return nil
 	}
 	// Keep the tail: the newest messages are what the model is working on.
@@ -667,29 +641,24 @@ func compactableNodes(opened *session.Session, budget *session.CompactionBudget)
 		retainTokens = budget.RetainTokens
 	}
 	keepFrom := retainedFrom(candidates, opened.Events(), retainTokens, budget != nil)
-	if keepFrom > compactionMinMessages {
+	if keepFrom > 0 {
 		// Never split a tool-call from its result: DSH walks the cut back until the
 		// pairing balances (compaction-basic/src/region.ts:194-205). A cut in the
 		// middle of a pair hands the model an orphaned call or result, and the
 		// provider refuses the next request for it.
 		cuts := balancedCuts(opened.Events(), nodes)
-		for keepFrom > compactionMinMessages && !cuts[keepFrom] {
+		for keepFrom > 0 && !cuts[keepFrom] {
 			keepFrom--
 		}
 	}
-	if keepFrom <= compactionMinMessages {
+	if keepFrom == 0 {
 		return nil
 	}
 	return nodes[:keepFrom]
 }
 
-// retainedFrom returns how many candidates the replacement keeps, counting back
-// from the newest until the retained part no longer fits retainTokens.
-//
-// At least compactionMinMessages nodes are always kept, even when one of them alone
-// exceeds the budget. Compacting everything would leave the model with no recent
-// context and the next run would have nothing left to replace; an oversized single
-// message is a problem for that message (see oversizedSummary), not for the tail.
+// retainedFrom returns the first index retained after compaction. It keeps
+// enough recent nodes to meet the token target while leaving an older prefix.
 func retainedFrom(candidates []int64, events []session.Event, retainTokens int64, known bool) int {
 	if !known {
 		// No budget means a window this code cannot size. The old fraction keeps
@@ -706,16 +675,13 @@ func retainedFrom(candidates []int64, events []session.Event, retainTokens int64
 	}
 	used := int64(0)
 	keep := 0
-	for i := len(candidates) - 1; i >= 0; i-- {
-		cost := eventTokens(bySeq[candidates[i]])
-		if keep >= compactionMinMessages && used+cost > retainTokens {
+	minTail := min(compactionMinMessages, len(candidates)-1)
+	for i := len(candidates) - 1; i > 0; i-- {
+		used += eventTokens(bySeq[candidates[i]])
+		keep++
+		if keep >= minTail && used >= retainTokens {
 			break
 		}
-		used += cost
-		keep++
-	}
-	if keep > len(candidates) {
-		keep = len(candidates)
 	}
 	return len(candidates) - keep
 }
@@ -879,59 +845,33 @@ func (r *Runner) RequestFrameBreakdown(sess *session.Session) (surface, system, 
 	return surface, system, tools
 }
 
-// compactUnderPressure prunes first, re-measures, and compacts when the session
-// is still over the threshold.
-//
-// The order is DSH's: the model-free prune usually closes a small excess on its
-// own, and summarizing to reclaim text that could simply be trimmed would spend a
-// model call to lose more than it saved.
-//
-// A failed summary ends the turn. It used to be logged and forgotten, and the next
-// step asked the same broken route again: one session recorded 612 identical
-// failures, 145 MB of log, while the person watched a session that looked alive and
-// never progressed. A summarizer that cannot answer means the session cannot get
-// back under its window, so the honest outcome is a failed turn the surface can show,
-// not a silent retry loop. The error travels to turn/end, which is what the board and
-// the CLI already read.
+// compactUnderPressure prunes and, if pressure remains, attempts one summary.
+// A failed or insufficient compaction ends the turn with its cause.
 func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Session, turn *int64) error {
 	budget, pressure := r.shouldCompact(opened)
 	if !pressure {
 		return nil
 	}
 	if pruned, err := r.PruneSession(opened); err != nil {
-		r.logf("session %s: prune: %v", opened.ID(), err)
+		return fmt.Errorf("%w: prune tool results: %v", ErrCompactionSummary, err)
 	} else if pruned.Pruned > 0 {
 		r.logf("session %s: pruned %d tool results (-%d chars)", opened.ID(), pruned.Pruned, pruned.CharsRemoved)
 	}
 	if _, stillPressed := r.shouldCompact(opened); !stillPressed {
 		return nil
 	}
-	// One extra pass is allowed: a single summarizable span can be smaller than the
-	// excess, and refusing to continue would leave the session over its window.
-	for attempt := 0; attempt <= compactionRetries; attempt++ {
-		compacted, err := r.compactSurface(ctx, opened, budget, turn, "")
-		if err != nil {
-			// The turn ends here. A session over its window whose summarizer cannot
-			// answer has no way forward, and pretending otherwise is what produced the
-			// retry loop.
-			r.logf("session %s: compaction: %v", opened.ID(), err)
-			return err
-		}
-		if !compacted {
-			// Nothing worth summarizing: the route was never asked, so this is not a
-			// failure and the turn continues.
-			return nil
-		}
-		r.logf("session %s: compacted under pressure (pass %d)", opened.ID(), attempt+1)
-		if _, stillPressed := r.shouldCompact(opened); !stillPressed {
-			return nil
-		}
+	compacted, err := r.compactSurface(ctx, opened, budget, turn, "")
+	if err != nil {
+		return err
 	}
-	// Still over after every pass: the session cannot proceed, and saying so is the
-	// same decision as a failed summary.
-	err := fmt.Errorf("%w: still above threshold after %d compaction passes", ErrCompactionSummary, compactionRetries+1)
-	r.logf("session %s: %v", opened.ID(), err)
-	return err
+	if !compacted {
+		return fmt.Errorf("%w: no balanced history range can be compacted", ErrCompactionSummary)
+	}
+	if remaining, _, _ := r.pressureTokens(opened); remaining >= budget.ThresholdTokens {
+		return fmt.Errorf("%w: still above threshold after compaction (%d estimated tokens, threshold %d)",
+			ErrCompactionSummary, remaining, budget.ThresholdTokens)
+	}
+	return nil
 }
 
 // checkpointOnlyRefusal refuses a range that cannot close the excess because it

@@ -33,6 +33,16 @@ func runServerCommand(ctx context.Context, args []string, stdout io.Writer) erro
 		_, err := fmt.Fprint(stdout, pprof.Help(command, "")+connectionHelp)
 		return err
 	}
+	if args[0] == "--skill" {
+		if len(args) == 2 && wantsServerHelp(args[1]) {
+			_, err := fmt.Fprint(stdout, pprof.Help(command, "")+connectionHelp)
+			return err
+		}
+		if len(args) != 1 {
+			return fmt.Errorf("--skill does not take arguments. Run '%s --help' for usage", command)
+		}
+		return pprof.WriteSkill(stdout, pprof.SkillOptions{CommandPrefix: command})
+	}
 	request := pprof.Request{Action: args[0]}
 	if !slices.Contains(pprof.Actions(), request.Action) {
 		return fmt.Errorf("unknown pprof subcommand %q. Run '%s --help'", request.Action, command)

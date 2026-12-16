@@ -94,13 +94,15 @@ type Options struct {
 	Frontend server.Frontend
 	// Pprof is the diagnostics switch for a standalone server. An embedded
 	// host leaves this nil and serves diagnostics for its own process.
-	Pprof     pprof.Switch
-	Token     string
-	ProxyTo   string
-	Provider  string
-	Model     string
-	Reasoning string
-	Protocol  string
+	Pprof pprof.Switch
+	// PprofMemoryDeltaHandler provides interval captures for standalone diagnostics.
+	PprofMemoryDeltaHandler func(string) http.Handler
+	Token                   string
+	ProxyTo                 string
+	Provider                string
+	Model                   string
+	Reasoning               string
+	Protocol                string
 	// Models points at the cordis patch that describes every route llm-proxy
 	// serves. An empty value uses ~/.dsh/profiles/web/cordis.patch.yml.
 	Models     string
@@ -500,12 +502,13 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	})
 	serviceRef = service
 	srv, err := server.New(server.Config{
-		Addr:     opts.listenAddr(),
-		Service:  service,
-		Frontend: opts.Frontend,
-		ProxyTo:  opts.ProxyTo,
-		Token:    opts.Token,
-		Pprof:    opts.Pprof,
+		Addr:                    opts.listenAddr(),
+		Service:                 service,
+		Frontend:                opts.Frontend,
+		ProxyTo:                 opts.ProxyTo,
+		Token:                   opts.Token,
+		Pprof:                   opts.Pprof,
+		PprofMemoryDeltaHandler: opts.PprofMemoryDeltaHandler,
 		// Zero means the Harness image limit, so a host that never thinks about
 		// media still answers its own media route with the usual bound.
 		MaxFileBytes: opts.MaxFileBytes,

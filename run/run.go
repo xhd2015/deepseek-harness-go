@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	httppprof "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -61,6 +62,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	opts.Frontend = captured
 	if opts.Pprof == nil {
 		opts.Pprof = pprof.NewMemorySwitch(false)
+	}
+	if opts.PprofMemoryDeltaHandler == nil {
+		opts.PprofMemoryDeltaHandler = httppprof.Handler
 	}
 	return host.NewServer(opts)
 }
@@ -284,6 +288,7 @@ func Main(args []string) {
 			os.Exit(1)
 		}
 		opts.Pprof = pprof.NewMemorySwitch(pprofEnabled)
+		opts.PprofMemoryDeltaHandler = httppprof.Handler
 		serve(opts)
 	case "server":
 		if len(head) > 0 {

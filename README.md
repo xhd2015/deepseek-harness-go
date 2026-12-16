@@ -251,13 +251,15 @@ instance requires a token. Each launch starts with profiling disabled unless
 `dsh-go serve --pprof` is used. Runtime changes last until restart.
 
 ```sh
+dsh-go server pprof --skill
 dsh-go server pprof status --port 8300
 dsh-go server pprof enable --port 8300
-dsh-go server pprof heap --port 8300 --out heap.pb.gz
+dsh-go server pprof allocs --port 8300 --seconds 90 --out allocs-delta.pb.gz
+dsh-go server pprof heap --port 8300 --seconds 90 --out heap-delta.pb.gz
 dsh-go server pprof cpu --port 8300 --seconds 30 --out cpu.pb.gz
 dsh-go server pprof trace --port 8300 --seconds 1 --out trace.out
 dsh-go server pprof disable --port 8300
-go tool pprof -top heap.pb.gz
+go tool pprof -top -sample_index=alloc_space allocs-delta.pb.gz
 go tool trace trace.out
 ```
 

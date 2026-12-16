@@ -43,3 +43,22 @@ func TestServerPprofCommandsAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestServerPprofSkill(t *testing.T) {
+	var output strings.Builder
+	if err := runServerCommand(t.Context(), []string{"pprof", "--skill"}, &output); err != nil {
+		t.Fatal(err)
+	}
+	if out := output.String(); !strings.HasPrefix(out, "---\nname: server-pprof\n") ||
+		!strings.Contains(out, "dsh-go server pprof allocs --seconds 90") || strings.Contains(out, "__PPROF_CLI__") {
+		t.Fatal("expected the offline skill with the standalone command prefix")
+	}
+	output.Reset()
+	if err := runServerCommand(t.Context(), []string{"pprof", "--skill", "--help"}, &output); err != nil || !strings.Contains(output.String(), "--skill") {
+		t.Fatalf("skill help = %q, error %v", output.String(), err)
+	}
+	output.Reset()
+	if err := runServerCommand(t.Context(), []string{"pprof", "--skill", "--port", "1"}, &output); err == nil || output.Len() != 0 {
+		t.Fatalf("skill with connection options = %q, error %v", output.String(), err)
+	}
+}

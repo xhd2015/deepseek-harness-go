@@ -67,6 +67,8 @@ type Config struct {
 	Token string
 	// Pprof enables standalone diagnostic routes with the supplied switch.
 	Pprof pprof.Switch
+	// PprofMemoryDeltaHandler provides interval captures for heap and allocs.
+	PprofMemoryDeltaHandler func(string) http.Handler
 	// ListenRecordDir publishes <dir>/web-listen.json so an external client can
 	// find this process. Empty writes nothing.
 	ListenRecordDir string
@@ -122,7 +124,9 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, done: make(chan struct{})}
 	if cfg.Pprof != nil {
 		s.profiler = http.NewServeMux()
-		if err := pprof.Register(s.profiler, pprof.ServerConfig{Switch: cfg.Pprof, CommandLine: os.Args}); err != nil {
+		if err := pprof.Register(s.profiler, pprof.ServerConfig{
+			Switch: cfg.Pprof, CommandLine: os.Args, MemoryDeltaHandler: cfg.PprofMemoryDeltaHandler,
+		}); err != nil {
 			return nil, err
 		}
 	}

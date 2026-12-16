@@ -30,6 +30,7 @@ import (
 	"github.com/xhd2015/deepseek-harness-go/session"
 	"github.com/xhd2015/deepseek-harness-go/version"
 	"github.com/xhd2015/deepseek-harness-go/workspace"
+	"github.com/xhd2015/dot-pkgs/go-pkgs/server/pprof"
 )
 
 // Defaults for one host.
@@ -88,7 +89,10 @@ type Options struct {
 	AssetsDir string
 	// Frontend answers page requests. Nil serves the setup page; the CLI fills
 	// it from the embedded capture, a host from whatever it wants to show.
-	Frontend  server.Frontend
+	Frontend server.Frontend
+	// Pprof is the diagnostics switch for a standalone server. An embedded
+	// host leaves this nil and serves diagnostics for its own process.
+	Pprof     pprof.Switch
 	Token     string
 	ProxyTo   string
 	Provider  string
@@ -495,6 +499,7 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		Frontend: opts.Frontend,
 		ProxyTo:  opts.ProxyTo,
 		Token:    opts.Token,
+		Pprof:    opts.Pprof,
 		// Zero means the Harness image limit, so a host that never thinks about
 		// media still answers its own media route with the usual bound.
 		MaxFileBytes: opts.MaxFileBytes,

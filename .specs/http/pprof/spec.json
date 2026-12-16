@@ -1,0 +1,33 @@
+{
+  "title": "服务器性能诊断",
+  "summary": "从终端查询指定 dsh-go 实例的性能诊断状态、动态切换采样并下载 Go profile。",
+  "ui": {
+    "surfaces": [
+      "dsh-go server pprof"
+    ],
+    "constraints": [
+      "未指定端口时，命令使用独立 dsh-go 服务的默认端口。",
+      "指定端口时，命令只请求该端口。",
+      "下载中断时保留目标路径上已有的文件。"
+    ]
+  },
+  "backend": {
+    "apis": [
+      "GET /api/pprof",
+      "PUT /api/pprof"
+    ],
+    "constraints": [
+      "独立服务只接受本机的诊断请求，配置了访问令牌时要求 Bearer 身份验证。",
+      "关闭采样后，新的采样请求返回 404，正在进行的采样可以完成。",
+      "嵌入其它进程时，诊断由宿主服务提供。"
+    ]
+  },
+  "data": {
+    "constraints": [
+      "运行中设置的开关仅在本次启动期间有效。"
+    ]
+  },
+  "review": {
+    "status": "pending"
+  }
+}

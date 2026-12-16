@@ -16,12 +16,14 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/api"
 	"github.com/xhd2015/deepseek-harness-go/mux"
+	"github.com/xhd2015/dot-pkgs/go-pkgs/server/pprof"
 )
 
 // DefaultAddr is the loopback listen address used when none is given.
@@ -63,6 +65,8 @@ type Config struct {
 	ProxyTo string
 	// Token enables cookie and bearer authentication; empty disables it.
 	Token string
+	// Pprof enables standalone diagnostic routes with the supplied switch.
+	Pprof pprof.Switch
 	// ListenRecordDir publishes <dir>/web-listen.json so an external client can
 	// find this process. Empty writes nothing.
 	ListenRecordDir string
@@ -94,10 +98,11 @@ type Config struct {
 
 // Server owns the HTTP listener and the stream mux.
 type Server struct {
-	cfg     Config
-	handler http.Handler
-	proxy   *httputil.ReverseProxy
-	http    *http.Server
+	cfg      Config
+	handler  http.Handler
+	profiler *http.ServeMux
+	proxy    *httputil.ReverseProxy
+	http     *http.Server
 
 	addr string
 	// done is closed by Shutdown, which is how a graceful drain ends the serve
@@ -115,6 +120,12 @@ func New(cfg Config) (*Server, error) {
 		cfg.Addr = DefaultAddr
 	}
 	s := &Server{cfg: cfg, done: make(chan struct{})}
+	if cfg.Pprof != nil {
+		s.profiler = http.NewServeMux()
+		if err := pprof.Register(s.profiler, pprof.ServerConfig{Switch: cfg.Pprof, CommandLine: os.Args}); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.ProxyTo != "" {
 		target, err := url.Parse(cfg.ProxyTo)
 		if err != nil {
@@ -221,6 +232,11 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	paths := pprof.Paths{}
+	if paths.Matches(r.URL.Path) || paths.Matches(path.Clean(r.URL.Path)) {
+		s.servePprof(w, r)
+		return
+	}
 	// The stream endpoint accepts the token directly, so a WebSocket client
 	// without a cookie jar can connect; redirecting it would break the
 	// handshake instead.
@@ -320,20 +336,21 @@ func (s *Server) authorized(r *http.Request) bool {
 	if provided := r.URL.Query().Get(TokenQuery); provided != "" && s.matches(provided) {
 		return true
 	}
-	// Out-of-process clients carry the launch token as a bearer credential.
-	if header := r.Header.Get("Authorization"); header != "" {
-		const prefix = "Bearer "
-		if len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) {
-			if s.matches(strings.TrimSpace(header[len(prefix):])) {
-				return true
-			}
-		}
+	if s.hasBearerToken(r) {
+		return true
 	}
 	cookie, err := r.Cookie(CookieName)
 	if err != nil {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(cookieValue(s.cfg.Token))) == 1
+}
+
+func (s *Server) hasBearerToken(r *http.Request) bool {
+	header := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	return len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix) &&
+		s.matches(strings.TrimSpace(header[len(prefix):]))
 }
 
 func (s *Server) matches(provided string) bool {

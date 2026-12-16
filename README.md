@@ -219,6 +219,28 @@ The Anthropic Messages client retries invalid tool arguments under the active mo
 
 Compaction sends a complete conversation prefix within the summarizer's estimated context budget. An automatic trigger issues at most one summary request and reports failures on the turn. See [compaction behavior](docs/alignment-compaction.md).
 
+## Runtime profiling
+
+`dsh-go server pprof` contacts the standalone server on loopback port 8300 by
+default. Pass `--port` to select another instance and set `DSH_GO_TOKEN` if that
+instance requires a token. Each launch starts with profiling disabled unless
+`dsh-go serve --pprof` is used. Runtime changes last until restart.
+
+```sh
+dsh-go server pprof status --port 8300
+dsh-go server pprof enable --port 8300
+dsh-go server pprof heap --port 8300 --out heap.pb.gz
+dsh-go server pprof cpu --port 8300 --seconds 30 --out cpu.pb.gz
+dsh-go server pprof trace --port 8300 --seconds 1 --out trace.out
+dsh-go server pprof disable --port 8300
+go tool pprof -top heap.pb.gz
+go tool trace trace.out
+```
+
+The CPU profile can serve as Go PGO input with `go build -pgo=cpu.pb.gz`.
+See `dsh-go server pprof --help` for the other profiles. When dsh-go is embedded
+in Eluc, use `eluc server pprof` to profile the shared process.
+
 ## Development
 
 A running DeepSeek Harness web UI is the source of truth for the frontend and a

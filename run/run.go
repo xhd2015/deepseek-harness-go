@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/xhd2015/dot-pkgs/go-pkgs/server/pprof"
 	lessflags "github.com/xhd2015/less-flags"
 
 	"github.com/xhd2015/deepseek-harness-go/assets"
@@ -58,6 +59,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		return nil, nil, err
 	}
 	opts.Frontend = captured
+	if opts.Pprof == nil {
+		opts.Pprof = pprof.NewMemorySwitch(false)
+	}
 	return host.NewServer(opts)
 }
 
@@ -95,6 +99,7 @@ Options:
                            embedded copy
       --token TOKEN        require a token; open /?token=TOKEN once to set the
                            auth cookie (default: no authentication)
+      --pprof              start with runtime profiling enabled
       --proxy-to URL       forward non-API requests to a running web UI, for
                            development
       --provider NAME      model provider label (default deepseek)
@@ -140,6 +145,7 @@ Environment:
 
 Commands:
   serve                    run the web server (default)
+  server pprof             manage runtime profiling on a running server
   models sync              regenerate the model route patch from llm-proxy
   version                  print the version
 `
@@ -155,6 +161,7 @@ var valueFlags = map[string]bool{
 	"--provider": true, "--model": true, "--reasoning": true,
 	"--protocol": true, "--models": true, "--base-url": true,
 	"--tool-root": true, "--model-listing-dynamic": true,
+	"--harness-source": true, "--web-surface": true,
 }
 
 // splitCommand separates a subcommand and its own flags from the serve flags.
@@ -166,7 +173,7 @@ var valueFlags = map[string]bool{
 // ownParser names the subcommands that parse their own flags. `serve` is not
 // one of them: its flags are the serve flags, so splitting there would drop
 // `serve --port 8399` on the floor.
-var ownParser = map[string]bool{"models": true, "parity-side": true}
+var ownParser = map[string]bool{"models": true, "parity-side": true, "server": true}
 
 func splitCommand(args []string) (head []string, command string, tail []string) {
 	for index := 0; index < len(args); index++ {
@@ -209,7 +216,7 @@ func Main(args []string) {
 		return
 	}
 	var opts Options
-	var showVersion bool
+	var showVersion, pprofEnabled bool
 	remain, err := lessflags.Int("-p,--port", &opts.Port).
 		String("-H,--host", &opts.Host).
 		String("--home,--data-dir", &opts.DataDir).
@@ -219,6 +226,7 @@ func Main(args []string) {
 		String("--assets-dir", &opts.AssetsDir).
 		String("--token", &opts.Token).
 		String("--proxy-to", &opts.ProxyTo).
+		Bool("--pprof", &pprofEnabled).
 		String("--provider", &opts.Provider).
 		String("--model", &opts.Model).
 		String("--reasoning", &opts.Reasoning).
@@ -272,7 +280,20 @@ func Main(args []string) {
 			fmt.Fprintf(os.Stderr, "dsh-go: packed config: %v\n", err)
 			os.Exit(1)
 		}
+		opts.Pprof = pprof.NewMemorySwitch(pprofEnabled)
 		serve(opts)
+	case "server":
+		if len(head) > 0 {
+			fmt.Fprintln(os.Stderr, "dsh-go: place server options after 'server pprof <subcommand>'")
+			os.Exit(2)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runServerCommand(ctx, subArgs, os.Stdout)
+		stop()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dsh-go: %v\n", err)
+			os.Exit(1)
+		}
 	case "models":
 		runModels(subArgs, opts)
 	case "parity-side":

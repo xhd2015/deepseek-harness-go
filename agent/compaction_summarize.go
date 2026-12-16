@@ -161,19 +161,23 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	completion, err := client.Stream(callCtx, llm.Request{
-		Model:           route.Model,
-		ReasoningEffort: route.ReasoningEffort,
-		Messages:        messages,
-		// The request's own schema, so this call is a prefix of the last one and the
-		// provider's cache can answer most of it.
-		Tools:     r.lastRequestTools(opened),
-		MaxTokens: compactionSummaryMaxTokens,
-		SessionID: opened.ID(),
-		// Nobody's turn: the deployment may bill and rate-limit this call apart from
-		// the conversation it summarizes.
-		Purpose: llm.PurposeCompaction,
-	}, func(llm.Chunk) error { return nil })
+	// Every text and reasoning delta the provider sent, in order, up to the cap.
+	var seen []string
+	req := r.summaryRequest(opened, route, messages)
+	completion, err := client.Stream(callCtx, req, func(chunk llm.Chunk) error {
+		// Kept only so a failure can say what arrived. A summary stream that ends
+		// empty is the one case where "the provider sent nothing" and "this build
+		// dropped what it sent" look identical, and the difference decides who fixes
+		// it. Bounded, because this is a diagnostic and not a second copy of the
+		// conversation.
+		if len(seen) < compactionSummaryRawChunkChars {
+			seen = append(seen, chunk.Text)
+			if chunk.Reason != "" && len(seen) < compactionSummaryRawChunkChars {
+				seen = append(seen, "\x00reason:"+chunk.Reason)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		// Name the route in the failure. A summary is written by the route that
 		// last answered, which after a model switch is not the route that wrote
@@ -182,12 +186,23 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 		// part a reader acts on (`invalid_encrypted_content` says "this history
 		// cannot be sent to this model"), so it travels beside the message rather
 		// than inside it.
-		return SummaryCall{}, fmt.Errorf("summarizer call failed on %s/%s (%s): %w",
-			route.Provider, route.Model, failureCodeOf(err), err)
+		return SummaryCall{}, &summarizerFailure{
+			provider: route.Provider,
+			model:    route.Model,
+			code:     failureCodeOf(err),
+			raw:      summarizerRawResponse(seen, completion),
+			err:      err,
+		}
 	}
 	text := strings.TrimSpace(completion.Text)
 	if text == "" {
-		return SummaryCall{}, errors.New("the model returned an empty summary")
+		return SummaryCall{}, &summarizerFailure{
+			provider: route.Provider,
+			model:    route.Model,
+			code:     "EMPTY_SUMMARY",
+			raw:      summarizerRawResponse(seen, completion),
+			err:      errors.New("the model returned an empty summary"),
+		}
 	}
 	call := SummaryCall{
 		Text:      checkpointPreamble + "\n\n" + summaryOpenTag + "\n" + text + "\n" + summaryCloseTag,
@@ -422,4 +437,124 @@ func (r *Runner) SetSummarizer(fn func(ctx context.Context, opened *session.Sess
 	// its own summarizer must not have the runner's model call run behind it.
 	r.cfg.Compaction.SummarizeCall = nil
 	r.mu.Unlock()
+}
+
+// summaryRequest builds the one call that writes a checkpoint.
+//
+// ReasoningEffort is deliberately absent, and this is the place to keep it absent. The
+// conversation's effort is chosen for the work the person is doing; a summary is not
+// that work, it is a structured transcription of what already happened, with nothing to
+// reason about. Forwarding the session's `high` spent the summary's whole output budget
+// on reasoning, and one session recorded 612 consecutive EMPTY_RESPONSE failures on
+// llm-proxy-commandcode/deepseek-v4.1-flash-from-dsh while summarizing fine when routed
+// to llm-proxy-opencode.
+//
+// DSH's own summarizer leaves it unset too: compaction-basic builds its GenerateOptions
+// from provider, model, messages, toolHistory, tools, maxTokens, sessionId and purpose,
+// and `reasoningEffort` is optional there (packages/llm/llm/src/types.ts). Setting it
+// here would be a deviation, not a default.
+func (r *Runner) summaryRequest(opened *session.Session, route modelconfig.Route, messages []llm.Message) llm.Request {
+	return llm.Request{
+		Model: route.Model,
+		// No ReasoningEffort: see the doc comment above.
+		Messages: messages,
+		// The request's own schema, so this call is a prefix of the last one and the
+		// provider's cache can answer most of it.
+		Tools:     r.lastRequestTools(opened),
+		MaxTokens: compactionSummaryMaxTokens,
+		SessionID: opened.ID(),
+		// Nobody's turn: the deployment may bill and rate-limit this call apart from
+		// the conversation it summarizes.
+		Purpose: llm.PurposeCompaction,
+	}
+}
+
+// compactionSummaryRawChunkChars bounds what a failed summary keeps of the stream.
+//
+// It is a diagnostic, not a copy of the conversation: enough to tell an empty stream
+// from a truncated one or a refusal, and small enough that a log of failures stays
+// readable.
+const compactionSummaryRawChunkChars = 40
+
+// summarizerFailure is one failed summary attempt, with what the provider sent.
+//
+// The message is unchanged from what earlier builds recorded, so a reader that matched
+// on it still does; what is new is the evidence beside it. A bare `EMPTY_RESPONSE` code
+// cannot distinguish "the provider returned nothing" from "this build discarded what it
+// returned", and only the second is ours to fix.
+type summarizerFailure struct {
+	provider string
+	model    string
+	code     string
+	raw      string
+	err      error
+}
+
+func (f *summarizerFailure) Error() string {
+	return fmt.Sprintf("summarizer call failed on %s/%s (%s): %v",
+		f.provider, f.model, f.code, f.err)
+}
+
+func (f *summarizerFailure) Unwrap() error { return f.err }
+
+// rawResponse reports what the provider sent, for a caller that records failures.
+func (f *summarizerFailure) rawResponse() string { return f.raw }
+
+// summarizerRawResponse renders the stream a failed call received.
+//
+// An empty result is itself the answer -- the provider sent no content -- and it is
+// written as such rather than left blank, so a reader can tell it apart from a build
+// that did not capture anything.
+func summarizerRawResponse(seen []string, completion llm.Completion) string {
+	var parts []string
+	for _, text := range seen {
+		if text != "" {
+			parts = append(parts, text)
+		}
+	}
+	if len(parts) == 0 {
+		// What the accumulator ended up with: an empty text with no reasoning and no
+		// tool calls is a provider that closed the stream without content.
+		if completion.Text != "" {
+			parts = append(parts, completion.Text)
+		}
+		if completion.Reasoning != "" {
+			parts = append(parts, "reason:"+completion.Reasoning)
+		}
+	}
+	if len(parts) == 0 {
+		return "(provider sent no content)"
+	}
+	return truncateRawResponse(strings.Join(parts, ""))
+}
+
+// truncateRawResponse caps one diagnostic string.
+func truncateRawResponse(text string) string {
+	const limit = 2048
+	// Control characters would break the single line a log event keeps it on.
+	text = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, text)
+	if len(text) <= limit {
+		return text
+	}
+	return text[:limit] + "…(truncated)"
+}
+
+// summarizerRawResponseOf reads the captured stream off a failed attempt.
+//
+// Only a summarizer failure carries one; any other error has no stream to show, and
+// an empty string keeps the event free of a field that would say nothing.
+func summarizerRawResponseOf(err error) string {
+	var failure *summarizerFailure
+	if errors.As(err, &failure) && failure != nil {
+		return failure.rawResponse()
+	}
+	return ""
 }

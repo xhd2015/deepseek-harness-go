@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -383,6 +382,7 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 			Budget:          budget,
 			SourceCommandID: sourceCommandID,
 			Error:           err.Error(),
+			RawResponse:     summarizerRawResponseOf(err),
 		}); recordErr != nil {
 			r.logf("session %s: record failed compaction: %v", opened.ID(), recordErr)
 		}
@@ -917,16 +917,18 @@ func (r *Runner) RequestFrameBreakdown(sess *session.Session) (surface, system, 
 // The order is DSH's: the model-free prune usually closes a small excess on its
 // own, and summarizing to reclaim text that could simply be trimmed would spend a
 // model call to lose more than it saved.
-func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Session, turn *int64) {
-	// A summarizer that just failed is not asked again on the next step. The check
-	// comes before the pressure measurement so a suppressed session costs nothing:
-	// no prune, no summary call, and above all no pair of events per step.
-	if r.compactionDeferred(opened) {
-		return
-	}
+//
+// A failed summary ends the turn. It used to be logged and forgotten, and the next
+// step asked the same broken route again: one session recorded 612 identical
+// failures, 145 MB of log, while the person watched a session that looked alive and
+// never progressed. A summarizer that cannot answer means the session cannot get
+// back under its window, so the honest outcome is a failed turn the surface can show,
+// not a silent retry loop. The error travels to turn/end, which is what the board and
+// the CLI already read.
+func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Session, turn *int64) error {
 	budget, pressure := r.shouldCompact(opened)
 	if !pressure {
-		return
+		return nil
 	}
 	if pruned, err := r.PruneSession(opened); err != nil {
 		r.logf("session %s: prune: %v", opened.ID(), err)
@@ -934,32 +936,34 @@ func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Sessi
 		r.logf("session %s: pruned %d tool results (-%d chars)", opened.ID(), pruned.Pruned, pruned.CharsRemoved)
 	}
 	if _, stillPressed := r.shouldCompact(opened); !stillPressed {
-		return
+		return nil
 	}
 	// One extra pass is allowed: a single summarizable span can be smaller than the
 	// excess, and refusing to continue would leave the session over its window.
 	for attempt := 0; attempt <= compactionRetries; attempt++ {
 		compacted, err := r.compactSurface(ctx, opened, budget, turn, "")
 		if err != nil {
-			// Remembered, not just logged: the next step must not repeat a call the
-			// same route already refused.
-			r.noteCompactionFailure(opened, err)
+			// The turn ends here. A session over its window whose summarizer cannot
+			// answer has no way forward, and pretending otherwise is what produced the
+			// retry loop.
 			r.logf("session %s: compaction: %v", opened.ID(), err)
-			return
+			return err
 		}
 		if !compacted {
-			// Nothing worth summarizing and no failure either: the route never
-			// answered, so the suppression state is left as it was.
-			return
+			// Nothing worth summarizing: the route was never asked, so this is not a
+			// failure and the turn continues.
+			return nil
 		}
-		// The route works again, so the next step may try without waiting.
-		r.noteCompactionSuccess(opened)
 		r.logf("session %s: compacted under pressure (pass %d)", opened.ID(), attempt+1)
 		if _, stillPressed := r.shouldCompact(opened); !stillPressed {
-			return
+			return nil
 		}
 	}
-	r.logf("session %s: still above threshold after %d compaction passes", opened.ID(), compactionRetries+1)
+	// Still over after every pass: the session cannot proceed, and saying so is the
+	// same decision as a failed summary.
+	err := fmt.Errorf("%w: still above threshold after %d compaction passes", ErrCompactionSummary, compactionRetries+1)
+	r.logf("session %s: %v", opened.ID(), err)
+	return err
 }
 
 // checkpointOnlyRefusal refuses a range that cannot close the excess because it
@@ -1041,111 +1045,4 @@ func clampOutputToContext(maxTokens, promptTokens, contextWindow int64) int64 {
 		return available
 	}
 	return maxTokens
-}
-
-// A summarizer that fails once usually fails again.
-//
-// The pressure check runs per step, so an unreachable summarizer is retried every
-// step: one session recorded 366 attempts, 363 of them the same provider error, and
-// two log events per attempt. The retry bought nothing — the route was the same, the
-// error was the same — and it buried the log the reader needs.
-//
-// So a failure is remembered for a while, and the next attempts are skipped until the
-// window passes. The windows double per consecutive failure and stop growing, which
-// keeps a short outage cheap to recover from and a long one quiet.
-
-const (
-	// compactionBackoffFirst is how long one failure suppresses the next attempt. It
-	// is deliberately short: a provider hiccup should cost steps, not minutes of
-	// uncompacted growth.
-	compactionBackoffFirst = 5 * time.Second
-	// compactionBackoffMax caps the doubling, so a session over a broken route still
-	// tries occasionally instead of never again.
-	compactionBackoffMax = 5 * time.Minute
-)
-
-// compactionRetry is one session's suppression state.
-type compactionRetry struct {
-	// until is the instant the next attempt is allowed.
-	until time.Time
-	// consecutive counts failures since the last successful summary, and decides how
-	// far the window doubles.
-	consecutive int
-	// reason is the last failure, kept so a reader can say what is wrong without
-	// scanning the log for the newest compaction/end.
-	reason string
-}
-
-// compactionDeferred reports whether a failed attempt is still suppresing this session.
-//
-// It is checked before the pressure measurement so a suppressed session costs nothing
-// per step: no prune, no summary call, no event.
-func (r *Runner) compactionDeferred(opened *session.Session) bool {
-	if r == nil || opened == nil {
-		return false
-	}
-	r.mu.Lock()
-	retry := r.compactionBackoff[opened.ID()]
-	r.mu.Unlock()
-	return retry != nil && time.Now().Before(retry.until)
-}
-
-// noteCompactionFailure records one failed attempt and arms the suppression window.
-func (r *Runner) noteCompactionFailure(opened *session.Session, err error) {
-	if r == nil || opened == nil {
-		return
-	}
-	reason := ""
-	if err != nil {
-		reason = err.Error()
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	retry := r.compactionBackoff[opened.ID()]
-	if retry == nil {
-		retry = &compactionRetry{}
-		r.compactionBackoff[opened.ID()] = retry
-	}
-	retry.consecutive++
-	retry.reason = reason
-	wait := compactionBackoffFirst
-	for i := 1; i < retry.consecutive && wait < compactionBackoffMax; i++ {
-		wait *= 2
-	}
-	if wait > compactionBackoffMax {
-		wait = compactionBackoffMax
-	}
-	retry.until = time.Now().Add(wait)
-}
-
-// noteCompactionSuccess clears the suppression: the route works again.
-func (r *Runner) noteCompactionSuccess(opened *session.Session) {
-	if r == nil || opened == nil {
-		return
-	}
-	r.mu.Lock()
-	delete(r.compactionBackoff, opened.ID())
-	r.mu.Unlock()
-}
-
-// CompactionFailure reports the last summarizer failure for one session, and how long
-// the next attempt is deferred.
-//
-// A reader that only sees a pressure of 117% cannot tell a session that is about to be
-// compacted from one whose summarizer is broken and will never be. This is the answer
-// to that difference.
-func (r *Runner) CompactionFailure(sessionID string) (reason string, consecutive int, retryIn time.Duration) {
-	if r == nil {
-		return "", 0, 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	retry := r.compactionBackoff[sessionID]
-	if retry == nil {
-		return "", 0, 0
-	}
-	if wait := time.Until(retry.until); wait > 0 {
-		retryIn = wait
-	}
-	return retry.reason, retry.consecutive, retryIn
 }

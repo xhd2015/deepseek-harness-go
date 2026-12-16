@@ -320,6 +320,14 @@ type Failure struct {
 	// OffloadImages is how many of the oldest images the provider requires to be
 	// replaced before it will accept the request. Zero means it did not ask.
 	OffloadImages int `json:"offloadImages,omitempty"`
+	// RawResponse is what the provider actually sent, capped, when a caller asked to
+	// keep it. A code alone cannot tell "the provider returned nothing" from "it
+	// returned something this build discarded", and those two have different fixes:
+	// one is theirs, the other is ours.
+	//
+	// Empty for ordinary calls. Only a caller that must diagnose a failure opts in,
+	// because the body can be large and is not worth keeping per request.
+	RawResponse string `json:"-"`
 }
 
 // Error implements error.

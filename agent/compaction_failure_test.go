@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -345,33 +344,32 @@ func TestAnsweredRouteKeepsReadingLegacyLogs(t *testing.T) {
 	}
 }
 
-// One failing summarizer must not be called once per step.
+// A failed summary ends the turn instead of being retried on the next step.
 //
-// The pressure check runs per step, and a failure used to be logged and forgotten:
-// one real session recorded 366 attempts, 363 of them the same provider error, two
-// events each. The retry bought nothing and buried the log.
-func TestAFailedSummarizerIsNotRetriedOnTheNextStep(t *testing.T) {
+// The old behaviour logged the failure and returned, so the next step asked the same
+// route again: one session recorded 612 identical failures and 145 MB of log while the
+// person watched a session that looked alive and never progressed.
+func TestAFailedSummaryEndsTheTurn(t *testing.T) {
 	runner, opened := thresholdFixture(t, 500_000, 0)
 	calls := 0
 	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
 		calls++
-		return "", errors.New("provider error")
+		return "", &summarizerFailure{
+			provider: "llm-proxy-commandcode", model: "deepseek/deepseek-v4.1-flash-from-dsh",
+			code: "EMPTY_RESPONSE", raw: "(provider sent no content)",
+			err: errors.New("model returned no content"),
+		}
 	})
 	seedAnchoredPressure(t, runner, opened, 455_118)
 	turn := int64(1)
 
-	runner.compactUnderPressure(context.Background(), opened, &turn)
-	if calls != 1 {
-		t.Fatalf("summarizer calls = %d after one step, want 1", calls)
-	}
-	// The next steps happen while the window is still open.
-	for step := 0; step < 5; step++ {
-		runner.compactUnderPressure(context.Background(), opened, &turn)
+	err := runner.compactUnderPressure(context.Background(), opened, &turn)
+	if err == nil {
+		t.Fatal("a failed summary returned no error, so the turn would continue")
 	}
 	if calls != 1 {
-		t.Fatalf("summarizer calls = %d after six steps, want the suppression to hold at 1", calls)
+		t.Fatalf("summarizer calls = %d, want 1: the failure must end the turn, not retry it", calls)
 	}
-
 	var ends int
 	for _, event := range opened.Events() {
 		if event.Type == session.EventCompactionEnd {
@@ -379,82 +377,85 @@ func TestAFailedSummarizerIsNotRetriedOnTheNextStep(t *testing.T) {
 		}
 	}
 	if ends != 1 {
-		t.Fatalf("compaction/end = %d, want one: a suppressed step must not write a pair", ends)
+		t.Fatalf("compaction/end = %d, want one attempt recorded", ends)
 	}
 }
 
-// The failure is readable without scanning the log for the newest compaction/end.
-func TestCompactionFailureReportsWhatWentWrong(t *testing.T) {
+// The failure records what the provider actually sent, so the next diagnosis does not
+// have to guess between "they sent nothing" and "this build dropped it".
+func TestAFailedSummaryRecordsTheRawResponse(t *testing.T) {
 	runner, opened := thresholdFixture(t, 500_000, 0)
 	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
-		return "", errors.New("summarizer call failed on llm-proxy-codex/gpt-6.2-sol")
+		return "", &summarizerFailure{
+			provider: "llm-proxy-commandcode", model: "m",
+			code: "EMPTY_RESPONSE", raw: "(provider sent no content)",
+			err: errors.New("model returned no content"),
+		}
 	})
 	seedAnchoredPressure(t, runner, opened, 455_118)
 	turn := int64(1)
 
-	if reason, consecutive, retryIn := runner.CompactionFailure(opened.ID()); reason != "" || consecutive != 0 || retryIn != 0 {
-		t.Fatalf("a fresh session reported a failure: %q %d %v", reason, consecutive, retryIn)
+	if err := runner.compactUnderPressure(context.Background(), opened, &turn); err == nil {
+		t.Fatal("expected a failure")
 	}
-
-	runner.compactUnderPressure(context.Background(), opened, &turn)
-	reason, consecutive, retryIn := runner.CompactionFailure(opened.ID())
-	if reason == "" {
-		t.Fatal("the failure was not reported")
+	raw := ""
+	for _, event := range opened.Events() {
+		if event.Type != session.EventCompactionEnd {
+			continue
+		}
+		var payload struct {
+			RawResponse string `json:"rawResponse"`
+		}
+		if json.Unmarshal(event.Data, &payload) == nil {
+			raw = payload.RawResponse
+		}
 	}
-	if consecutive != 1 {
-		t.Fatalf("consecutive = %d, want 1", consecutive)
-	}
-	if retryIn <= 0 {
-		t.Fatalf("retryIn = %v, want a pending window", retryIn)
-	}
-}
-
-// A window that has passed lets the attempt through again, so an outage recovers.
-func TestTheSuppressionWindowExpires(t *testing.T) {
-	runner, opened := thresholdFixture(t, 500_000, 0)
-	calls := 0
-	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
-		calls++
-		return "", errors.New("provider error")
-	})
-	seedAnchoredPressure(t, runner, opened, 455_118)
-	turn := int64(1)
-
-	runner.compactUnderPressure(context.Background(), opened, &turn)
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-	// Rewind the window instead of sleeping: the door is time, and the test owns it.
-	runner.mu.Lock()
-	runner.compactionBackoff[opened.ID()].until = time.Now().Add(-time.Second)
-	runner.mu.Unlock()
-
-	runner.compactUnderPressure(context.Background(), opened, &turn)
-	if calls != 2 {
-		t.Fatalf("calls = %d after the window passed, want the retry to be allowed", calls)
+	if raw != "(provider sent no content)" {
+		t.Fatalf("rawResponse = %q, want the captured stream", raw)
 	}
 }
 
-// A successful compaction clears the suppression, so the doubling starts over.
-func TestASuccessfulCompactionClearsTheSuppression(t *testing.T) {
+// A successful compaction returns no error, so the turn continues.
+func TestASuccessfulSummaryKeepsTheTurnGoing(t *testing.T) {
 	runner, opened := thresholdFixture(t, 500_000, 0)
 	runner.SetSummarizer(func(context.Context, *session.Session, session.SeqRange) (string, error) {
 		return "a summary", nil
 	})
 	seedAnchoredPressure(t, runner, opened, 455_118)
-	// A failure first, so there is something to clear.
-	runner.noteCompactionFailure(opened, errors.New("provider error"))
-	if _, consecutive, _ := runner.CompactionFailure(opened.ID()); consecutive != 1 {
-		t.Fatalf("consecutive = %d, want 1 before the success", consecutive)
+	turn := int64(1)
+
+	if err := runner.compactUnderPressure(context.Background(), opened, &turn); err != nil {
+		t.Fatalf("a successful compaction returned %v", err)
+	}
+}
+
+// The summarizer must not inherit the conversation's reasoning effort.
+//
+// A summary is a structured transcription, not the work the person is doing, and the
+// reference implementation leaves the field unset. Forwarding `high` spent the whole
+// output budget on reasoning and returned empty content: 612 identical failures.
+func TestTheSummaryRequestDoesNotForwardReasoningEffort(t *testing.T) {
+	runner, opened := thresholdFixture(t, 500_000, 0)
+	route := modelconfig.Route{
+		Selection: modelconfig.Selection{
+			Provider:        "llm-proxy-commandcode",
+			Model:           "deepseek/deepseek-v4.1-flash-from-dsh",
+			ReasoningEffort: "high",
+		},
 	}
 
-	runner.mu.Lock()
-	runner.compactionBackoff[opened.ID()].until = time.Now().Add(-time.Second)
-	runner.mu.Unlock()
-	turn := int64(1)
-	runner.compactUnderPressure(context.Background(), opened, &turn)
-
-	if reason, consecutive, retryIn := runner.CompactionFailure(opened.ID()); reason != "" || consecutive != 0 || retryIn != 0 {
-		t.Fatalf("a successful compaction left state behind: %q %d %v", reason, consecutive, retryIn)
+	req := runner.summaryRequest(opened, route, nil)
+	if req.ReasoningEffort != "" {
+		t.Fatalf("ReasoningEffort = %q, want it unset", req.ReasoningEffort)
+	}
+	// The rest of the envelope still describes a compaction call on the same route.
+	if req.Model != route.Model {
+		t.Fatalf("Model = %q, want %q", req.Model, route.Model)
+	}
+	if req.Purpose != llm.PurposeCompaction {
+		t.Fatalf("Purpose = %q, want compaction", req.Purpose)
+	}
+	if req.MaxTokens != compactionSummaryMaxTokens {
+		t.Fatalf("MaxTokens = %d, want %d", req.MaxTokens, compactionSummaryMaxTokens)
 	}
 }

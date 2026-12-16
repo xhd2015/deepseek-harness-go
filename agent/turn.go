@@ -158,7 +158,14 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		// turn opens let a session cross the window in the middle of a turn and be
 		// refused there.
 		turnNumber := int64(turn)
-		r.compactUnderPressure(ctx, sess, &turnNumber)
+		if err := r.compactUnderPressure(ctx, sess, &turnNumber); err != nil {
+			// The session cannot get under its window, so this turn ends as an error
+			// rather than continuing to a request the provider would refuse. The
+			// compaction/end event already records why; this is what makes the surface
+			// show it instead of a session that merely looks stuck.
+			r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
+			return
+		}
 		if step > 1 {
 			// A model selected mid-turn takes effect here, at the boundary: swapping
 			// inside a request would cut the reasoning and tool-call semantics the

@@ -299,6 +299,12 @@ type CompactionFailureInput struct {
 	SourceCommandID string
 	// Error is why no summary was written, in the summarizer's own words.
 	Error string
+	// RawResponse is what the provider sent, when the caller captured it.
+	//
+	// A code alone cannot tell an empty provider stream from a build that dropped
+	// content, and the two have different owners. Recording it here keeps the answer
+	// in the same event a reader already opens for the failure.
+	RawResponse string
 }
 
 // FailCompaction records an attempt that produced no summary, and nothing else.
@@ -336,6 +342,9 @@ func (s *Session) FailCompaction(input CompactionFailureInput) error {
 		"compactionId": input.CompactionID,
 		"turn":         input.Turn,
 		"error":        input.Error,
+	}
+	if input.RawResponse != "" {
+		end["rawResponse"] = input.RawResponse
 	}
 	if input.SourceCommandID != "" {
 		end["sourceCommandId"] = input.SourceCommandID

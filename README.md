@@ -237,7 +237,7 @@ history. The SQLite index also caches the reduced model context and its replay c
 
 The index folds pending prompts and claims at the same durable cursor. Steer checks read the next-step queue count, and claims and queue displays read the current inbox state. The first inbox read can rebuild that state from earlier sessions' queue events.
 
-Request preflight reuses versioned prefix measurements from the same SQLite index. Appends resume from the latest valid checkpoint. Compaction, edits, or image offloads invalidate measurements from the first changed position. HTTP request encoding walks projected messages into a bounded stream with a 16 MiB buffer ceiling. Encoded bodies can exceed that ceiling. Responses replay keeps the output items and signatures used to reconstruct requests. Provider metadata such as usage and echoed tool schemas stays in the log. Embedded callers can configure the storage read budget via `host.Options`.
+Request preflight reuses versioned prefix measurements from the same SQLite index. Appends resume from the latest valid checkpoint. Checkpoints include the versions of external attachments in their prefix. The index records attachment references incrementally, and a request checks file versions before reusing a measurement. Compaction, edits, or image offloads invalidate measurements from the first changed position. HTTP request encoding walks projected messages into a bounded stream with a 16 MiB buffer ceiling. Encoded bodies can exceed that ceiling. Responses replay keeps the output items and signatures used to reconstruct requests. Provider metadata such as usage and echoed tool schemas stays in the log. Embedded callers can configure the storage read budget via `host.Options`.
 
 ## Runtime profiling
 

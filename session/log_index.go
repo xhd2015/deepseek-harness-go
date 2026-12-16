@@ -244,6 +244,10 @@ func (i *logIndex) Commit(_ string, batch logreader.LogBatch, checkpoint []byte,
 		if _, err := tx.Exec("UPDATE model_context_ready SET cursor=? WHERE version=1", checkpoint); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`UPDATE model_context_attachment_ready SET cursor=?
+			WHERE version=1 AND cursor=(SELECT value FROM checkpoint WHERE id=1)`, checkpoint); err != nil {
+			return err
+		}
 	}
 	if toolResultReady {
 		if _, err := tx.Exec(markToolResultsReady, checkpoint); err != nil {

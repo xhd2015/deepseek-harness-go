@@ -163,3 +163,64 @@ func TestModelContextRejectsStaleRequestCheckpoint(t *testing.T) {
 	}
 	read(open(), -1)
 }
+
+func TestModelContextAttachmentProjectionReusesReducedPayloads(t *testing.T) {
+	ctx := t.Context()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s, err := store.Create(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendEvent := func(kind, body string) Event {
+		t.Helper()
+		event, err := s.AppendSurface(kind, json.RawMessage(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	blocks := `[{"type":"image","attachment":{"attachmentId":"attached"}}]`
+	user := appendEvent(EventUserMessage, `{"content":`+blocks+`}`)
+	check := func(want string) {
+		t.Helper()
+		snap, err := s.OpenModelContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		var refs []string
+		if err := snap.WalkAttachments(ctx, func(order int64, id string) error {
+			refs = append(refs, fmt.Sprintf("%d/%s", order, id))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(refs, ","); got != want {
+			t.Fatalf("attachment positions = %q, want %q", got, want)
+		}
+	}
+	check(fmt.Sprintf("%d/attached", user.Seq))
+	tool := appendEvent(EventToolResult, `{"message":{"content":`+blocks+`}}`)
+	check(fmt.Sprintf("%d/attached", user.Seq))
+	// A preexisting model-context cache can rebuild attachment references
+	// even when the original event body is unreadable through the log index.
+	if _, err := s.index.db.Exec("DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready; UPDATE event SET length=0 WHERE seq=?", user.Seq); err != nil {
+		t.Fatal(err)
+	}
+	check(fmt.Sprintf("%d/attached", user.Seq))
+	if _, err := s.Append(EventMessageEdit, map[string]any{
+		"edits": []map[string]any{{"seq": user.Seq, "text": "edited"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(fmt.Sprintf("%d/attached", tool.Seq))
+	if _, err := s.AppendReplacing(EventUserMessage, []byte(`{"content":[{"type":"text","text":"compacted"}]}`),
+		SeqRange{Start: user.Seq, End: tool.Seq}); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+}

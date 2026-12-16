@@ -290,15 +290,7 @@ func (e *ToolExecutor) storeAttachment(data []byte) (string, error) {
 
 // loadAttachment reads one stored attachment from this executor's DSH home.
 func (e *ToolExecutor) loadAttachment(attachmentID string) ([]byte, error) {
-	home := e.dshHome
-	if home == "" {
-		userHome, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		home = filepath.Join(userHome, ".dsh-go")
-	}
-	return loadAttachment(home, attachmentID)
+	return loadAttachment(e.dshHome, attachmentID)
 }
 
 // LoadStoredAttachment reads one attachment from a DSH home. It is exported
@@ -308,21 +300,29 @@ func LoadStoredAttachment(home, attachmentID string) ([]byte, error) {
 }
 
 func loadAttachment(home, attachmentID string) ([]byte, error) {
+	path, err := attachmentPath(home, attachmentID)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+func attachmentPath(home, attachmentID string) (string, error) {
 	digest := strings.TrimPrefix(attachmentID, "sha256:")
 	if len(digest) != 64 {
-		return nil, fmt.Errorf("invalid attachment id")
+		return "", fmt.Errorf("invalid attachment id")
 	}
 	if _, err := hex.DecodeString(digest); err != nil {
-		return nil, fmt.Errorf("invalid attachment id")
+		return "", fmt.Errorf("invalid attachment id")
 	}
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		home = filepath.Join(userHome, ".dsh-go")
 	}
-	return os.ReadFile(filepath.Join(home, "attachments", "v1", "objects", digest[:2], digest))
+	return filepath.Join(home, "attachments", "v1", "objects", digest[:2], digest), nil
 }
 
 // imageConfig reads only the dimensions/type needed to answer attachment RPCs.

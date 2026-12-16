@@ -12,16 +12,17 @@ import (
 // modelRequestContext retains one stable view for preflight and every retry of
 // the same request. The actual messages are visited one at a time.
 type modelRequestContext struct {
-	runner        *Runner
-	snapshot      *session.ModelContextSnapshot
-	tools         json.RawMessage
-	system        string
-	wireSystem    string
-	instruction   string
-	span          session.SeqRange
-	tokens        int64
-	digest        string
-	openToolOrder int64
+	runner             *Runner
+	snapshot           *session.ModelContextSnapshot
+	tools              json.RawMessage
+	system             string
+	wireSystem         string
+	instruction        string
+	span               session.SeqRange
+	tokens             int64
+	digest             string
+	openToolOrder      int64
+	attachmentVersions map[string]requestAttachmentVersion
 }
 
 func (r *Runner) openRequestContext(ctx context.Context, sess *session.Session, prompt string, tools []llm.ToolDef, span session.SeqRange, instruction string) (*modelRequestContext, error) {
@@ -83,7 +84,13 @@ func (s *modelRequestContext) measure(ctx context.Context, anthropic bool, price
 func (s *modelRequestContext) close() { s.snapshot.Close() }
 
 func (s *modelRequestContext) source(ctx context.Context, visit func(llm.Message) error) error {
-	return s.walk(ctx, func(_ int64, message llm.Message) error { return visit(message) }, nil)
+	if err := s.validateRequestAttachments(ctx); err != nil {
+		return err
+	}
+	if err := s.walk(ctx, func(_ int64, message llm.Message) error { return visit(message) }, nil); err != nil {
+		return err
+	}
+	return s.validateRequestAttachments(ctx)
 }
 
 func (s *modelRequestContext) walk(ctx context.Context, visit func(int64, llm.Message) error, finalDigest *string) error {
@@ -122,8 +129,23 @@ func appendWireSystem(system *strings.Builder, message llm.Message) error {
 }
 
 func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder int64, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
+	load := s.runner.tools.loadAttachment
+	var changed *error
+	var untracked *bool
+	if len(s.attachmentVersions) != 0 {
+		load, changed, untracked = s.requestAttachmentReader()
+	}
 	walk := func(item session.ModelContextItem) error {
-		message, ok, external := s.contextMessage(item)
+		if changed != nil {
+			*changed, *untracked = nil, false
+		}
+		message, ok, external := s.contextMessage(item, load)
+		if changed != nil && external {
+			if *changed != nil {
+				return *changed
+			}
+			external = *untracked
+		}
 		if !ok {
 			return nil
 		}
@@ -143,8 +165,8 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 	return s.snapshot.WalkAfter(ctx, afterOrder, walk)
 }
 
-func (s *modelRequestContext) contextMessage(item session.ModelContextItem) (llm.Message, bool, bool) {
-	message, ok, external := s.runner.modelMessage(item.Event, item.Offloads)
+func (s *modelRequestContext) contextMessage(item session.ModelContextItem, load func(string) ([]byte, error)) (llm.Message, bool, bool) {
+	message, ok, external := s.runner.modelMessage(item.Event, item.Offloads, load)
 	if item.Edit != nil {
 		message.Content = *item.Edit
 		message.Blocks = nil

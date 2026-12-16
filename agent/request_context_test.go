@@ -197,29 +197,92 @@ func TestRequestContextMeasuresExternalAttachmentAgain(t *testing.T) {
 	user := appendUser([]transcriptBlock{{Type: "image", Attachment: &attachmentRef{
 		AttachmentID: id, MediaType: "image/png", Name: "image",
 	}}})
-	measure := func(wantResume int64) string {
+	tail := appendUser([]transcriptBlock{{Type: "text", Text: strings.Repeat("tail ", 2000)}})
+	open := func() *modelRequestContext {
 		t.Helper()
 		req, err := runner.openRequestContext(ctx, opened, "system", nil, session.SeqRange{}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer req.close()
+		t.Cleanup(req.close)
+		return req
+	}
+	measure := func(wantResume int64) *modelRequestContext {
+		t.Helper()
+		req := open()
 		seed := requestMeasurementVersion + historyPrefixSeed(&req.system, req.tools)
-		state, err := req.snapshot.RequestCheckpoint(ctx, seed, req.openToolOrder)
+		plan, err := req.planRequestAttachments(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := plan.checkpoint(ctx, req.snapshot, seed, req.openToolOrder)
 		if err != nil || state.Order != wantResume {
 			t.Fatalf("checkpoint = %+v, want order %d: %v", state, wantResume, err)
 		}
 		if err := req.measureRequest(ctx, false); err != nil {
 			t.Fatal(err)
 		}
-		return req.digest
+		full := open()
+		if err := full.measure(ctx, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if req.digest != full.digest || req.tokens != full.tokens {
+			t.Fatalf("cached digest/tokens %q/%d differ from full walk %q/%d", req.digest, req.tokens, full.digest, full.tokens)
+		}
+		full.close()
+		return req
 	}
 	missing := measure(-1)
+	measure(tail.Seq).close()
 	if err := os.WriteFile(path, image, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if present := measure(head.Seq); present == missing {
+	if err := missing.source(ctx, func(llm.Message) error { return nil }); err == nil {
+		t.Fatal("a prepared request streamed after its missing image was restored")
+	}
+	missing.close()
+	present := measure(head.Seq)
+	if present.digest == missing.digest {
 		t.Fatal("restoring the attachment did not change the digest")
+	}
+	present.close()
+	appendTail := appendUser([]transcriptBlock{{Type: "text", Text: "new tail"}})
+	measure(tail.Seq).close()
+	before := measure(appendTail.Seq)
+	if err := before.source(ctx, func(llm.Message) error { return nil }); err != nil {
+		t.Fatalf("streaming the stable checkpoint: %v", err)
+	}
+	// Replace the file with a different object of the same size and mtime.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := path + ".replacement"
+	if err := os.WriteFile(replacement, []byte(strings.Repeat("x", len(image))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.source(ctx, func(llm.Message) error { return nil }); err == nil {
+		t.Fatal("a prepared request streamed after its attachment was replaced")
+	}
+	before.close()
+	changed := measure(head.Seq)
+	if changed.digest == before.digest {
+		t.Fatal("same-length attachment replacement did not change the digest")
+	}
+	changed.close()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	measure(head.Seq).close()
+	measure(appendTail.Seq).close()
+	if err := os.WriteFile(path, image, 0600); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := opened.Append(session.EventImageOffload, map[string]any{
 		"targets": []map[string]any{{"seq": user.Seq, "imageIndexes": []int{0}}},
@@ -227,7 +290,9 @@ func TestRequestContextMeasuresExternalAttachmentAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	offloaded := measure(head.Seq)
-	if offloaded == missing {
+	if offloaded.digest == missing.digest || offloaded.digest == present.digest {
 		t.Fatal("offload placeholder did not reach the digest")
 	}
+	offloaded.close()
+	measure(appendTail.Seq).close()
 }

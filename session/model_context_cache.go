@@ -15,6 +15,12 @@ import (
 const modelContextSchema = `
 CREATE TABLE IF NOT EXISTS model_context_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS model_context_item (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_attachment (seq INTEGER PRIMARY KEY, ids TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_context_attachment_ready (version INTEGER PRIMARY KEY, cursor BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS drop_model_context_attachments AFTER DELETE ON model_context_item
+BEGIN
+	DELETE FROM model_context_attachment WHERE seq=old.seq;
+END;
 CREATE TABLE IF NOT EXISTS model_context_edit (seq INTEGER PRIMARY KEY, text TEXT NOT NULL, deleted INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS model_request_checkpoint (
 	context_order INTEGER PRIMARY KEY, seed TEXT NOT NULL, open_tool_order INTEGER NOT NULL,
@@ -29,7 +35,7 @@ CREATE TABLE IF NOT EXISTS model_context_offload (
 const modelContextReady = `SELECT EXISTS(SELECT 1 FROM model_context_ready r
 	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=1)`
 
-const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint;`
+const clearModelContext = `DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint; DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready;`
 
 func modelContextPayload(kind string) bool {
 	return SurfaceType(kind) || kind == EventCompactionSummary
@@ -108,8 +114,10 @@ func cacheModelContextEvent(tx *sql.Tx, event Event) error {
 				payload, _ = json.Marshal(body)
 			}
 		}
-		_, err := tx.Exec("INSERT INTO model_context_item(seq,data) VALUES(?,?)", event.Seq, payload)
-		return err
+		if _, err := tx.Exec("INSERT INTO model_context_item(seq,data) VALUES(?,?)", event.Seq, payload); err != nil {
+			return err
+		}
+		return cacheModelContextAttachments(tx, event.Seq, event.Type, payload)
 	}
 	return nil
 }
@@ -188,6 +196,9 @@ func (i *logIndex) ensureModelContext(ctx context.Context) error {
 		ON CONFLICT(version) DO UPDATE SET cursor=excluded.cursor`); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, markModelContextAttachmentsReady); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -219,6 +230,9 @@ func (s *Session) OpenModelContext(ctx context.Context) (*ModelContextSnapshot, 
 		return nil, err
 	}
 	if err := s.index.ensureModelContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.index.ensureModelContextAttachments(ctx); err != nil {
 		return nil, err
 	}
 	s.lastAccess = time.Now()

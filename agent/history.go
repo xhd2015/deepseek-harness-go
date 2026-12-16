@@ -87,7 +87,7 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 	err := sess.WalkModelContextEvents(ctx, span, func(event session.Event) error {
 		seen = true
 		before := len(messages)
-		if message, ok, _ := r.modelMessage(event, offloaded[event.Seq]); ok {
+		if message, ok, _ := r.modelMessage(event, offloaded[event.Seq], r.tools.loadAttachment); ok {
 			messages = append(messages, message)
 			sources = append(sources, event.Seq)
 		}
@@ -115,7 +115,7 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 
 // modelMessage builds the provider-neutral message and reports whether resolving
 // its content consulted an attachment outside the pinned event snapshot.
-func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (message llm.Message, ok, external bool) {
+func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool, load func(string) ([]byte, error)) (message llm.Message, ok, external bool) {
 	switch event.Type {
 	case session.EventCompactionSummary:
 		// The replacement text stands in for the span it shadowed. Without this
@@ -162,7 +162,7 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (mess
 		// history is rebuilt from these events for EVERY request, so a user
 		// row that dropped them would make the model blind to the screenshot on
 		// the very first turn -- not only after a second message arrives.
-		images, notes := splitOffloadedImages(r.userImages(stored.Content), offloaded)
+		images, notes := splitOffloadedImages(userImages(stored.Content, load), offloaded)
 		if len(notes) > 0 {
 			// The placeholder is part of the message, so the model learns why an
 			// image it was told about is not there any more.
@@ -203,7 +203,7 @@ func (r *Runner) modelMessage(event session.Event, offloaded map[int]bool) (mess
 		return llm.Message{
 			Role:       "tool",
 			Content:    assistantText(stored.Message.Content),
-			Images:     r.toolImages(stored.Message.Content),
+			Images:     toolImages(stored.Message.Content, load),
 			ToolCallID: callID,
 			IsError:    stored.Message.IsError,
 		}, true, hasImageAttachment(stored.Message.Content)
@@ -295,13 +295,17 @@ func applyMessageEdits(messages []llm.Message, sources []int64, events []session
 // failing the turn -- a pruned object must not make an entire conversation
 // unusable.
 func (r *Runner) userImages(blocks []transcriptBlock) []llm.Image {
+	return userImages(blocks, r.tools.loadAttachment)
+}
+
+func userImages(blocks []transcriptBlock, load func(string) ([]byte, error)) []llm.Image {
 	var images []llm.Image
 	for _, block := range blocks {
 		if block.Type != "image" {
 			continue
 		}
 		if block.Attachment != nil && block.Attachment.AttachmentID != "" {
-			data, err := r.tools.loadAttachment(block.Attachment.AttachmentID)
+			data, err := load(block.Attachment.AttachmentID)
 			if err != nil || len(data) == 0 {
 				continue
 			}
@@ -344,13 +348,13 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (r *Runner) toolImages(blocks []transcriptBlock) []llm.Image {
+func toolImages(blocks []transcriptBlock, load func(string) ([]byte, error)) []llm.Image {
 	var images []llm.Image
 	for _, block := range blocks {
 		if block.Type != "image" || block.Attachment == nil || block.Attachment.AttachmentID == "" {
 			continue
 		}
-		data, err := r.tools.loadAttachment(block.Attachment.AttachmentID)
+		data, err := load(block.Attachment.AttachmentID)
 		if err != nil || len(data) == 0 {
 			continue
 		}

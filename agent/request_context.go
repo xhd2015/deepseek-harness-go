@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 
@@ -24,6 +25,7 @@ type modelRequestContext struct {
 	digest             string
 	openToolOrder      int64
 	lastSignedOrder    int64
+	replayCheckpoint   *session.ModelRequestCheckpoint
 	prefixSeed         string
 	attachmentVersions map[string]requestAttachmentVersion
 }
@@ -105,13 +107,15 @@ func (s *modelRequestContext) source(ctx context.Context, visit func(llm.Message
 func (s *modelRequestContext) walk(ctx context.Context, visit func(int64, llm.Message) error, finalDigest *string) error {
 	digest := s.prefixSeed
 	digestUntil := s.lastSignedOrder
+	replay := s.replayCheckpoint
 	if finalDigest != nil {
 		digestUntil = math.MaxInt64
+		replay = nil
 	}
 	if err := visit(-1, llm.Message{Role: "system", Content: s.system}); err != nil {
 		return err
 	}
-	err := s.walkHistory(ctx, digest, -1, digestUntil, func(item session.ModelContextItem, message llm.Message, nextDigest string, _ bool) error {
+	err := s.walkHistory(ctx, digest, -1, digestUntil, replay, func(item session.ModelContextItem, message llm.Message, nextDigest string, _ bool) error {
 		digest = nextDigest
 		return visit(item.Event.Seq, message)
 	})
@@ -141,7 +145,7 @@ func appendWireSystem(system *strings.Builder, message llm.Message) error {
 	return nil
 }
 
-func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder, digestUntil int64, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
+func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, afterOrder, digestUntil int64, replay *session.ModelRequestCheckpoint, visit func(session.ModelContextItem, llm.Message, string, bool) error) error {
 	load := s.runner.tools.loadAttachment
 	var changed *error
 	var untracked *bool
@@ -165,8 +169,24 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 		if historyMessageBytes(message) > llm.RequestBufferLimit {
 			return session.ErrReadBudget
 		}
-		if message.Role == "assistant" && item.Order != s.openToolOrder &&
-			signedReasoning(message) && message.PrefixDigest != digest {
+		needsSignatureCheck := message.Role == "assistant" && item.Order != s.openToolOrder && signedReasoning(message)
+		if replay != nil {
+			if item.Order <= replay.Order {
+				if needsSignatureCheck {
+					switch item.SignedDecision {
+					case session.SignedReplayKeep:
+					case session.SignedReplayDrop:
+						message = withoutSignedReasoning(message)
+					default:
+						return fmt.Errorf("model request: missing signature decision at order %d", item.Order)
+					}
+				}
+				return visit(item, message, digest, external)
+			}
+			digest = replay.Digest
+			replay = nil
+		}
+		if needsSignatureCheck && message.PrefixDigest != digest {
 			message = withoutSignedReasoning(message)
 		}
 		if item.Order < digestUntil {

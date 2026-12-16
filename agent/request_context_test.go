@@ -146,13 +146,14 @@ func TestRequestContextIncrementalMeasurement(t *testing.T) {
 	check(head.Seq, true)
 	check(result.Seq, true)
 	tail := appendEvent(session.EventUserMessage, `{"content":[{"type":"text","text":"next"}]}`)
-	check(assistant.Seq, false)
+	// The closing tool round replaces the previous open-round decisions.
+	check(head.Seq, false)
 	check(tail.Seq, false)
 
 	appendEvent(session.EventMessageEdit, `{"edits":[{"seq":`+strconv.FormatInt(tail.Seq, 10)+`,"text":"changed"}]}`)
-	check(assistant.Seq, false)
+	check(head.Seq, false)
 	appendEvent(session.EventMessageEdit, `{"edits":[{"seq":`+strconv.FormatInt(tail.Seq, 10)+`,"deleted":true}]}`)
-	check(result.Seq, true)
+	check(head.Seq, true)
 
 	replacement, err := opened.AppendReplacing(session.EventUserMessage,
 		[]byte(`{"content":[{"type":"text","text":"compacted"}]}`), session.SeqRange{Start: head.Seq, End: result.Seq})
@@ -313,23 +314,39 @@ func TestRequestContextStreamValidatesSignaturesThroughTheLastReplay(t *testing.
 	const first = "prefix"
 	user := appendEvent(session.EventUserMessage, json.RawMessage(`{"content":[{"type":"text","text":"prefix"}]}`))
 	digest := chainPrefixDigest(historyPrefixSeed(&prompt, json.RawMessage("null")), prefixMessageOf(llm.Message{Role: "user", Content: first}))
-	signed := appendEvent(session.EventAssistantMessage, map[string]any{
-		"message": map[string]any{
-			"content": []map[string]string{{"type": "reasoning", "text": "sign this"}},
-			"source": map[string]any{"replayState": map[string]any{
-				"response": map[string]string{"prefixDigest": digest},
-				"blocks":   []map[string]string{{"type": "reasoning", "signature": "valid"}},
-			}},
-		},
-	})
+	appendSigned := func(prefixDigest string) session.Event {
+		t.Helper()
+		return appendEvent(session.EventAssistantMessage, map[string]any{
+			"message": map[string]any{
+				"content": []map[string]string{{"type": "reasoning", "text": "sign this"}},
+				"source": map[string]any{"replayState": map[string]any{
+					"response": map[string]string{"prefixDigest": prefixDigest},
+					"blocks":   []map[string]string{{"type": "reasoning", "signature": "valid"}},
+				}},
+			},
+		})
+	}
+	signed := appendSigned(digest)
 	tail := appendEvent(session.EventUserMessage, json.RawMessage(`{"content":[{"type":"text","text":"after signature"}]}`))
-	check := func(text string, span session.SeqRange, wantOrder int64, wantSigned bool) {
+	check := func(text string, span session.SeqRange, wantOrder, reusedOrder int64, wantSignatures int) string {
 		t.Helper()
 		frame, err := runner.openRequestContext(ctx, opened, text, nil, span, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer frame.close()
+		if span == (session.SeqRange{}) {
+			if err := frame.measureRequest(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reused := int64(-1)
+		if frame.replayCheckpoint != nil {
+			reused = frame.replayCheckpoint.Order
+		}
+		if reused != reusedOrder {
+			t.Fatalf("replayed through %d, want %d", reused, reusedOrder)
+		}
 		if frame.lastSignedOrder != wantOrder {
 			t.Fatalf("last signature order = %d, want %d", frame.lastSignedOrder, wantOrder)
 		}
@@ -351,23 +368,36 @@ func TestRequestContextStreamValidatesSignaturesThroughTheLastReplay(t *testing.
 		if !reflect.DeepEqual(streamed, full) {
 			t.Fatalf("streamed messages differ from the full prefix walk")
 		}
-		var hasSigned bool
+		count := 0
 		for _, message := range streamed {
-			hasSigned = hasSigned || signedReasoning(message)
+			if signedReasoning(message) {
+				count++
+			}
 		}
-		if hasSigned != wantSigned {
-			t.Fatalf("signed thinking = %t, want %t", hasSigned, wantSigned)
+		if count != wantSignatures {
+			t.Fatalf("stream replayed %d signatures, want %d", count, wantSignatures)
 		}
+		return fullDigest
 	}
-	check(prompt, session.SeqRange{}, signed.Seq, true)
-	check(prompt+" changed", session.SeqRange{}, signed.Seq, false)
-	check(prompt, session.SeqRange{Start: tail.Seq, End: tail.Seq}, -1, false)
+	check(prompt, session.SeqRange{}, signed.Seq, -1, 1)
+	fullDigest := check(prompt, session.SeqRange{}, signed.Seq, tail.Seq, 1)
+	next := appendSigned(fullDigest)
+	check(prompt, session.SeqRange{}, next.Seq, tail.Seq, 2)
+	check(prompt, session.SeqRange{}, next.Seq, next.Seq, 2)
+	check(prompt+" changed", session.SeqRange{}, next.Seq, -1, 0)
+	check(prompt+" changed", session.SeqRange{}, next.Seq, next.Seq, 0)
+	check(prompt, session.SeqRange{Start: tail.Seq, End: tail.Seq}, -1, -1, 0)
 	appendEvent(session.EventMessageEdit, map[string]any{
 		"edits": []map[string]any{{"seq": user.Seq, "text": "updated"}},
 	})
-	check(prompt, session.SeqRange{}, signed.Seq, false)
+	check(prompt, session.SeqRange{}, next.Seq, -1, 0)
+	if err := os.RemoveAll(filepath.Join(opened.Dir(), "sink")); err != nil {
+		t.Fatal(err)
+	}
+	check(prompt, session.SeqRange{}, next.Seq, -1, 0)
+	check(prompt, session.SeqRange{}, next.Seq, next.Seq, 0)
 	appendEvent(session.EventMessageEdit, map[string]any{
-		"edits": []map[string]any{{"seq": signed.Seq, "text": "replaced"}},
+		"edits": []map[string]any{{"seq": signed.Seq, "text": "replaced"}, {"seq": next.Seq, "deleted": true}},
 	})
-	check(prompt, session.SeqRange{}, -1, false)
+	check(prompt, session.SeqRange{}, -1, -1, 0)
 }

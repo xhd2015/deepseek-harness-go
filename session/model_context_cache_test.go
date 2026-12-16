@@ -138,7 +138,7 @@ func TestModelContextRejectsStaleRequestCheckpoint(t *testing.T) {
 	}
 	first := open()
 	checkpoint := ModelRequestCheckpoint{Order: message.Seq, OpenToolOrder: -1, Digest: "original", Tokens: 1}
-	if err := first.SaveRequestCheckpoints(ctx, "seed", checkpoint); err != nil {
+	if err := first.SaveRequestCheckpoints(ctx, "seed", emptyRequestCheckpoint(), []ModelRequestCheckpoint{checkpoint}, nil); err != nil {
 		t.Fatal(err)
 	}
 	warm := open()
@@ -158,7 +158,7 @@ func TestModelContextRejectsStaleRequestCheckpoint(t *testing.T) {
 	edited := open()
 	read(warm, message.Seq)
 	read(edited, -1)
-	if err := warm.SaveRequestCheckpoints(ctx, "seed", checkpoint); err != nil {
+	if err := warm.SaveRequestCheckpoints(ctx, "seed", emptyRequestCheckpoint(), []ModelRequestCheckpoint{checkpoint}, nil); err != nil {
 		t.Fatal(err)
 	}
 	read(open(), -1)
@@ -223,4 +223,76 @@ func TestModelContextAttachmentProjectionReusesReducedPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("")
+}
+
+func TestModelContextDoesNotMixSignedDecisionsAcrossCheckpointWriters(t *testing.T) {
+	ctx := t.Context()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	s, err := store.Create(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() *ModelContextSnapshot {
+		t.Helper()
+		view, err := s.OpenModelContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(view.Close)
+		return view
+	}
+	appendEvent := func(kind string, data json.RawMessage) Event {
+		t.Helper()
+		event, err := s.AppendSurface(kind, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	head := appendEvent(EventAssistantMessage, json.RawMessage(`{"message":{"source":{"replayState":{"blocks":[{"type":"reasoning","signature":"sig"}]}}}}`))
+	tail := appendEvent(EventUserMessage, json.RawMessage(`{"content":[{"type":"text","text":"tail"}]}`))
+	base := ModelRequestCheckpoint{Order: head.Seq, OpenToolOrder: -1, Digest: "a"}
+	if err := open().SaveRequestCheckpoints(ctx, "routeA", emptyRequestCheckpoint(), []ModelRequestCheckpoint{base}, []int64{head.Seq}); err != nil {
+		t.Fatal(err)
+	}
+	stale := open()
+
+	other := base
+	other.Digest = "b"
+	if err := open().SaveRequestCheckpoints(ctx, "routeB", emptyRequestCheckpoint(), []ModelRequestCheckpoint{other}, nil); err != nil {
+		t.Fatal(err)
+	}
+	end := ModelRequestCheckpoint{Order: tail.Seq, OpenToolOrder: -1, Digest: "a-tail"}
+	if err := stale.SaveRequestCheckpoints(ctx, "routeA", base, []ModelRequestCheckpoint{end}, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(view *ModelContextSnapshot, seed string, wantOrder int64, wantDecision SignedReplayDecision) {
+		t.Helper()
+		latest, err := view.RequestCheckpoint(ctx, seed, -1)
+		if err != nil || latest.Order != wantOrder {
+			t.Fatalf("checkpoint = %+v, want order %d: %v", latest, wantOrder, err)
+		}
+		err = view.Walk(ctx, SeqRange{}, func(item ModelContextItem) error {
+			if item.Order == head.Seq && item.SignedDecision != wantDecision {
+				t.Fatalf("signed replay decision = %v, want %v", item.SignedDecision, wantDecision)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(stale, "routeA", head.Seq, SignedReplayKeep)
+	current := open()
+	check(current, "routeA", -1, SignedReplayDrop)
+	check(current, "routeB", head.Seq, SignedReplayDrop)
+
+	if _, err := s.index.db.Exec("DELETE FROM model_request_signed_decision"); err != nil {
+		t.Fatal(err)
+	}
+	check(open(), "routeB", -1, SignedReplayUnknown)
 }

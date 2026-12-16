@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS model_request_checkpoint (
 	digest TEXT NOT NULL, tokens INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS model_request_checkpoint_seed ON model_request_checkpoint(seed,context_order);
+CREATE TABLE IF NOT EXISTS model_request_signed_decision (
+	context_order INTEGER PRIMARY KEY, decision INTEGER NOT NULL CHECK(decision IN (1,2))
+);
 CREATE TABLE IF NOT EXISTS model_context_offload (
 	seq INTEGER NOT NULL, image_index INTEGER NOT NULL, PRIMARY KEY(seq,image_index)
 );
@@ -42,7 +45,7 @@ CREATE TABLE IF NOT EXISTS model_context_offload (
 const modelContextReady = `SELECT EXISTS(SELECT 1 FROM model_context_ready r
 	JOIN checkpoint c ON c.id=1 AND c.value=r.cursor WHERE r.version=?)`
 
-const clearModelContext = `DELETE FROM model_context_ready; DELETE FROM model_context_signed_replay; DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint; DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready;`
+const clearModelContext = `DELETE FROM model_context_ready; DELETE FROM model_context_signed_replay; DELETE FROM model_context_item; DELETE FROM model_context_edit; DELETE FROM model_context_offload; DELETE FROM model_request_checkpoint; DELETE FROM model_request_signed_decision; DELETE FROM model_context_attachment; DELETE FROM model_context_attachment_ready;`
 
 func modelContextPayload(kind string) bool {
 	return SurfaceType(kind) || kind == EventCompactionSummary
@@ -237,10 +240,12 @@ type ModelContextSnapshot struct {
 
 // ModelContextItem is one projected event and its current message overrides.
 type ModelContextItem struct {
-	Event    Event
-	Order    int64
-	Edit     *string
-	Offloads map[int]bool
+	Event           Event
+	Order           int64
+	Edit            *string
+	Offloads        map[int]bool
+	SignedCandidate bool
+	SignedDecision  SignedReplayDecision
 }
 
 // OpenModelContext catches the index up to the committed log and pins the
@@ -321,7 +326,9 @@ func (s *ModelContextSnapshot) WalkSummaries(ctx context.Context, visit func(Mod
 
 func (s *ModelContextSnapshot) walk(ctx context.Context, from string, args []any, visit func(ModelContextItem) error) error {
 	query := `SELECT e.seq,e.type,e.context_order,m.data,edit.text,
-		COALESCE((SELECT group_concat(image_index) FROM model_context_offload WHERE seq=m.seq),'')` + from
+		COALESCE((SELECT group_concat(image_index) FROM model_context_offload WHERE seq=m.seq),''),
+		EXISTS(SELECT 1 FROM model_context_signed_replay r WHERE r.seq=m.seq),
+		COALESCE((SELECT decision FROM model_request_signed_decision d WHERE d.context_order=e.context_order),0)` + from
 	rows, err := s.tx.QueryContext(ctx, query+" ORDER BY e.context_order", args...)
 	if err != nil {
 		return err
@@ -331,7 +338,7 @@ func (s *ModelContextSnapshot) walk(ctx context.Context, from string, args []any
 		var item ModelContextItem
 		var edit sql.NullString
 		var offloads string
-		if err := rows.Scan(&item.Event.Seq, &item.Event.Type, &item.Order, &item.Event.Data, &edit, &offloads); err != nil {
+		if err := rows.Scan(&item.Event.Seq, &item.Event.Type, &item.Order, &item.Event.Data, &edit, &offloads, &item.SignedCandidate, &item.SignedDecision); err != nil {
 			return err
 		}
 		if edit.Valid {

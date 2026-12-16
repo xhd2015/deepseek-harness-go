@@ -16,8 +16,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/xhd2015/agent-pro v0.0.305 h1:seLZ4dUPnjiYaYGqltCodck9UUdu1gBtVeYezJQUPS8=
 github.com/xhd2015/agent-pro v0.0.305/go.mod h1:2iUgmeT6AyXO1pEKFLe75d4W4G6Dz4lOdL/2B8bvUFc=
-github.com/xhd2015/dot-pkgs/go-pkgs v0.0.260 h1:6RbpBR9+zs3mz1Mq56KGJmxjVu0DNUvLwWlP9Pgfl90=
-github.com/xhd2015/dot-pkgs/go-pkgs v0.0.260/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
+github.com/xhd2015/dot-pkgs/go-pkgs v0.0.266 h1:8WZgwnsWckOcexQDy2mZCiyREr3A9uurok/KnYv+y7g=
+github.com/xhd2015/dot-pkgs/go-pkgs v0.0.266/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
 github.com/xhd2015/less-flags v1.0.6 h1:AhOBXezoNPpvjT+CtKCpWDDwjY+2LxY4DwBNR5xXDs8=
 github.com/xhd2015/less-flags v1.0.6/go.mod h1:HGGM7JrrfZm/RvmxBQT96jF916m9UQE8vELpejQaoIo=
 golang.org/x/exp v0.0.0-20230315142452-642cacee5cc0 h1:pVgRXcIictcr+lBQIFeiwuwtDIs4eL21OuM9nyAADmo=

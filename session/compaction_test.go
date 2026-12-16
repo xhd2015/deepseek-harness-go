@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -124,17 +125,18 @@ func TestCompactionSummaryRecordsThePressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer opened.Close()
-	if _, err := opened.Append(EventUserMessage, map[string]any{
+	event, err := opened.AppendSurface(EventUserMessage, map[string]any{
 		"role": "user", "id": "m1",
 		"content": []any{map[string]any{"type": "text", "text": "hi"}},
 		"source":  map[string]any{"kind": "user"},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := opened.Compact(CompactionInput{
 		CompactionID: "c1",
 		Summary:      "sum",
-		Range:        SeqRange{Start: 1, End: 1},
+		Range:        SeqRange{Start: event.Seq, End: event.Seq},
 		Pressure:     &CompactionPressure{Tokens: 491_828, Source: "usage", AnchorSeq: 7},
 		Provider:     "p", Model: "m",
 	}); err != nil {
@@ -234,12 +236,13 @@ func TestCompactRefusesAnAlreadyShadowedRange(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already shadowed") {
 		t.Fatalf("error = %v, want a shadowed-range refusal", err)
 	}
-	// A range that merely contains a pruned node is ordinary: the replacement
-	// stands for the nodes still on the surface.
+	// The checkpoint occupies the first slot even though its log seq is newer
+	// than the retained messages that follow it.
+	checkpoint := opened.Surface()[0]
 	if err := opened.Compact(CompactionInput{
-		CompactionID: "c3", Summary: "third", Range: SeqRange{Start: 1, End: 4},
+		CompactionID: "c3", Summary: "third", Range: SeqRange{Start: checkpoint.Seq, End: 4},
 	}); err != nil {
-		t.Fatalf("compact over a pruned range: %v", err)
+		t.Fatalf("compact the checkpoint and subsequent messages: %v", err)
 	}
 }
 
@@ -261,6 +264,7 @@ func TestCompactOverAPrunedRange(t *testing.T) {
 	if err := opened.CompactPrune(SeqRange{Start: 1, End: 1}, []int64{1}, 42, "(pruned)"); err != nil {
 		t.Fatal(err)
 	}
+	want := []int64{0, opened.Surface()[1].Seq, 2, 3}
 	if err := opened.Compact(CompactionInput{
 		CompactionID: "c1", Summary: "sum", Range: SeqRange{Start: 0, End: 3},
 	}); err != nil {
@@ -276,10 +280,8 @@ func TestCompactOverAPrunedRange(t *testing.T) {
 		if err := json.Unmarshal(event.Data, &stored); err != nil {
 			t.Fatal(err)
 		}
-		for _, seq := range stored.ShadowedSeqs {
-			if seq == 1 {
-				t.Fatalf("shadowed seqs include the pruned node 1: %v", stored.ShadowedSeqs)
-			}
+		if !slices.Equal(stored.ShadowedSeqs, want) {
+			t.Fatalf("shadowed seqs = %v, want %v", stored.ShadowedSeqs, want)
 		}
 		return
 	}

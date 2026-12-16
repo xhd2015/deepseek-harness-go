@@ -3,7 +3,7 @@ package session
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -48,10 +48,25 @@ type CompactionBudget struct {
 	WindowSource string `json:"windowSource,omitempty"`
 }
 
-// SeqRange is a span of surface positions, inclusive.
+// SeqRange names the first and last nodes of an inclusive span in surface order.
 type SeqRange struct {
 	Start int64 `json:"start"`
 	End   int64 `json:"end"`
+}
+
+// SurfaceNodes returns the nodes between the endpoints in current surface order.
+// A missing endpoint or an inverted span returns nil.
+func (span SeqRange) SurfaceNodes(surface []Event) []Event {
+	start := -1
+	for i, event := range surface {
+		if event.Seq == span.Start {
+			start = i
+		}
+		if start >= 0 && event.Seq == span.End {
+			return surface[start : i+1]
+		}
+	}
+	return nil
 }
 
 // CompactionInput is one compaction request.
@@ -131,49 +146,19 @@ func (s *Session) Compact(input CompactionInput) error {
 	if input.CompactionID == "" {
 		return fmt.Errorf("compaction id is required")
 	}
-	if input.Range.End < input.Range.Start {
-		return fmt.Errorf("compaction range end is before its start")
-	}
 	if strings.TrimSpace(input.Summary) == "" {
 		return fmt.Errorf("compaction summary is empty")
 	}
-	// The replacement stands for the surface nodes in its range, not for every
-	// numeric seq: an earlier prune already shadowed some of them, and those keep
-	// their own replacement. Filling the range blindly would list a shadowed seq
-	// here and trip the guard below on a session that was merely pruned before.
-	compacted := FoldCompaction(s.Events()).CompactedSeqs
-	seqs := input.ShadowedSeqs
-	if len(seqs) == 0 {
-		bySeq := map[int64]Event{}
-		for _, event := range s.Events() {
-			bySeq[event.Seq] = event
-		}
-		for seq := input.Range.Start; seq <= input.Range.End; seq++ {
-			if compacted[seq] {
-				continue
-			}
-			// The replacement stands for surface nodes only; a bare span also
-			// contains step/start, request/header and tool calls, which DSH never
-			// lists in a replacement (compaction-basic/src/region.ts).
-			if event, ok := bySeq[seq]; !ok || !SurfaceType(event.Type) {
-				continue
-			}
-			seqs = append(seqs, seq)
-		}
-	} else {
-		sorted := make([]int64, len(seqs))
-		copy(sorted, seqs)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-		seqs = sorted
+	selected := input.Range.SurfaceNodes(s.Surface())
+	if len(selected) == 0 {
+		return fmt.Errorf("compaction range is missing from the surface or already shadowed")
 	}
-
-	// The range was chosen from a surface that has to still be the one written
-	// here: a span another compaction already shadowed would be replaced twice, and
-	// a reader would lose the node the first one kept.
-	for _, seq := range seqs {
-		if compacted[seq] {
-			return fmt.Errorf("compaction range already shadowed at seq %d", seq)
-		}
+	seqs := make([]int64, len(selected))
+	for i, event := range selected {
+		seqs[i] = event.Seq
+	}
+	if len(input.ShadowedSeqs) > 0 && !slices.Equal(input.ShadowedSeqs, seqs) {
+		return fmt.Errorf("compaction range changed on the surface before its summary could be recorded")
 	}
 	start := map[string]any{
 		"compactionId": input.CompactionID,

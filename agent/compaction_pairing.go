@@ -20,49 +20,39 @@ import (
 func balancedCuts(events []session.Event, surface []session.Event) []bool {
 	cuts := make([]bool, len(surface)+1)
 	cuts[0] = true
-	position := make(map[int64]int, len(surface))
-	for index, event := range surface {
-		position[event.Seq] = index
-	}
-	leftover := map[[2]int64]int{}
-	inProgress := 0
-	last := -1
+	type stepKey = [2]int64
+	ended := make(map[stepKey]bool)
 	for _, event := range events {
 		if event.Type == session.EventStepEnd {
-			key := [2]int64{eventTurn(event), eventStep(event)}
-			if closed := leftover[key]; closed > 0 {
-				inProgress -= closed
-				leftover[key] = 0
-				if last >= 0 {
-					cuts[last+1] = inProgress == 0
-				}
-			}
-			continue
+			ended[stepKey{eventTurn(event), eventStep(event)}] = true
 		}
-		index, ok := position[event.Seq]
-		if !ok {
-			continue
+	}
+	lastNode := make(map[stepKey]int)
+	for i, event := range surface {
+		if event.Type == session.EventAssistantMessage || event.Type == session.EventToolResult {
+			lastNode[stepKey{eventTurn(event), eventStep(event)}] = i
 		}
+	}
+	leftover := map[stepKey]int{}
+	inProgress := 0
+	for i, event := range surface {
 		switch event.Type {
-		case session.EventAssistantMessage:
-			if calls := assistantToolCalls(event); calls > 0 {
-				key := [2]int64{eventTurn(event), eventStep(event)}
+		case session.EventAssistantMessage, session.EventToolResult:
+			key := stepKey{eventTurn(event), eventStep(event)}
+			if event.Type == session.EventAssistantMessage {
+				calls := assistantToolCalls(event)
 				leftover[key] += calls
 				inProgress += calls
-			}
-		case session.EventToolResult:
-			// Only a result that answers an outstanding call closes it. DSH's
-			// counter decrements unconditionally, which a log whose call rows are
-			// absent (a hand-built or legacy surface) would drive negative and leave
-			// every cut unbalanced -- compaction could never select a range again.
-			key := [2]int64{eventTurn(event), eventStep(event)}
-			if leftover[key] > 0 {
+			} else if leftover[key] > 0 {
 				leftover[key]--
 				inProgress--
 			}
+			if ended[key] && lastNode[key] == i {
+				inProgress -= leftover[key]
+				delete(leftover, key)
+			}
 		}
-		cuts[index+1] = inProgress == 0
-		last = index
+		cuts[i+1] = inProgress == 0
 	}
 	return cuts
 }

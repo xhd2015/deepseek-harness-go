@@ -73,6 +73,21 @@ func TestBalancedCutsClosesEndedSteps(t *testing.T) {
 	}
 }
 
+func TestBalancedCutsUseReplacementPosition(t *testing.T) {
+	call := toolCallMessage(t, 0, 1, 1, 1)
+	original := toolResultEvent(t, 1, 1, 1)
+	ended := session.Event{Seq: 2, Type: session.EventStepEnd, Data: []byte(`{"turn":1,"step":1}`)}
+	next := session.Event{Seq: 3, Type: session.EventUserMessage}
+	replacement := toolResultEvent(t, 4, 1, 1)
+	cuts := balancedCuts(
+		[]session.Event{call, original, ended, next, replacement},
+		[]session.Event{call, replacement, next},
+	)
+	if cuts[1] || !cuts[2] || !cuts[3] {
+		t.Fatalf("cuts = %v, want unbalanced only between the call and its result", cuts)
+	}
+}
+
 // TestBalancedCutsIgnoresAnOrphanResult keeps a log whose call rows are absent
 // from freezing every cut: a result with no outstanding call leaves the balance
 // where it was instead of driving it negative.

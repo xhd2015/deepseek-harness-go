@@ -347,9 +347,8 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 // conservative: compacting too little costs one more later compaction, while
 // compacting too much removes the context the model was still using.
 func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
-	events := opened.Events()
-	candidates := compactableRange(opened, budget)
-	if candidates == nil {
+	selected := compactableNodes(opened, budget)
+	if len(selected) == 0 {
 		// Nothing worth replacing — but "nothing to replace" and "still too big" can
 		// both be true, and that combination is exactly a compaction that reports
 		// success while the next prompt is refused. The check runs either way.
@@ -361,14 +360,15 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	// index.ts: "selected range is only a prior checkpoint").
 	if budget != nil {
 		pressure, _, _ := r.pressureTokens(opened)
-		if err := checkpointOnlyRefusal(events, *candidates, budget, pressure); err != nil {
+		if err := checkpointOnlyRefusal(selected, budget, pressure); err != nil {
 			return false, err
 		}
 	}
 	// The fold's identity exists before the model is asked, so a failed attempt
 	// and a successful one describe the same span, route and command.
+	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
 	id := "compaction-" + session.NewID()
-	summary, call, err := r.summarizeForCompaction(ctx, opened, *candidates)
+	summary, call, err := r.summarizeForCompaction(ctx, opened, span)
 	if err != nil {
 		// A summarizer failure is not a compaction. DSH records the attempt and
 		// closes it with an error, leaving every message in place
@@ -390,13 +390,12 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 	}
 	if budget != nil && budget.RetainTokens > 0 {
 		r.logf("session %s: compacted span %d..%d, window %d tokens (%s), retained %d",
-			opened.ID(), candidates.Start, candidates.End, budget.ContextWindowTokens, budget.WindowSource, budget.RetainTokens)
+			opened.ID(), span.Start, span.End, budget.ContextWindowTokens, budget.WindowSource, budget.RetainTokens)
 	}
 	tokenCount := int64(0)
-	for _, event := range events {
-		if event.Seq < candidates.Start || event.Seq > candidates.End {
-			continue
-		}
+	shadowedSeqs := make([]int64, len(selected))
+	for i, event := range selected {
+		shadowedSeqs[i] = event.Seq
 		// The replacement is priced as the surface it removes, the way DSH's
 		// shadow price is: derived messages, not the event envelopes.
 		tokenCount += eventTokens(event)
@@ -421,9 +420,9 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		Budget:             budget,
 		Pressure:           pressure,
 		Summary:            summary,
-		Range:              *candidates,
+		Range:              span,
 		ShadowedTokenCount: tokenCount,
-		ShadowedSeqs:       compactableSeqs(events, *candidates),
+		ShadowedSeqs:       shadowedSeqs,
 		Provider:           provider,
 		Model:              model,
 		SourceCommandID:    sourceCommandID,
@@ -622,11 +621,11 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 	return r.compactSurface(context.Background(), opened, budget, nil, sourceCommandID)
 }
 
-// compactableRange picks the span a compaction replaces.
+// compactableNodes selects the surface nodes a compaction replaces.
 //
 // It ends before the retained tail and never touches a system message, an open
 // turn, or a span an earlier compaction already replaced.
-func compactableRange(opened *session.Session, budget *session.CompactionBudget) *session.SeqRange {
+func compactableNodes(opened *session.Session, budget *session.CompactionBudget) []session.Event {
 	// Choose from the surface, never from the raw log.
 	//
 	// A replacement is resolved by seq *in the surface*: the reader looks
@@ -681,26 +680,7 @@ func compactableRange(opened *session.Session, budget *session.CompactionBudget)
 	if keepFrom <= compactionMinMessages {
 		return nil
 	}
-	selected := nodes[:keepFrom]
-	return &session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
-}
-
-func compactableSeqs(events []session.Event, span session.SeqRange) []int64 {
-	compacted := session.FoldCompaction(events).CompactedSeqs
-	surface := make([]int64, 0, span.End-span.Start+1)
-	for _, event := range events {
-		if event.Seq < span.Start || event.Seq > span.End {
-			continue
-		}
-		if compacted[event.Seq] {
-			continue
-		}
-		if !session.SurfaceType(event.Type) {
-			continue
-		}
-		surface = append(surface, event.Seq)
-	}
-	return surface
+	return nodes[:keepFrom]
 }
 
 // retainedFrom returns how many candidates the replacement keeps, counting back
@@ -746,18 +726,6 @@ func compactionRetainCount(events []session.Event) int {
 		return len(events)
 	}
 	return len(events) / 5
-}
-
-// seqsOf lists the surface seqs in one span, skipping compacted ones.
-func seqsOf(events []session.Event, start, end int64, compacted map[int64]bool) []int64 {
-	var seqs []int64
-	for _, event := range events {
-		if event.Seq < start || event.Seq > end || compacted[event.Seq] {
-			continue
-		}
-		seqs = append(seqs, event.Seq)
-	}
-	return seqs
 }
 
 // estimateTokens approximates the meter's fixed estimator: one token per four
@@ -968,8 +936,8 @@ func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Sessi
 
 // checkpointOnlyRefusal refuses a range that cannot close the excess because it
 // holds only the checkpoint a previous compaction landed.
-func checkpointOnlyRefusal(events []session.Event, span session.SeqRange, budget *session.CompactionBudget, pressure int64) error {
-	price, onlyCheckpoint := checkpointOnlyPrice(events, span)
+func checkpointOnlyRefusal(nodes []session.Event, budget *session.CompactionBudget, pressure int64) error {
+	price, onlyCheckpoint := checkpointOnlyPrice(nodes)
 	if !onlyCheckpoint {
 		return nil
 	}
@@ -984,13 +952,10 @@ func checkpointOnlyRefusal(events []session.Event, span session.SeqRange, budget
 
 // checkpointOnlyPrice reports the price of a span that is nothing but a previous
 // compaction checkpoint, DSH's checkpointOnlyRangePrice.
-func checkpointOnlyPrice(events []session.Event, span session.SeqRange) (int64, bool) {
+func checkpointOnlyPrice(nodes []session.Event) (int64, bool) {
 	price := int64(0)
 	found := false
-	for _, event := range events {
-		if event.Seq < span.Start || event.Seq > span.End {
-			continue
-		}
+	for _, event := range nodes {
 		switch event.Type {
 		case session.EventUserMessage:
 			var stored struct {

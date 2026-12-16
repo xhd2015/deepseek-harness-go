@@ -297,3 +297,46 @@ func TestHistorySendsTheWholeSurface(t *testing.T) {
 		t.Fatalf("first message role = %q, want the system head", messages[0].Role)
 	}
 }
+
+// A tool result replaced later in the log retains its position in a replayed span.
+func TestSpanReplayKeepsLateToolResultReplacement(t *testing.T) {
+	store := newTestStore(t)
+	opened := newTestSession(t, store)
+	runner := New(Config{Store: store})
+	appendSurface := func(kind string, data any) session.Event {
+		t.Helper()
+		e, err := opened.AppendSurface(kind, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	const callID = "call-fixture"
+	call := appendSurface(session.EventAssistantMessage, map[string]any{"message": map[string]any{
+		"role": "assistant", "content": []map[string]any{{"type": "tool-call", "id": callID, "name": "read", "arguments": "{}"}},
+	}})
+	resultMessage := func(text string) map[string]any {
+		return map[string]any{"message": map[string]any{"role": "tool", "toolCallId": callID, "content": []map[string]any{{"type": "text", "text": text}}}}
+	}
+	result := appendSurface(session.EventToolResult, resultMessage("original"))
+	end := appendSurface(session.EventUserMessage, map[string]any{"role": "user", "content": []map[string]any{{"type": "text", "text": "span end"}}})
+	raw, err := session.EncodeData(resultMessage("retained tool result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacements, err := opened.AppendEvents([]session.Event{{Type: session.EventToolResult, Data: raw, SurfaceOp: &session.SurfaceOp{Replace: true, StartSeq: result.Seq, EndSeq: result.Seq}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacements[0].Seq <= end.Seq {
+		t.Fatal("fixture must append the replacement after the span endpoint")
+	}
+	messages, _, _ := runner.spanReplay(opened, session.SeqRange{Start: call.Seq, End: end.Seq}, 1000000)
+	if len(messages) != 4 {
+		t.Fatalf("got %d messages; want system, assistant, replacement result, user", len(messages))
+	}
+	got := messages[2]
+	if got.Role != "tool" || got.ToolCallID != callID || got.Content != "retained tool result" {
+		t.Fatalf("replay message 2 = %+v", got)
+	}
+}

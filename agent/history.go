@@ -78,10 +78,14 @@ func (r *Runner) buildHistory(sess *session.Session, span session.SeqRange) ([]l
 	// summary and the range it stands for; reading every event would hand the model
 	// the history the compaction exists to remove, which is why a session could
 	// "compact successfully" and still exceed the window on the next request.
-	for _, event := range sess.Surface() {
-		if span.End > 0 && (event.Seq < span.Start || event.Seq > span.End) {
-			continue
+	surface := sess.Surface()
+	if span != (session.SeqRange{}) {
+		surface = span.SurfaceNodes(surface)
+		if len(surface) == 0 {
+			return nil, nil
 		}
+	}
+	for _, event := range surface {
 		switch event.Type {
 		case session.EventCompactionSummary:
 			// The replacement text stands in for the span it shadowed. Without this

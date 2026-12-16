@@ -149,6 +149,9 @@ func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session,
 	}
 	_ = selection
 	replayed, truncated, replayedChars := r.spanReplay(opened, span, int64(route.ContextWindow))
+	if len(replayed) == 0 {
+		return SummaryCall{}, errors.New("compaction range changed on the surface before summarization")
+	}
 	messages := make([]llm.Message, 0, len(replayed)+1)
 	messages = append(messages, replayed...)
 	messages = append(messages, llm.Message{Role: "user", Content: compactionInstruction})

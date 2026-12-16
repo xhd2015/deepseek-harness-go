@@ -2,6 +2,9 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
@@ -39,10 +42,7 @@ func (c PruneConfig) withDefaults() PruneConfig {
 	if out.ThresholdChars <= 0 {
 		out.ThresholdChars = pruneThresholdChars
 	}
-	if out.HeadChars < 0 {
-		out.HeadChars = pruneHeadChars
-	}
-	if out.HeadChars == 0 {
+	if out.HeadChars <= 0 {
 		out.HeadChars = pruneHeadChars
 	}
 	if out.TailChars <= 0 {
@@ -54,6 +54,16 @@ func (c PruneConfig) withDefaults() PruneConfig {
 // pruneMarker is the text that marks the cut. It is deliberately loud: a model
 // that reads a silently shortened result will assume nothing was removed.
 const pruneMarker = "\n\n[... tool result middle pruned ...]\n\n"
+
+// validate checks that a pruned result will fit on the next pass.
+func (c PruneConfig) validate() error {
+	available := c.ThresholdChars - utf8.RuneCountInString(pruneMarker)
+	if c.HeadChars > available || c.TailChars > available-c.HeadChars {
+		return fmt.Errorf("prune threshold %d cannot fit the head (%d), marker, and tail (%d)",
+			c.ThresholdChars, c.HeadChars, c.TailChars)
+	}
+	return nil
+}
 
 // PruneResult reports one pass over a session.
 type PruneResult struct {
@@ -70,6 +80,9 @@ type PruneResult struct {
 // reads.
 func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 	policy := r.cfg.Prune.withDefaults()
+	if err := policy.validate(); err != nil {
+		return PruneResult{}, err
+	}
 	result := PruneResult{}
 	surface := opened.Surface()
 	for _, event := range surface {
@@ -90,7 +103,10 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 		if !ok {
 			continue
 		}
-		pruned, removed := pruneBlocksWith(blocks, policy)
+		pruned, removed, err := pruneBlocksWith(blocks, policy)
+		if err != nil {
+			return result, err
+		}
 		if pruned == nil {
 			continue
 		}
@@ -124,57 +140,35 @@ func (r *Runner) PruneSession(opened *session.Session) (PruneResult, error) {
 	return result, nil
 }
 
-// pruneBlocks cuts the text middle of one result, or reports that it fits.
-func pruneBlocks(blocks []any) ([]any, int) {
-	return pruneBlocksWith(blocks, PruneConfig{}.withDefaults())
-}
-
-// pruneBlocksWith is pruneBlocks under an explicit policy.
-func pruneBlocksWith(blocks []any, policy PruneConfig) ([]any, int) {
-	total := 0
-	for _, block := range blocks {
-		total += blockChars(block)
-	}
+// pruneBlocksWith cuts the text middle according to a validated policy.
+func pruneBlocksWith(blocks []any, policy PruneConfig) ([]any, int, error) {
+	total := countResultText(blocks)
 	if total <= policy.ThresholdChars {
-		return nil, 0
+		return nil, 0, nil
 	}
 	removedStart := policy.HeadChars
 	removedEnd := total - policy.TailChars
-	if removedEnd <= removedStart {
-		return nil, 0
-	}
 	pruned := make([]any, 0, len(blocks)+1)
 	consumed := 0
 	inserted := false
 	for _, block := range blocks {
-		record, ok := block.(map[string]any)
+		record, text, ok := pruneTextBlock(block)
 		if !ok {
 			pruned = append(pruned, block)
 			continue
 		}
-		text, isText := record["text"].(string)
-		if !isText || record["type"] != "text" {
-			pruned = append(pruned, block)
-			continue
-		}
-		points := runes(text)
+		points := []rune(text)
 		blockStart := consumed
 		blockEnd := blockStart + len(points)
-		// keep is how many code points at each edge of this block survive: the
-		// part before the cut starts, and the part after it ends.
-		keepHead := clampInt(removedStart-blockStart, 0, len(points))
-		keepTail := clampInt(blockEnd-removedEnd, 0, len(points))
-		if keepTail < keepHead {
-			keepTail = keepHead
-		}
+		headEnd := min(len(points), max(0, removedStart-blockStart))
+		tailStart := min(len(points), max(0, removedEnd-blockStart))
 		intersects := blockStart < removedEnd && blockEnd > removedStart
 		marker := ""
 		if intersects && !inserted {
 			marker = pruneMarker
 			inserted = true
 		}
-		// keepHead counts from the start, keepTail from the end.
-		replacement := string(points[:keepHead]) + marker + string(points[len(points)-keepTail:])
+		replacement := string(points[:headEnd]) + marker + string(points[tailStart:])
 		if replacement != "" {
 			updated := map[string]any{}
 			for key, value := range record {
@@ -186,53 +180,46 @@ func pruneBlocksWith(blocks []any, policy PruneConfig) ([]any, int) {
 		consumed = blockEnd
 	}
 	if !inserted {
-		return nil, 0
+		return nil, 0, fmt.Errorf("tool result prune could not locate the text to remove")
 	}
-	after := 0
-	for _, block := range pruned {
-		after += blockChars(block)
+	after := countResultText(pruned)
+	if after >= total || after > policy.ThresholdChars {
+		return nil, 0, fmt.Errorf("tool result prune must shrink %d characters to at most %d; got %d",
+			total, policy.ThresholdChars, after)
 	}
-	return pruned, total - after
+	return pruned, total - after, nil
 }
 
-// runes is the code-point view of a string, so a cut cannot split a character.
-func runes(text string) []rune { return []rune(text) }
-
-// blockChars reports one content block's text length in code points.
-func blockChars(block any) int {
+// pruneTextBlock checks the text fields read from a persisted content block.
+func pruneTextBlock(block any) (map[string]any, string, bool) {
 	record, ok := block.(map[string]any)
-	if !ok {
-		return 0
+	if !ok || record["type"] != "text" {
+		return nil, "", false
 	}
 	text, ok := record["text"].(string)
-	if !ok {
-		return 0
-	}
-	return len(runes(text))
+	return record, text, ok
 }
 
-// resultText concatenates a result's text blocks, for pricing it.
-func resultText(blocks []any) string {
-	combined := ""
+// countResultText measures only text blocks in Unicode code points.
+func countResultText(blocks []any) int {
+	count := 0
 	for _, block := range blocks {
-		if record, ok := block.(map[string]any); ok {
-			if text, ok := record["text"].(string); ok {
-				combined += text
-			}
+		if _, text, ok := pruneTextBlock(block); ok {
+			count += utf8.RuneCountInString(text)
 		}
 	}
-	return combined
+	return count
 }
 
-// clampInt bounds a value into a range.
-func clampInt(value, low, high int) int {
-	if value < low {
-		return low
+// resultText concatenates a result's text blocks for pricing it.
+func resultText(blocks []any) string {
+	var combined strings.Builder
+	for _, block := range blocks {
+		if _, text, ok := pruneTextBlock(block); ok {
+			combined.WriteString(text)
+		}
 	}
-	if value > high {
-		return high
-	}
-	return value
+	return combined.String()
 }
 
 // eventTurn reads one event's turn, or zero.

@@ -40,6 +40,8 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 
 A tool result pruned later in the log keeps its original position in the message list. Compaction selects nodes in that order for pairing, summary replay, and the recorded replacement. The commit checks that the selected nodes still match before it writes the summary.
 
+Tool-result pruning counts Unicode code points in text blocks. Each replacement keeps the configured head and tail, including room for the omission marker within the threshold. A second pass skips the replacement because it already fits.
+
 ## Request shaping (outside the compaction matrix, measured together)
 
 | # | Mechanism | DSH | dsh-go | State |

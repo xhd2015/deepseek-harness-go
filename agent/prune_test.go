@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -105,14 +106,47 @@ func TestPruneCutsTheMiddleOfAnOversizedResult(t *testing.T) {
 			kept = payload.Message.Content[0].Text
 		}
 	}
-	if !strings.HasPrefix(kept, "AAAA") || !strings.HasSuffix(kept, "CCCC") {
-		t.Fatalf("the replacement lost an end: %q…%q", first(kept, 8), last(kept, 8))
+	want := head + pruneMarker + tail
+	if kept != want {
+		t.Fatalf("replacement length = %d, want %d with the configured head and tail", len(kept), len(want))
 	}
-	if !strings.Contains(kept, "tool result middle pruned") {
-		t.Fatalf("the replacement does not mark the cut: %q", kept[:120])
+	if result.CharsRemoved != len(head+middle+tail)-len(want) {
+		t.Fatalf("removed %d chars, want %d", result.CharsRemoved, len(head+middle+tail)-len(want))
 	}
-	if len(kept) >= len(head+middle+tail) {
-		t.Fatalf("the replacement is not smaller: %d vs %d", len(kept), len(head+middle+tail))
+	again, err := runner.PruneSession(opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != (PruneResult{}) || len(opened.Events()) != len(events) {
+		t.Fatalf("second prune wrote a replacement: %+v", again)
+	}
+}
+
+func TestPruneShortensAnOversizedPriorReplacement(t *testing.T) {
+	policy := (PruneConfig{}).withDefaults()
+	head := strings.Repeat("头", policy.HeadChars)
+	tail := strings.Repeat("尾", policy.TailChars)
+	image := map[string]any{"type": "image", "attachment": "fixture"}
+	blocks := []any{
+		map[string]any{"type": "text", "text": head + pruneMarker},
+		image,
+		map[string]any{"type": "text", "text": strings.Repeat("x", policy.HeadChars-policy.TailChars) + tail},
+	}
+
+	pruned, removed, err := pruneBlocksWith(blocks, policy)
+	if err != nil || removed != policy.HeadChars-policy.TailChars {
+		t.Fatalf("removed %d chars, error = %v", removed, err)
+	}
+	if !reflect.DeepEqual(pruned, []any{
+		map[string]any{"type": "text", "text": head + pruneMarker},
+		image,
+		map[string]any{"type": "text", "text": tail},
+	}) {
+		t.Fatal("pruning changed the block order or retained the wrong text")
+	}
+	again, removed, err := pruneBlocksWith(pruned, policy)
+	if err != nil || again != nil || removed != 0 {
+		t.Fatalf("second prune should do nothing, removed %d chars, error = %v", removed, err)
 	}
 }
 
@@ -135,19 +169,17 @@ func TestPruneLeavesSmallResultsAlone(t *testing.T) {
 	}
 }
 
-// first and last render an edge of a long string for a failure message.
-func first(text string, n int) string {
-	if len(text) <= n {
-		return text
+func TestPruneRejectsAReplacementThatWouldExceedTheThreshold(t *testing.T) {
+	runner := New(Config{Prune: PruneConfig{ThresholdChars: 100, HeadChars: 60, TailChars: 40}})
+	opened := newOpenSession(t, t.TempDir())
+	appendToolResult(t, opened, strings.Repeat("X", 200))
+	before := len(opened.Events())
+	if _, err := runner.PruneSession(opened); err == nil || !strings.Contains(err.Error(), "prune threshold") {
+		t.Fatalf("prune error = %v, want an invalid budget error", err)
 	}
-	return text[:n]
-}
-
-func last(text string, n int) string {
-	if len(text) <= n {
-		return text
+	if len(opened.Events()) != before {
+		t.Fatal("invalid pruning policy wrote to the session")
 	}
-	return text[len(text)-n:]
 }
 
 // TestPrunePolicyIsConfigurable keeps the defaults but lets a caller move one
@@ -162,10 +194,10 @@ func TestPrunePolicyIsConfigurable(t *testing.T) {
 	// configured policy.
 	text := strings.Repeat("a", 2000)
 	blocks := []any{map[string]any{"type": "text", "text": text}}
-	if _, removed := pruneBlocksWith(blocks, PruneConfig{}.withDefaults()); removed != 0 {
-		t.Fatalf("the default policy cut a %d-char result", len(text))
+	if _, removed, err := pruneBlocksWith(blocks, PruneConfig{}.withDefaults()); err != nil || removed != 0 {
+		t.Fatalf("default policy removed %d chars from %d, error = %v", removed, len(text), err)
 	}
-	if _, removed := pruneBlocksWith(blocks, PruneConfig{ThresholdChars: 1000, HeadChars: 400, TailChars: 400}); removed == 0 {
-		t.Fatal("a lowered threshold did not cut the result")
+	if _, removed, err := pruneBlocksWith(blocks, PruneConfig{ThresholdChars: 1000, HeadChars: 400, TailChars: 400}); err != nil || removed == 0 {
+		t.Fatalf("lowered threshold removed %d chars, error = %v", removed, err)
 	}
 }

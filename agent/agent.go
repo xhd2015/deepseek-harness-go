@@ -469,6 +469,10 @@ func (r *Runner) SetOnStatus(callback func(sessionID string, running bool)) {
 func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	id := req.Session.ID()
 	r.mu.Lock()
+	if req.RPCID != "" && r.promptAlreadyAccepted(req.Session, req.RPCID) {
+		r.mu.Unlock()
+		return true
+	}
 	if _, running := r.cancels[id]; running {
 		r.mu.Unlock()
 		// Busy is not an error: the prompt waits in the queue its mode names, the

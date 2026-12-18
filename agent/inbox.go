@@ -13,6 +13,7 @@ package agent
 // same way; this file is the runner's side of them.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -364,7 +365,15 @@ func (r *Runner) UpdateQueue(sess *session.Session, itemID, action string, conte
 		})
 		return err
 	case "steer":
-		if target != session.InboxNextTurn || !r.Running(sess.ID()) {
+		if !r.Running(sess.ID()) {
+			return ErrSteerUnavailable
+		}
+		if target == session.InboxNextStep {
+			// Already on its way into the running turn: a repeated steer is the
+			// same request, not a refusal.
+			return nil
+		}
+		if target != session.InboxNextTurn {
 			return ErrSteerUnavailable
 		}
 		if _, err := sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
@@ -377,13 +386,49 @@ func (r *Runner) UpdateQueue(sess *session.Session, itemID, action string, conte
 		if err != nil {
 			return err
 		}
-		_, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
+		if _, err = sess.Append(session.EventAgentInboxSpliced, session.InboxSplice{
 			Target: session.InboxNextStep, Start: len(state.NextStep), Inserted: []session.InboxMessage{message},
-		})
-		return err
+		}); err != nil {
+			return err
+		}
+		// The message is durable in the next-step queue: wake the calls a
+		// running step is blocked in, the same way enqueue does for a steer.
+		r.notifyYield(sess.ID())
+		return nil
 	default:
 		return fmt.Errorf("%w: unknown queue action %q", ErrQueueActionUnknown, action)
 	}
+}
+
+// promptAlreadyAccepted reports whether one RPC id already has a queued or
+// committed message on this session. The durable queue and the session log are
+// the identities, so the answer survives a restart instead of living in a map.
+func (r *Runner) promptAlreadyAccepted(sess *session.Session, rpcID string) bool {
+	rpcID = strings.TrimSpace(rpcID)
+	if rpcID == "" || sess == nil {
+		return false
+	}
+	if state, err := r.inboxState(sess); err == nil {
+		for _, queue := range [][]session.InboxMessage{state.NextTurn, state.NextStep} {
+			for _, message := range queue {
+				if value, _ := message.Source["rpcId"].(string); strings.TrimSpace(value) == rpcID {
+					return true
+				}
+			}
+		}
+	}
+	_, found, err := sess.FindEvent(context.Background(), session.EventUserMessage, -1, func(event session.Event) bool {
+		var payload struct {
+			Source struct {
+				RPCID string `json:"rpcId"`
+			} `json:"source"`
+		}
+		if json.Unmarshal(event.Data, &payload) != nil {
+			return false
+		}
+		return strings.TrimSpace(payload.Source.RPCID) == rpcID
+	})
+	return err == nil && found
 }
 
 // locateQueuedMessage finds one pending message and where it sits.

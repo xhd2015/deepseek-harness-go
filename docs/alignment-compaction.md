@@ -34,11 +34,34 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 |---|---|---|---|---|
 | 11 | Summary call | replay the conversation prefix with system head, tools, span messages, and the summary instruction as the final user message | `fitSummaryNodes` selects a complete prefix and `spanReplay` sends it in surface order | Whole prefix |
 | 12 | Checkpoint framing | `<compacted-summary>…</compacted-summary>` inside `CHECKPOINT_PREAMBLE` | same text, one block instead of three | ✓ v0.1.57 |
-| 13 | Summarizer route | answered route → latest header → agent options; per-target overrides | `answeredRoute` (same order, no per-target override) | ✓ v0.1.57 |
-| 14 | Event fields | `compactionId, sourceCommandId?, turn, budget?`; summary `+ summary, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage?, rawOutput?, llmStreamCall?` | all of them, plus `pressure`; `SetSummarizeCall` is what records the call facts | ✓ v0.1.64 |
+| 13 | Summarizer route | answered route → latest header → agent options; per-target overrides | **deliberate divergence**: manual `modelSelection` suggestion → session's last `model/selection` → answered route → catalog default → legacy configured route. One `SummaryRoute` drives the summary call, the window/retain budget and the recorded `provider`/`model` | ✓ changed for model-switch recovery |
+| 14 | Event fields | `compactionId, sourceCommandId?, turn, budget?`; summary `+ summary, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage?, rawOutput?, llmStreamCall?` | all of them, plus `pressure`; `SetSummarizeRouteCall` is what records the call facts on the resolved route | ✓ v0.1.64 |
 | 15 | Budget recording | `{contextWindow, reservedCompletionTokens, headroomTokens, thresholdRatio, thresholdTokens, retainTokens}` | `{contextWindowTokens, reservedCompletionTokens, headroomTokens, thresholdRatio, thresholdTokens, retainTokens, windowSource}` (one field named differently on the wire) | ✓ v0.1.55 |
 
 A tool result pruned later in the log keeps its original position in the message list. Compaction selects nodes in that order for pairing, summary replay, and the recorded replacement. The commit checks that the selected nodes still match before it writes the summary.
+
+### Why the summarizer route departs from DSH
+
+DSH's `conversationTarget` prefers the answered route. That is wrong after a
+model switch away from a failing model: the last answer still names the old
+model, the new selection has not answered yet, and every automatic or manual
+compaction calls the old model again — so the turn fails before the new model
+can ever answer and the session cannot recover. dsh-go therefore resolves the
+compaction route once, in this order:
+
+1. the manual caller's optional `modelSelection` suggestion (`commands/execute`
+   `/compact` and `session/compact`); an unresolvable suggestion is logged and
+   skipped, never a hard failure;
+2. the session's last selected model (`model/selection`), which is the route its
+   next turn will run on;
+3. the answered route, for logs that predate `model/selection`;
+4. the catalog default, then the legacy single-route configuration.
+
+The chosen route drives the summarization call, the context window and retained
+tail the span is chosen against, and the `provider`/`model` written on
+`compaction/summary`. A suggestion applies to that one compaction only and never
+writes `model/selection`. A failed summarization call still makes one attempt —
+there is no automatic second attempt on another model.
 
 Tool-result pruning counts Unicode code points in text blocks. Each replacement keeps the configured head and tail, including room for the omission marker within the threshold. A second pass skips the replacement because it already fits.
 

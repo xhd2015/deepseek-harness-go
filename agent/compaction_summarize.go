@@ -87,10 +87,17 @@ func (r *Runner) summarizeSpan(ctx context.Context, opened *session.Session, spa
 // is the same failure: the caller records the attempt and leaves the span
 // alone. Neither branch substitutes text of its own — a fold is the summary the
 // model wrote, or it did not happen.
-func (r *Runner) summarizeForCompaction(ctx context.Context, opened *session.Session, span session.SeqRange) (string, SummaryCall, error) {
+func (r *Runner) summarizeForCompaction(ctx context.Context, opened *session.Session, span session.SeqRange, route SummaryRoute) (string, SummaryCall, error) {
 	cfg := r.cfg.Compaction
 	if cfg == nil {
 		return "", SummaryCall{}, errors.New("this deployment has no summarizer")
+	}
+	if cfg.SummarizeRouteCall != nil {
+		call, err := cfg.SummarizeRouteCall(ctx, opened, span, route)
+		if err != nil {
+			return "", SummaryCall{}, err
+		}
+		return strings.TrimSpace(call.Text), call, nil
 	}
 	if cfg.SummarizeCall != nil {
 		call, err := cfg.SummarizeCall(ctx, opened, span)
@@ -126,7 +133,18 @@ type SummaryCall struct {
 // summarizeSpanCall is summarizeSpan plus the call envelope the durable summary
 // records.
 func (r *Runner) summarizeSpanCall(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error) {
-	_, route, client, err := r.answeredRoute(opened)
+	route, err := r.compactionChoice(opened, nil)
+	if err != nil {
+		return SummaryCall{}, err
+	}
+	return r.summarizeSpanCallWithRoute(ctx, opened, span, route)
+}
+
+// summarizeSpanCallWithRoute is summarizeSpanCall for an already-chosen
+// compaction route: the summarization request runs on that route instead of
+// re-deriving one from the last answered message.
+func (r *Runner) summarizeSpanCallWithRoute(ctx context.Context, opened *session.Session, span session.SeqRange, chosen SummaryRoute) (SummaryCall, error) {
+	route, client, err := r.resolve(chosen.Selection)
 	if err != nil {
 		return SummaryCall{}, err
 	}
@@ -378,6 +396,25 @@ func (r *Runner) SummarizeSpanCall(ctx context.Context, opened *session.Session,
 	return r.summarizeSpanCall(ctx, opened, span)
 }
 
+// SummarizeSpanCallWithRoute is SummarizeSpanCall on a route the compaction
+// already resolved (a caller's suggestion, the session's last selection, or the
+// legacy answered route).
+func (r *Runner) SummarizeSpanCallWithRoute(ctx context.Context, opened *session.Session, span session.SeqRange, route SummaryRoute) (SummaryCall, error) {
+	return r.summarizeSpanCallWithRoute(ctx, opened, span, route)
+}
+
+// SetSummarizeRouteCall installs the route-aware summarizer on an already-built
+// runner. The host uses this one so a manual compaction's model suggestion and
+// the session's last selected model reach the summarization call.
+func (r *Runner) SetSummarizeRouteCall(fn SummarizeRouteCall) {
+	r.mu.Lock()
+	if r.cfg.Compaction == nil {
+		r.cfg.Compaction = &CompactionConfig{}
+	}
+	r.cfg.Compaction.SummarizeRouteCall = fn
+	r.mu.Unlock()
+}
+
 // SetSummarizeCall installs the envelope-carrying summarizer on an already-built
 // runner. The host uses this one so a compaction records what its call cost.
 func (r *Runner) SetSummarizeCall(fn func(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error)) {
@@ -386,6 +423,9 @@ func (r *Runner) SetSummarizeCall(fn func(ctx context.Context, opened *session.S
 		r.cfg.Compaction = &CompactionConfig{}
 	}
 	r.cfg.Compaction.SummarizeCall = fn
+	// Installing this hook is a caller taking over the summary path: it chooses
+	// its own route, so a previously installed route-aware hook must not shadow it.
+	r.cfg.Compaction.SummarizeRouteCall = nil
 	r.mu.Unlock()
 }
 
@@ -399,6 +439,7 @@ func (r *Runner) SetSummarizer(fn func(ctx context.Context, opened *session.Sess
 	// Installing a plain hook replaces the envelope path: a caller that supplies
 	// its own summarizer must not have the runner's model call run behind it.
 	r.cfg.Compaction.SummarizeCall = nil
+	r.cfg.Compaction.SummarizeRouteCall = nil
 	r.mu.Unlock()
 }
 

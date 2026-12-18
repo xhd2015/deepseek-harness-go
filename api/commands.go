@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/agent"
+	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -49,9 +50,10 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 		// DSH's controller names the receiving agent `agentId` on this call; the
 		// page and this backend's own callers use `sessionId`. Both are the same
 		// identity, so either field resolves the session.
-		SessionID string `json:"sessionId"`
-		AgentID   string `json:"agentId"`
-		Line      string `json:"line"`
+		SessionID      string                  `json:"sessionId"`
+		AgentID        string                  `json:"agentId"`
+		Line           string                  `json:"line"`
+		ModelSelection *session.ModelSelection `json:"modelSelection"`
 	}
 	// The page sends this one flat, like the question answer: three named
 	// parameters rather than the single `request` object most methods use.
@@ -73,6 +75,17 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 	}
 	if command == nil {
 		return nil, nil
+	}
+	// A model suggestion is only meaningful to `/compact`; other commands ignore
+	// it. Parsing it before the command row is recorded keeps a malformed request
+	// from leaving a command/run row with no command/done beside it.
+	var modelSuggestion *modelconfig.Selection
+	if name == "compact" {
+		var suggestionErr error
+		modelSuggestion, suggestionErr = compactionModelSuggestion(request.ModelSelection)
+		if suggestionErr != nil {
+			return nil, fail(CodeBadRequest, suggestionErr.Error())
+		}
 	}
 	sessionID := request.SessionID
 	if strings.TrimSpace(sessionID) == "" {
@@ -125,7 +138,10 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 		// which is how one `/compact` reads as one row whose summary a reader can
 		// resolve. Without it the checkpoint looked like an automatic fold and the
 		// command row pointed at a fold the log could not find.
-		compacted, compactErr := s.cfg.Runner.CompactCommand(request.SessionID, commandID)
+		compacted, compactErr := s.cfg.Runner.Compact(request.SessionID, agent.CompactOptions{
+			SourceCommandID: commandID,
+			Model:           modelSuggestion,
+		})
 		if compactErr != nil {
 			if !compacted && errors.Is(compactErr, agent.ErrCompactionSummary) {
 				// DSH's own wording (packages/compaction/command-compact): the row

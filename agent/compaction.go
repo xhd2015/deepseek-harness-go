@@ -55,10 +55,15 @@ type CompactionConfig struct {
 	// SummarizeCall is Summarize plus the call facts the durable summary records
 	// (maxTokens, usage, rawOutput, llmStreamCall). Installed by SetSummarizer.
 	SummarizeCall func(ctx context.Context, opened *session.Session, span session.SeqRange) (SummaryCall, error)
+	// SummarizeRouteCall is the route-aware form of SummarizeCall: it is told
+	// which route the compaction resolved (a manual suggestion, the session's
+	// last selection, or the legacy answered route), so the summarizer can run
+	// on that model instead of re-deriving one of its own.
+	SummarizeRouteCall SummarizeRouteCall
 }
 
 // compactionBudget resolves the pressure numbers one run compares against, for
-// the model the *session* is routed to.
+// the model the session is routed to.
 //
 // The window belongs to the model, not to the deployment. `ContextWindowTokens`
 // is resolved once at boot from the catalog default, so a session that selected a
@@ -66,12 +71,36 @@ type CompactionConfig struct {
 // smaller than the default, a "successful" compaction still exceeded it and the
 // next prompt was refused for length. The session's own selection wins here, and
 // the boot default is only the fallback for a session that never picked one.
+//
+// It resolves the route with no suggestion; the manual path calls
+// compactionBudgetFor with the suggestion it was handed.
 func (r *Runner) compactionBudget(opened *session.Session) *session.CompactionBudget {
+	route, err := r.compactionChoice(opened, nil)
+	if err != nil {
+		return nil
+	}
+	return r.compactionBudgetFor(opened, route)
+}
+
+// compactionBudgetFor resolves the pressure numbers for one already-chosen
+// compaction route. The window, the reserved completion cap and the window
+// source all come from that route, so a compaction never measures one model's
+// window while calling another model.
+func (r *Runner) compactionBudgetFor(opened *session.Session, route SummaryRoute) *session.CompactionBudget {
 	cfg := r.cfg.Compaction
 	if cfg == nil {
 		return nil
 	}
-	window, source := r.contextWindowFor(opened)
+	window := int64(route.Route.ContextWindow)
+	source := ""
+	if window > 0 {
+		source = compactionWindowSource(route)
+	} else if cfg.ContextWindowTokens > 0 {
+		// A catalog that resolved nothing is the legacy single-route deployment.
+		// Its configured window is the only capacity there is.
+		window = cfg.ContextWindowTokens
+		source = "configured"
+	}
 	if window <= 0 {
 		return nil
 	}
@@ -90,7 +119,7 @@ func (r *Runner) compactionBudget(opened *session.Session) *session.CompactionBu
 	// DSH's three-part budget (compaction-basic/src/config.ts:174-201): the
 	// answer reserves part of the window, headroom keeps slack under the ratio,
 	// and the trigger is the smaller of the ratio and what is left.
-	reserved := r.maxTokensFor(opened)
+	reserved := maxTokensForRoute(route.Route)
 	if reserved < 0 || reserved >= window {
 		reserved = 0
 	}
@@ -121,76 +150,6 @@ func (r *Runner) compactionBudget(opened *session.Session) *session.CompactionBu
 	}
 }
 
-// maxTokensFor resolves the output budget the session's routed model declares,
-// the reservation DSH subtracts before measuring pressure.
-//
-// Only a *declared* cap reserves room. DSH's reservation reads
-// `header.config.maxTokens ?? info.defaultMaxTokens ?? 0`, and that
-// `defaultMaxTokens` is populated from a profile's own `maxTokens` entry — never
-// from a route-level default invented to size a model that declared nothing
-// (packages/llm/llm-pi-ai/src/adapter.ts: "Only a cap the deployment configured
-// is a request default; the catalog's maxTokens sizes the model and stops
-// there"). Reserving an inherited 128,000 would shrink every undeclared route's
-// message budget by an eighth for no reason the provider ever stated.
-func (r *Runner) maxTokensFor(opened *session.Session) int64 {
-	catalog := r.Catalog()
-	if opened == nil || catalog == nil {
-		return 0
-	}
-	selection := lastSelection(opened)
-	if selection.Provider == "" || selection.Model == "" {
-		selection = catalog.Default
-	}
-	route, err := catalog.Resolve(selection)
-	if err != nil || route.MaxTokensInherited {
-		return 0
-	}
-	return int64(route.MaxTokens)
-}
-
-// contextWindowFor resolves the capacity of the model this session is routed to.
-//
-// The number comes from the resolved route, which already applied DSH's
-// per-model order (the model's declaration, then its route's default, then the
-// catalog's). This function therefore never borrows another model's window: a
-// session whose route declares nothing is sized by that route, not by whichever
-// model the catalog makes default.
-//
-// The second return names where the number came from, because a budget recorded
-// against an assumed window is a different claim from one recorded against a
-// declared capacity, and a compaction that later fails is asked which it used.
-func (r *Runner) contextWindowFor(opened *session.Session) (int64, string) {
-	if catalog := r.Catalog(); opened != nil && catalog != nil {
-		selection := lastSelection(opened)
-		fromSession := selection.Provider != "" && selection.Model != ""
-		if !fromSession {
-			selection = catalog.Default
-		}
-		if route, err := catalog.Resolve(selection); err == nil && route.ContextWindow > 0 {
-			routeName := route.Selection.Provider + "/" + route.Selection.Model
-			if route.ContextWindowInherited {
-				// The route default, not this model's own number: naming it keeps a
-				// later "why did it compact at 1M" answer honest.
-				if fromSession {
-					return int64(route.ContextWindow), "route default, session model " + routeName
-				}
-				return int64(route.ContextWindow), "route default, catalog default"
-			}
-			if fromSession {
-				return int64(route.ContextWindow), "session model " + routeName
-			}
-			return int64(route.ContextWindow), "catalog default"
-		}
-	}
-	// A catalog that resolved nothing is the legacy single-route deployment. Its
-	// configured window is the only capacity there is, and it is that route's
-	// own number rather than an assumption about another model.
-	if cfg := r.cfg.Compaction; cfg != nil && cfg.ContextWindowTokens > 0 {
-		return cfg.ContextWindowTokens, "configured"
-	}
-	return 0, ""
-}
-
 // shouldCompact reports whether the session's surface has crossed the threshold.
 //
 // The measure is the surface's own size, not the whole log: a session that has
@@ -200,12 +159,23 @@ func (r *Runner) contextWindowFor(opened *session.Session) (int64, string) {
 // capacity to measure against there is no pressure to act on, and compacting blind
 // would replace history without any way to say whether it helped.
 func (r *Runner) shouldCompact(opened *session.Session) (*session.CompactionBudget, bool) {
-	budget := r.compactionBudget(opened)
+	budget, _, pressure := r.shouldCompactWithRoute(opened)
+	return budget, pressure
+}
+
+// shouldCompactWithRoute is shouldCompact with the route the budget was resolved
+// for, so the caller that then compacts runs the summary on the same model.
+func (r *Runner) shouldCompactWithRoute(opened *session.Session) (*session.CompactionBudget, SummaryRoute, bool) {
+	route, err := r.compactionChoice(opened, nil)
+	if err != nil {
+		return nil, SummaryRoute{}, false
+	}
+	budget := r.compactionBudgetFor(opened, route)
 	if budget == nil {
-		return nil, false
+		return nil, route, false
 	}
 	pressure, _, _ := r.pressureTokens(opened)
-	return budget, pressure >= budget.ThresholdTokens
+	return budget, route, pressure >= budget.ThresholdTokens
 }
 
 // frameEstimateBefore returns the heuristic price of the request measured by the
@@ -346,6 +316,17 @@ func (r *Runner) pressureTokens(opened *session.Session) (int64, string, int64) 
 // conservative: compacting too little costs one more later compaction, while
 // compacting too much removes the context the model was still using.
 func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string) (bool, error) {
+	route, err := r.compactionChoice(opened, nil)
+	if err != nil {
+		return false, err
+	}
+	return r.compactSurfaceWithRoute(ctx, opened, budget, turn, sourceCommandID, route)
+}
+
+// compactSurfaceWithRoute is compactSurface for an already-chosen compaction
+// route: the span is fitted to that route's window, the summary is written by
+// that route, and compaction/summary records that provider and model.
+func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID string, route SummaryRoute) (bool, error) {
 	selected, err := compactableNodes(ctx, opened, budget)
 	if err != nil {
 		return false, err
@@ -354,11 +335,10 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		return false, r.compactionResultCheck(opened, budget)
 	}
 	provider, model := r.Provider(), r.Model()
-	var window int64
-	if _, answered, _, err := r.answeredRoute(opened); err == nil {
-		provider, model = answered.Provider, answered.Model
-		window = int64(answered.ContextWindow)
+	if route.Route.Provider != "" && route.Route.Model != "" {
+		provider, model = route.Route.Provider, route.Route.Model
 	}
+	window := int64(route.Route.ContextWindow)
 	id := "compaction-" + session.NewID()
 	selected, err = r.fitSummaryNodes(ctx, opened, selected, window)
 	if err != nil {
@@ -375,7 +355,7 @@ func (r *Runner) compactSurface(ctx context.Context, opened *session.Session, bu
 		}
 	}
 	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
-	summary, call, err := r.summarizeForCompaction(ctx, opened, span)
+	summary, call, err := r.summarizeForCompaction(ctx, opened, span, route)
 	if err != nil {
 		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
@@ -505,9 +485,20 @@ var firstCompactableNode = errors.New("found the first compactable context node"
 // summarizerRetain keeps enough recent history out of a forced summary to
 // account for the summarizer's window and the observed request pressure.
 func (r *Runner) summarizerRetain(opened *session.Session, budget *session.CompactionBudget) int64 {
+	route, err := r.compactionChoice(opened, nil)
+	if err != nil {
+		route = SummaryRoute{Source: summaryRouteConfigured}
+	}
+	return r.summarizerRetainFor(opened, budget, route)
+}
+
+// summarizerRetainFor is summarizerRetain for an already-chosen compaction
+// route: the window the summary request must fit is that route's, not whichever
+// model last answered or was selected last.
+func (r *Runner) summarizerRetainFor(opened *session.Session, budget *session.CompactionBudget, route SummaryRoute) int64 {
 	window := budget.ContextWindowTokens
-	if _, route, _, err := r.answeredRoute(opened); err == nil && route.ContextWindow > 0 {
-		window = int64(route.ContextWindow)
+	if route.Route.ContextWindow > 0 {
+		window = int64(route.Route.ContextWindow)
 	}
 	pressure, _, _ := r.pressureTokens(opened)
 	first := int64(0)
@@ -573,17 +564,43 @@ func (r *Runner) frameFixedTokens(opened *session.Session) (system, tools int64)
 	return system, tools
 }
 
+// CompactOptions is one manual compaction request.
+type CompactOptions struct {
+	// SourceCommandID names the manual command that asked for this compaction,
+	// DSH's `sourceCommandId` on compaction/start and /summary. Empty for a
+	// compaction that no command row started.
+	SourceCommandID string
+	// Model is the caller's suggestion for the summarization route. It applies to
+	// this compaction only and does not change the session's model/selection. A
+	// suggestion the catalog cannot resolve is logged and ignored, falling back to
+	// the session's last selection.
+	Model *modelconfig.Selection
+}
+
 // CompactNow answers the manual `/compact` command.
 //
 // It refuses while a turn is running: compacting the span a live turn is reading
 // would replace the very events the model has already been shown this step.
 func (r *Runner) CompactNow(sessionID string) (bool, error) {
-	return r.CompactCommand(sessionID, "")
+	return r.Compact(sessionID, CompactOptions{})
 }
 
 // CompactCommand is CompactNow for a manual command, recording the command that
 // asked for it (DSH's `sourceCommandId` on compaction/start and /summary).
 func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error) {
+	return r.Compact(sessionID, CompactOptions{SourceCommandID: sourceCommandID})
+}
+
+// Compact runs one manual compaction.
+//
+// The summarization route is resolved once — the caller's suggestion, then the
+// session's last selected model, then the legacy answered route — and the same
+// choice drives the window budget, the retained tail and the route recorded on
+// the summary. Compacting with the model that last answered instead of the model
+// the session selected is what left a session unable to recover after a model
+// switch away from a failing route: the summary kept calling the old model and
+// the turn failed before the new model could ever answer.
+func (r *Runner) Compact(sessionID string, opts CompactOptions) (bool, error) {
 	if r.cfg.Store == nil {
 		// Without a store there is no way to reach a session this call was not
 		// handed; saying so beats crashing on a nil handle.
@@ -601,17 +618,21 @@ func (r *Runner) CompactCommand(sessionID, sourceCommandID string) (bool, error)
 	if _, err := r.PruneSession(opened); err != nil {
 		return false, err
 	}
+	route, err := r.compactionChoice(opened, opts.Model)
+	if err != nil {
+		return false, err
+	}
 	// The manual path resolves the same budget the automatic one does. Passing nil
 	// here is what let `/compact` report success without freeing anything usable:
 	// with no budget there is no window to measure the result against, and no
 	// retained-token cap to choose the tail by.
-	budget := r.compactionBudget(opened)
+	budget := r.compactionBudgetFor(opened, route)
 	if budget == nil {
 		return false, fmt.Errorf("compaction needs a known context window; this session's model declares none")
 	}
 	// The forced path retains the tail needed to fit the summary request.
-	budget.RetainTokens = r.summarizerRetain(opened, budget)
-	return r.compactSurface(context.Background(), opened, budget, nil, sourceCommandID)
+	budget.RetainTokens = r.summarizerRetainFor(opened, budget, route)
+	return r.compactSurfaceWithRoute(context.Background(), opened, budget, nil, opts.SourceCommandID, route)
 }
 
 // compactableNodes selects the surface nodes a compaction replaces.
@@ -857,7 +878,7 @@ func (r *Runner) RequestFrameBreakdown(sess *session.Session) (surface, system, 
 // compactUnderPressure prunes and, if pressure remains, attempts one summary.
 // A failed or insufficient compaction ends the turn with its cause.
 func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Session, turn *int64) error {
-	budget, pressure := r.shouldCompact(opened)
+	budget, route, pressure := r.shouldCompactWithRoute(opened)
 	if !pressure {
 		return nil
 	}
@@ -869,7 +890,7 @@ func (r *Runner) compactUnderPressure(ctx context.Context, opened *session.Sessi
 	if _, stillPressed := r.shouldCompact(opened); !stillPressed {
 		return nil
 	}
-	compacted, err := r.compactSurface(ctx, opened, budget, turn, "")
+	compacted, err := r.compactSurfaceWithRoute(ctx, opened, budget, turn, "", route)
 	if err != nil {
 		return err
 	}

@@ -116,7 +116,11 @@ func (r *Runner) streamWithRetry(
 		}
 		code := failureCodeOf(err)
 		if code == llm.CodeContextWindowExceeded {
-			budget := r.compactionBudget(sess)
+			route, routeErr := r.compactionChoice(sess, nil)
+			if routeErr != nil {
+				return completion, attempt, prepared.digest, fmt.Errorf("%w: %v", ErrCompactionSummary, routeErr)
+			}
+			budget := r.compactionBudgetFor(sess, route)
 			if overflowRetries >= maxOverflowRetries || budget == nil {
 				return completion, attempt, prepared.digest, err
 			}
@@ -128,9 +132,9 @@ func (r *Runner) streamWithRetry(
 			if pruned.Pruned > 0 {
 				r.logf("session %s: overflow prune removed %d tool results", sess.ID(), pruned.Pruned)
 			}
-			budget.RetainTokens = r.summarizerRetain(sess, budget)
+			budget.RetainTokens = r.summarizerRetainFor(sess, budget, route)
 			stepTurn := int64(turn)
-			compacted, compactErr := r.compactSurface(ctx, sess, budget, &stepTurn, "")
+			compacted, compactErr := r.compactSurfaceWithRoute(ctx, sess, budget, &stepTurn, "", route)
 			if compactErr != nil {
 				return completion, attempt, prepared.digest, compactErr
 			}

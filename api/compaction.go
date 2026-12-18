@@ -3,14 +3,40 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
+	"github.com/xhd2015/deepseek-harness-go/agent"
+	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
 // Compaction answers three questions: compact this session now, report what has
 // already been compacted, and reset the session into a new one at its compacted
 // size. They are separate methods because each is useful alone.
+
+// compactionModelSuggestion parses the optional model suggestion both manual
+// compaction entry points accept. A suggestion is advisory: the runner may fall
+// back to the session's own selection when it cannot resolve this route. Half a
+// route is a caller error instead of being silently dropped.
+func compactionModelSuggestion(raw *session.ModelSelection) (*modelconfig.Selection, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	provider := strings.TrimSpace(raw.Provider)
+	model := strings.TrimSpace(raw.Model)
+	if provider == "" && model == "" {
+		return nil, nil
+	}
+	if provider == "" || model == "" {
+		return nil, fmt.Errorf("modelSelection needs both provider and model")
+	}
+	return &modelconfig.Selection{
+		Provider:        provider,
+		Model:           model,
+		ReasoningEffort: strings.TrimSpace(raw.ReasoningEffort),
+	}, nil
+}
 
 // compact answers session/compact: one manual compaction, no arguments.
 //
@@ -19,7 +45,8 @@ import (
 // of writing an empty replacement.
 func (s *Service) compact(args json.RawMessage) (any, error) {
 	var request struct {
-		SessionID string `json:"sessionId"`
+		SessionID      string                  `json:"sessionId"`
+		ModelSelection *session.ModelSelection `json:"modelSelection"`
 	}
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
@@ -27,10 +54,14 @@ func (s *Service) compact(args json.RawMessage) (any, error) {
 	if strings.TrimSpace(request.SessionID) == "" {
 		return nil, fail(CodeBadRequest, "sessionId is required")
 	}
+	suggestion, err := compactionModelSuggestion(request.ModelSelection)
+	if err != nil {
+		return nil, fail(CodeBadRequest, err.Error())
+	}
 	if s.cfg.Runner == nil {
 		return nil, fail(CodeUnimplemented, "compaction is not configured")
 	}
-	compacted, err := s.cfg.Runner.CompactNow(request.SessionID)
+	compacted, err := s.cfg.Runner.Compact(request.SessionID, agent.CompactOptions{Model: suggestion})
 	if err != nil {
 		return nil, fail(CodeBusy, err.Error())
 	}

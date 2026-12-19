@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhd2015/deepseek-harness-go/agent"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
@@ -138,4 +139,114 @@ func TestCancelledQuestionIsNotReplayed(t *testing.T) {
 	if len(g.pendingFrames()) != 0 {
 		t.Fatal("a cancelled question is still replayed")
 	}
+}
+
+// An approval that was withdrawn is not replayed either.
+//
+// This is the same contract as the cancelled question above, and it is the one
+// that was missing: `WithdrawQuestion` released its gate entry through
+// `waterfalls.cancel`, `WithdrawApproval` published the cancel frame and left the
+// entry behind. Every subscriber that connected afterwards was handed the frame of
+// a question whose decision was already on disk, so a page drew a card with two
+// buttons, and the answer it sent was refused as "no waterfall is waiting".
+//
+// The test drives the real withdrawer through the runner's own window expiring,
+// not `g.cancel`: the defect lived in the difference between those two, and a test
+// that calls the gate directly cannot see it.
+func TestWithdrawnApprovalIsNotReplayed(t *testing.T) {
+	f := newFixture(t)
+	opened := f.createSession(t)
+	// The window is what withdraws: no answerer is installed, so the call ends
+	// `unavailable` and the runner withdraws it, exactly as a page that never
+	// answered would.
+	f.runner.SetApprovalWindow(50 * time.Millisecond)
+
+	if got := f.runner.RequestApprovalForTest(opened, "bash", "call-withdraw", "needs more"); got != agent.ApprovalUnavailable {
+		t.Fatalf("outcome = %q, want unavailable", got)
+	}
+	if replay := f.service.waterfalls.pendingFrames(); len(replay) != 0 {
+		t.Fatalf("a withdrawn approval is still replayed: %d frame(s)", len(replay))
+	}
+}
+
+// The frame itself is still announced, so a page already attached drops its card.
+//
+// Releasing the gate must not be implemented by dropping the cancel frame: a
+// consumer that is connected right now learns the question ended from that frame
+// alone, and the gate entry is invisible to it.
+func TestWithdrawnApprovalStillCancelsTheFrame(t *testing.T) {
+	f := newFixture(t)
+	opened := f.createSession(t)
+	f.runner.SetApprovalWindow(50 * time.Millisecond)
+	feed := f.service.events.subscribe(nil)
+	defer f.service.events.unsubscribe(feed)
+
+	if got := f.runner.RequestApprovalForTest(opened, "bash", "call-cancel", "needs more"); got != agent.ApprovalUnavailable {
+		t.Fatalf("outcome = %q, want unavailable", got)
+	}
+	var requested, cancelled string
+	deadline := time.After(3 * time.Second)
+	for requested == "" || cancelled == "" {
+		select {
+		case raw := <-feed:
+			var frame struct {
+				Type    string `json:"type"`
+				Event   string `json:"event"`
+				EventID string `json:"eventId"`
+			}
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			switch {
+			case frame.Type == "waterfall" && frame.Event == "approval/request":
+				requested = frame.EventID
+			case frame.Type == "cancel":
+				cancelled = frame.EventID
+			}
+		case <-deadline:
+			t.Fatalf("requested=%q cancelled=%q: the withdraw did not announce itself", requested, cancelled)
+		}
+	}
+	if requested != cancelled {
+		t.Fatalf("the cancel names %q, want the approval frame %q", cancelled, requested)
+	}
+}
+
+// After a withdraw, a late answer is refused instead of reporting success.
+//
+// `$events/result` answers "no waterfall is waiting" for an event id it no longer
+// holds. A page that replayed the card and sent its decision must learn that, or it
+// believes it decided something.
+func TestWithdrawnApprovalRejectsALateAnswer(t *testing.T) {
+	f := newFixture(t)
+	opened := f.createSession(t)
+	f.runner.SetApprovalWindow(50 * time.Millisecond)
+	feed := f.service.events.subscribe(nil)
+	defer f.service.events.unsubscribe(feed)
+
+	if got := f.runner.RequestApprovalForTest(opened, "bash", "call-late", "needs more"); got != agent.ApprovalUnavailable {
+		t.Fatalf("outcome = %q, want unavailable", got)
+	}
+	var requested string
+	deadline := time.After(3 * time.Second)
+	for requested == "" {
+		select {
+		case raw := <-feed:
+			var frame struct {
+				Type    string `json:"type"`
+				Event   string `json:"event"`
+				EventID string `json:"eventId"`
+			}
+			if json.Unmarshal(raw, &frame) == nil && frame.Type == "waterfall" && frame.Event == "approval/request" {
+				requested = frame.EventID
+			}
+		case <-deadline:
+			t.Fatal("no approval frame was published")
+		}
+	}
+	f.invoke(t, "$events/result", map[string]any{
+		"clientId": "test-page",
+		"eventId":  requested,
+		"outcome":  map[string]any{"kind": "result", "value": "allowed-once"},
+	}).mustFail(t, CodeNotFound)
 }

@@ -322,8 +322,25 @@ func (s *Service) publishWaterfall(event, agentID string, request map[string]any
 // DSH's protocol carries a `cancel` frame for exactly this: a question that was
 // delivered and will never be answered. Without it a consumer keeps the card on
 // screen and invites a decision that is already recorded.
+//
+// The gate is released here too, and that half is not bookkeeping. The frame kept
+// by `ask`/`attach` is what `pendingFrames` replays to every subscriber that
+// connects later, so an entry left behind is a question advertised to every page
+// that arrives after it was decided. `WithdrawQuestion` has always released it
+// (through `waterfalls.cancel`); `WithdrawApproval` did not, and an approval that
+// timed out was replayed for the life of the daemon -- one card per reconnect, all
+// of them offering a button whose decision was on disk.
+//
+// The release happens before the frame is published: `subscribe` queues
+// `pendingFrames` before the subscriber becomes visible, so publishing first would
+// leave a window in which a connecting client takes the entry this call is about
+// to drop.
 func (s *Service) withdrawWaterfall(eventID string) {
-	if s.events == nil || eventID == "" {
+	if eventID == "" {
+		return
+	}
+	s.waterfalls.cancel(eventID)
+	if s.events == nil {
 		return
 	}
 	frame, err := encodeValue(map[string]any{

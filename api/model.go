@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
 	"github.com/xhd2015/deepseek-harness-go/session"
@@ -19,6 +20,12 @@ func (s *Service) modelCatalog(json.RawMessage) (any, error) {
 			entry := map[string]any{
 				"id":   model.ID,
 				"name": model.Name,
+			}
+			// The wire each model is called on. A provider may serve more than one,
+			// so a picker that wants to say "Anthropic-shaped" or "Responses" reads
+			// it here rather than assuming the group's.
+			if protocol := modelProtocol(provider, model); protocol != "" {
+				entry["protocol"] = protocol
 			}
 			if model.Description != "" {
 				entry["description"] = model.Description
@@ -60,6 +67,21 @@ func (s *Service) modelCatalog(json.RawMessage) (any, error) {
 		"groups":            groups,
 		"failures":          failures,
 	}, nil
+}
+
+// modelProtocol names the wire one model is called on: its own declaration, then
+// the group's default.
+//
+// The catalog keeps this resolution in modelconfig (`effectiveProtocol`); this
+// copy exists because the picker needs the answer for a model whose route-level
+// default it already knows, and reaching back into the catalog for every entry
+// would repeat the lookup per model. It says the same thing, and the test that
+// pins one pins both.
+func modelProtocol(provider modelconfig.Provider, model modelconfig.Model) string {
+	if protocol := strings.TrimSpace(model.Protocol); protocol != "" {
+		return protocol
+	}
+	return strings.TrimSpace(provider.Protocol)
 }
 
 // selectModel answers session/selectModel. The choice is recorded as a Session

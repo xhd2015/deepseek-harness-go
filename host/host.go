@@ -347,8 +347,8 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	warnedReplacements := map[string]bool{}
 	// mergeOverlay is pure: it takes the overlay it should apply, so the first
 	// surface and every later one come through the same function.
-	mergeOverlay := func(providers []modelconfig.Provider) (*modelconfig.Catalog, map[string]*llm.Client) {
-		merged := mergeLive(staticCatalog, providers, logf, warnedReplacements)
+	mergeOverlay := func(providers []modelconfig.Provider, failures []modelconfig.Failure) (*modelconfig.Catalog, map[string]*llm.Client) {
+		merged := mergeLive(staticCatalog, providers, failures, logf, warnedReplacements)
 		return merged, buildClients(merged, logf)
 	}
 	var live *liveSurface
@@ -406,10 +406,13 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	live = startLiveOverlay(opts, shells, overridesPath, logf)
 	if live != nil {
 		live.install(func(providers []modelconfig.Provider) {
-			merged, mergedClients := mergeOverlay(providers)
+			// Read through the controller, not the callback: the probe has already
+			// published this round's failures under the same lock that produced the
+			// routes, so the two cannot describe different probes.
+			merged, mergedClients := mergeOverlay(providers, live.controller.Failures())
 			runner.ReplaceSurface(agent.NewSurface(merged, mergedClients))
 		})
-		if merged, mergedClients := mergeOverlay(live.controller.Routes()); merged != nil {
+		if merged, mergedClients := mergeOverlay(live.controller.Routes(), live.controller.Failures()); merged != nil {
 			catalog, clients = merged, mergedClients
 			runner.ReplaceSurface(agent.NewSurface(catalog, clients))
 		}
@@ -722,20 +725,31 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 //
 // One client per route, not per provider: the compat flags belong to the model,
 // so a provider with one quirk-free model and one that always names its finish
-// reason cannot share a client. A catalog and the clients built for it are
-// always produced together — a refresh that swapped one without the other would
-// resolve a new model against a map that never heard of it.
+// reason cannot share a client. The protocol belongs to the model for the same
+// reason and one more: a gateway may serve an Anthropic-shaped route beside an
+// OpenAI Responses route under one provider name, and a client built from the
+// provider's default would post half those models to a wire they do not speak.
+//
+// A catalog and the clients built for it are always produced together — a
+// refresh that swapped one without the other would resolve a new model against
+// a map that never heard of it.
 func buildClients(catalog *modelconfig.Catalog, logf func(string, ...any)) map[string]*llm.Client {
 	if catalog == nil {
 		return nil
 	}
 	clients := make(map[string]*llm.Client, catalog.RouteCount())
-	for _, provider := range catalog.Providers {
-		for _, model := range provider.Models {
+	for providerIndex := range catalog.Providers {
+		provider := &catalog.Providers[providerIndex]
+		for modelIndex := range provider.Models {
+			model := &provider.Models[modelIndex]
+			protocol := model.Protocol
+			if protocol == "" {
+				protocol = provider.Protocol
+			}
 			clients[modelRouteKey(provider.ID, model.ID)] = llm.New(llm.Config{
 				BaseURL:  provider.BaseURL,
 				APIKey:   provider.APIKey,
-				Protocol: provider.Protocol,
+				Protocol: protocol,
 				// The provider name decides provider-specific attribution headers: an
 				// OpenCode route rejects a request that omits its session header.
 				Provider:             provider.ID,

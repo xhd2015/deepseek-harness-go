@@ -3,6 +3,7 @@ package modelconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -248,5 +249,153 @@ func TestLoadPatchReadsTheClockRow(t *testing.T) {
 	}
 	if catalog.TimeContext == nil || catalog.TimeContext.RefreshIntervalMs == nil || *catalog.TimeContext.RefreshIntervalMs != 600000 {
 		t.Fatalf("nested time context = %#v", catalog.TimeContext)
+	}
+}
+
+// TestPatchLoadsOneProviderWithTwoWires pins the shape that replaced "one route,
+// one protocol": a gateway serving an Anthropic-shaped route beside an OpenAI
+// Responses route is one provider, and each model says which wire it answers.
+//
+// The provider-level `api:` stays as the default, so a file that predates
+// per-model wires keeps loading unchanged — the third model below declares none
+// and inherits it.
+func TestPatchLoadsOneProviderWithTwoWires(t *testing.T) {
+	catalog, err := LoadPatch(writePatch(t, `
+- id: llm-pi-ai
+  config:
+    providers:
+      llm-proxy-compass-api:
+        displayName: compass-api
+        api: anthropic-messages
+        baseURL: http://127.0.0.1:8890/v1
+        reasoning: high
+        models:
+          - id: claude-opus-5
+            api: anthropic-messages
+            name: Claude Opus 5
+          - id: dola-seed-evolving
+            api: openai-responses
+            name: Seed Evolving
+          - id: inherits
+            name: Inherits The Route Default
+- id: agent-default-model
+  config:
+    provider: llm-proxy-compass-api
+    model: claude-opus-5
+`))
+	if err != nil {
+		t.Fatalf("load patch: %v", err)
+	}
+	if len(catalog.Failures) != 0 {
+		t.Fatalf("failures = %#v, want none", catalog.Failures)
+	}
+	if len(catalog.Providers) != 1 {
+		t.Fatalf("providers = %d, want the one route", len(catalog.Providers))
+	}
+	provider := catalog.Providers[0]
+	if provider.Protocol != "anthropic-messages" {
+		t.Fatalf("route protocol = %q, want the default anthropic-messages", provider.Protocol)
+	}
+	perModel := map[string]string{}
+	for _, model := range provider.Models {
+		perModel[model.ID] = model.Protocol
+	}
+	if perModel["claude-opus-5"] != "anthropic-messages" {
+		t.Fatalf("claude-opus-5 = %q", perModel["claude-opus-5"])
+	}
+	if perModel["dola-seed-evolving"] != "openai-responses" {
+		t.Fatalf("dola-seed-evolving = %q, want its own openai-responses", perModel["dola-seed-evolving"])
+	}
+	if perModel["inherits"] != "anthropic-messages" {
+		t.Fatalf("inherits = %q, want the route default", perModel["inherits"])
+	}
+	// Resolution reports the model's wire, which is what the client is built from.
+	route, err := catalog.Resolve(Selection{Provider: "llm-proxy-compass-api", Model: "dola-seed-evolving"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if route.Protocol != "openai-responses" {
+		t.Fatalf("resolved protocol = %q, want openai-responses", route.Protocol)
+	}
+	route, err = catalog.Resolve(Selection{Provider: "llm-proxy-compass-api", Model: "inherits"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if route.Protocol != "anthropic-messages" {
+		t.Fatalf("inherited protocol = %q, want anthropic-messages", route.Protocol)
+	}
+}
+
+// TestPatchRefusesAModelWithNoWire pins the one mistake left: a model that names
+// no protocol under a provider that names none either. It is reported per model
+// so the siblings that did declare one stay servable, instead of the whole route
+// disappearing on a technicality.
+func TestPatchRefusesAModelWithNoWire(t *testing.T) {
+	catalog, err := LoadPatch(writePatch(t, `
+- id: llm-pi-ai
+  config:
+    providers:
+      gw:
+        displayName: gw
+        baseURL: http://127.0.0.1:8890/v1
+        models:
+          - id: declared
+            api: openai-responses
+          - id: silent
+- id: agent-default-model
+  config:
+    provider: gw
+    model: declared
+`))
+	if err != nil {
+		t.Fatalf("load patch: %v", err)
+	}
+	if len(catalog.Providers) != 1 || len(catalog.Providers[0].Models) != 1 {
+		t.Fatalf("providers = %#v, want the declared model served", catalog.Providers)
+	}
+	if catalog.Providers[0].Models[0].ID != "declared" {
+		t.Fatalf("served model = %q", catalog.Providers[0].Models[0].ID)
+	}
+	found := false
+	for _, failure := range catalog.Failures {
+		if failure.ID == "gw/silent" {
+			found = true
+			if !strings.Contains(failure.Message, "wire protocol") {
+				t.Fatalf("failure message = %q", failure.Message)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("the silent model was not reported: %#v", catalog.Failures)
+	}
+}
+
+// TestPatchLoadsPerModelAPIOverUnsupported is the pair of the test above: a wire
+// this build cannot speak is still refused per model, and the message names it.
+func TestPatchLoadsPerModelAPIOverUnsupported(t *testing.T) {
+	catalog, err := LoadPatch(writePatch(t, `
+- id: llm-pi-ai
+  config:
+    providers:
+      gw:
+        api: openai-responses
+        baseURL: http://127.0.0.1:8890/v1
+        models:
+          - id: gemini
+            api: google-generative-ai
+          - id: kept
+- id: agent-default-model
+  config:
+    provider: gw
+    model: kept
+`))
+	if err != nil {
+		t.Fatalf("load patch: %v", err)
+	}
+	if len(catalog.Providers[0].Models) != 1 || catalog.Providers[0].Models[0].ID != "kept" {
+		t.Fatalf("models = %#v, want only kept", catalog.Providers[0].Models)
+	}
+	if len(catalog.Failures) != 1 || catalog.Failures[0].ID != "gw/gemini" {
+		t.Fatalf("failures = %#v", catalog.Failures)
 	}
 }

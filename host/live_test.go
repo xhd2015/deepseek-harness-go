@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,7 +83,14 @@ func writeDeployment(t *testing.T, patch, overrides string) string {
 // hand-built LiveShell — so the test exercises what a deployment gets.
 func buildSurfaceFor(t *testing.T, opts Options) (*modelconfig.Catalog, map[string]int) {
 	t.Helper()
-	opts.Stdout = os.NewFile(0, os.DevNull)
+	// A real /dev/null handle, not os.NewFile(0, ...): NewFile takes the
+	// descriptor number as the descriptor, so NewFile(0, os.DevNull) wraps fd 0
+	// (stdin) and names it /dev/null. A loop that builds a handler per iteration
+	// then leaks a descriptor per iteration until dials start failing.
+	if devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
+		t.Cleanup(func() { _ = devNull.Close() })
+		opts.Stdout = devNull
+	}
 	logf := func(format string, args ...any) { t.Logf(format, args...) }
 	if err := opts.ApplyDefaults(); err != nil {
 		t.Fatalf("ApplyDefaults: %v", err)
@@ -99,7 +107,8 @@ func buildSurfaceFor(t *testing.T, opts Options) (*modelconfig.Catalog, map[stri
 		t.Fatal("no live shell; the default shell was not applied")
 	}
 	warned := map[string]bool{}
-	merged := mergeLive(catalog, modelconfig.SynthesizeProviders(shells[0], mustFetch(t, shells[0])), logf, warned)
+	providers, failures := modelconfig.SynthesizeShell(shells[0], mustFetch(t, shells[0]))
+	merged := mergeLive(catalog, providers, failures, logf, warned)
 	windows := map[string]int{}
 	for _, provider := range merged.Providers {
 		for _, model := range provider.Models {
@@ -111,7 +120,13 @@ func buildSurfaceFor(t *testing.T, opts Options) (*modelconfig.Catalog, map[stri
 
 func mustFetch(t *testing.T, shell modelconfig.LiveShell) []modelconfig.LiveRow {
 	t.Helper()
-	rows, err := modelconfig.FetchLiveRows(t.Context(), shell, http.DefaultClient)
+	// A client per fetch, with keep-alives off. http.DefaultClient pools idle
+	// connections by host:port, and httptest hands out ports from a small range:
+	// a later test that lands on a port an earlier test pooled would reuse a
+	// connection whose server is gone and block until the probe timeout. That is
+	// a property of the shared default client, not of the probe.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	rows, err := modelconfig.FetchLiveRows(t.Context(), shell, client)
 	if err != nil {
 		t.Fatalf("FetchLiveRows: %v", err)
 	}
@@ -240,7 +255,7 @@ func TestHostLiveKeepsStaticRoutesWhenTheProbeFails(t *testing.T) {
 	if got := controller.Routes(); len(got) != 0 {
 		t.Fatalf("overlay after a failed probe = %+v, want none", got)
 	}
-	merged := mergeLive(staticCatalog, controller.Routes(), logf, map[string]bool{})
+	merged := mergeLive(staticCatalog, controller.Routes(), controller.Failures(), logf, map[string]bool{})
 	if len(merged.Providers) != 1 || merged.Providers[0].ID != "llm-proxy-static" {
 		t.Fatalf("providers = %+v, want the static one still served", merged.Providers)
 	}
@@ -481,3 +496,108 @@ func TestLiveShellsRejectDynamicWithoutBaseURL(t *testing.T) {
 }
 
 var _ = time.Second
+
+// TestHostKeepsMixedProtocolRowsInOneRoute is the product path for the shape that
+// used to vanish: a gateway answering 200 with an Anthropic-shaped route and an
+// OpenAI Responses route under one owned_by must serve both, under one provider
+// id, with each model's client built for its own wire.
+//
+// Before this, the group was dropped whole, the patch's stale snapshot of the same
+// provider stayed served, and the model picker showed 8 models for a gateway
+// advertising 48 — with an empty failures array and nothing in the log to say why.
+func TestHostKeepsMixedProtocolRowsInOneRoute(t *testing.T) {
+	gateway := &liveGateway{rows: []map[string]any{
+		{"id": "claude-opus-5", "owned_by": "compass-api", "protocol": "anthropic-messages"},
+		{"id": "claude-haiku-5-5", "owned_by": "compass-api", "protocol": "anthropic-messages"},
+		{"id": "dola-seed-evolving", "owned_by": "compass-api", "protocol": "openai-responses"},
+	}}
+	url := gateway.start(t)
+	dataDir := writeDeployment(t, "", "")
+	catalog, _ := buildSurfaceFor(t, Options{DataDir: dataDir, ModelListingBaseURL: url})
+
+	var route *modelconfig.Provider
+	for index := range catalog.Providers {
+		if catalog.Providers[index].ID == "llm-proxy-compass-api" {
+			route = &catalog.Providers[index]
+		}
+	}
+	if route == nil {
+		t.Fatalf("no llm-proxy-compass-api route in %d providers", len(catalog.Providers))
+	}
+	if len(route.Models) != 3 {
+		t.Fatalf("models = %d, want all three: %+v", len(route.Models), route.Models)
+	}
+	// No protocol-suffixed sibling: one owned_by is one route. The static
+	// fallback (deepseek/deepseek-chat) is a separate provider and stays.
+	for _, provider := range catalog.Providers {
+		if strings.HasPrefix(provider.ID, "llm-proxy-compass-api-") {
+			t.Fatalf("the mixed group was split into %q; one owned_by is one route", provider.ID)
+		}
+	}
+	// The clients are what a turn is actually built from, so this is the assertion
+	// that matters: two models on the same route, two different wires.
+	clients := buildClients(catalog, t.Logf)
+	if len(clients) != catalog.RouteCount() {
+		t.Fatalf("clients = %d, want one per route (%d)", len(clients), catalog.RouteCount())
+	}
+	for _, id := range []string{"claude-opus-5", "dola-seed-evolving"} {
+		route, err := catalog.Resolve(modelconfig.Selection{Provider: "llm-proxy-compass-api", Model: id})
+		if err != nil {
+			t.Fatalf("resolve %s: %v", id, err)
+		}
+		if clients[route.Provider+"\x00"+route.Model] == nil {
+			t.Fatalf("%s has no client", id)
+		}
+	}
+	anthropic, err := catalog.Resolve(modelconfig.Selection{Provider: "llm-proxy-compass-api", Model: "claude-opus-5"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	responses, err := catalog.Resolve(modelconfig.Selection{Provider: "llm-proxy-compass-api", Model: "dola-seed-evolving"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if anthropic.Protocol != "anthropic-messages" || responses.Protocol != "openai-responses" {
+		t.Fatalf("resolved protocols = %q, %q", anthropic.Protocol, responses.Protocol)
+	}
+	if anthropic.BaseURL != responses.BaseURL {
+		t.Fatalf("one route, two baseURLs: %q vs %q", anthropic.BaseURL, responses.BaseURL)
+	}
+	if len(catalog.Failures) != 0 {
+		t.Fatalf("failures = %#v, want none when every row was served", catalog.Failures)
+	}
+}
+
+// TestHostReportsRowsItCannotServe pins the visible half of the fix. A wire this
+// build cannot speak is dropped, and `models/catalog` says so — the difference
+// between "the gateway serves 2 models" and "the gateway serves 3 and we dropped
+// one" is the whole reason this failure went unexplained.
+func TestHostReportsRowsItCannotServe(t *testing.T) {
+	gateway := &liveGateway{rows: []map[string]any{
+		{"id": "kept", "owned_by": "vendor", "protocol": "openai-responses"},
+		{"id": "gemini-4-argon", "owned_by": "vendor", "protocol": "google-generative-ai"},
+	}}
+	url := gateway.start(t)
+	dataDir := writeDeployment(t, "", "")
+	catalog, _ := buildSurfaceFor(t, Options{DataDir: dataDir, ModelListingBaseURL: url})
+
+	var reported bool
+	for _, failure := range catalog.Failures {
+		if failure.ID == "gemini-4-argon" {
+			reported = true
+			if !strings.Contains(failure.Message, "Google Generative AI") {
+				t.Fatalf("failure message = %q", failure.Message)
+			}
+		}
+	}
+	if !reported {
+		t.Fatalf("the unsupported row was not reported: %#v", catalog.Failures)
+	}
+	for _, provider := range catalog.Providers {
+		for _, model := range provider.Models {
+			if model.ID == "gemini-4-argon" {
+				t.Fatalf("the unsupported model was served anyway: %+v", model)
+			}
+		}
+	}
+}

@@ -386,6 +386,31 @@ func protoOf(t *testing.T, generated []byte, routeID string) string {
 	return ""
 }
 
+// modelAPIsOf reads the `api:` each model of one generated route declares.
+func modelAPIsOf(t *testing.T, generated []byte, routeID string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	currentRoute, currentModel := "", ""
+	for _, line := range strings.Split(string(generated), "\n") {
+		if strings.HasPrefix(line, "      llm-proxy-") && strings.HasSuffix(line, ":") {
+			currentRoute = strings.TrimSuffix(strings.TrimSpace(line), ":")
+			currentModel = ""
+			continue
+		}
+		if currentRoute != routeID {
+			continue
+		}
+		if strings.HasPrefix(line, "          - id: ") {
+			currentModel = strings.TrimSpace(strings.TrimPrefix(line, "          - id: "))
+			continue
+		}
+		if currentModel != "" && strings.HasPrefix(line, "            api: ") {
+			out[currentModel] = strings.TrimSpace(strings.TrimPrefix(line, "            api: "))
+		}
+	}
+	return out
+}
+
 func withProtocol(list []remoteModel, protocol string) []remoteModel {
 	out := make([]remoteModel, len(list))
 	copy(out, list)
@@ -443,27 +468,76 @@ func TestGeneratorOverrideStillWins(t *testing.T) {
 	}
 }
 
-// TestGeneratorDropsAMixedProtocolGroup pins DSH's all-or-nothing rule: a route
-// whose rows disagree has no single wire, and generating one would produce routes
-// that fail at the first request instead of a shorter list.
-func TestGeneratorDropsAMixedProtocolGroup(t *testing.T) {
+// TestGeneratorSplitsNothingOnAMixedProtocolGroup pins the rule that replaced
+// the all-or-nothing one: a route whose rows disagree is generated like any
+// other, the route's `api:` becomes the majority wire, and every model writes its
+// own. Refusing the group is what once made a gateway serving 45 models under one
+// provider produce no route at all — and the picker showed a stale snapshot from
+// an older sync instead.
+func TestGeneratorSplitsNothingOnAMixedProtocolGroup(t *testing.T) {
 	models := []remoteModel{
 		{ID: "a", OwnedBy: "mixed", Protocol: "anthropic-messages", ContextWindow: 1000},
-		{ID: "b", OwnedBy: "mixed", Protocol: "openai-chat", ContextWindow: 1000},
-		{ID: "c", OwnedBy: "clean", Protocol: "openai-responses", ContextWindow: 1000},
+		{ID: "b", OwnedBy: "mixed", Protocol: "openai-responses", ContextWindow: 1000},
+		{ID: "c", OwnedBy: "mixed", Protocol: "anthropic-messages", ContextWindow: 1000},
+		{ID: "d", OwnedBy: "clean", Protocol: "openai-responses", ContextWindow: 1000},
 	}
 	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(out), "llm-proxy-mixed:") {
-		t.Fatalf("a mixed-protocol group was generated:\n%s", out)
+	generated := string(out)
+	if strings.Contains(generated, "is not generated") {
+		t.Fatalf("a mixed-protocol group was dropped:\n%s", generated)
+	}
+	// One route for the whole owner: a second provider id would tell the reader
+	// the gateway has two upstreams, and would cost every recorded selection its
+	// route.
+	if !strings.Contains(generated, "      llm-proxy-mixed:") {
+		t.Fatalf("the mixed group is missing:\n%s", generated)
+	}
+	if count := strings.Count(generated, "      llm-proxy-mixed"); count != 1 {
+		t.Fatalf("llm-proxy-mixed appears %d times, want one route:\n%s", count, generated)
+	}
+	// The route default is the majority wire, so a model added later by hand
+	// inherits the one most of its siblings speak.
+	if got := protoOf(t, out, "llm-proxy-mixed"); got != "anthropic-messages" {
+		t.Fatalf("route api = %q, want the majority anthropic-messages", got)
+	}
+	if !strings.Contains(generated, "this route's default: anthropic-messages") {
+		t.Fatalf("the mixed route left no explanation:\n%s", generated)
+	}
+	// Each model states its own wire, including the one that disagrees.
+	perModel := modelAPIsOf(t, out, "llm-proxy-mixed")
+	want := map[string]string{"a": "anthropic-messages", "b": "openai-responses", "c": "anthropic-messages"}
+	for id, api := range want {
+		if perModel[id] != api {
+			t.Fatalf("%s api = %q, want %q (all: %+v)", id, perModel[id], api, perModel)
+		}
 	}
 	if got := protoOf(t, out, "llm-proxy-clean"); got != "openai-responses" {
 		t.Fatalf("the clean group = %q, want openai-responses", got)
 	}
-	if !strings.Contains(string(out), "is not generated") {
-		t.Fatalf("the dropped group left no explanation:\n%s", out)
+}
+
+// TestGeneratorWritesEveryModelProtocol pins writing the wire on every model
+// rather than only on the ones that disagree with the route. Omitting the
+// agreeing models would make a model's protocol depend on a recount of its
+// siblings, so a probe that dropped one row could move a model to another wire
+// with no line of the patch changing.
+func TestGeneratorWritesEveryModelProtocol(t *testing.T) {
+	models := withProtocol([]remoteModel{
+		remote("one", "vendor", 1000, "high"),
+		remote("two", "vendor", 1000, "high"),
+	}, "openai-responses")
+	out, err := Generate(models, GenerateOptions{SourceURL: "http://proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	perModel := modelAPIsOf(t, out, "llm-proxy-vendor")
+	for _, id := range []string{"one", "two"} {
+		if perModel[id] != "openai-responses" {
+			t.Fatalf("%s api = %q, want openai-responses (all: %+v)", id, perModel[id], perModel)
+		}
 	}
 }
 

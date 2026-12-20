@@ -326,16 +326,12 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 		if displayName == "" {
 			displayName = providerID
 		}
+		// One route per owned_by, whatever wires its models speak. The route's
+		// `api:` is the default its silent models inherit; each model writes its
+		// own below, so a gateway serving an Anthropic-shaped route beside an
+		// OpenAI Responses route stays one provider -- the truth about the
+		// upstream, not a second id invented for a data model.
 		api, apiNote := providerProtocol(list, providerOverride)
-		if api == "" {
-			// A group whose rows disagree has no single wire. DSH drops it rather
-			// than serving half its models somewhere they cannot answer
-			// (packages/llm/llm-pi-ai/src/live-catalog.ts: `if (protocols.size > 1)
-			// continue`), and a snapshot that invented one would be a list of
-			// routes that fail at the first request instead of a shorter list.
-			fmt.Fprintf(&out, "      # %s is not generated: %s\n", routeID, apiNote)
-			continue
-		}
 		reasoning := strings.TrimSpace(providerOverride.Reasoning)
 		if reasoning == "" {
 			reasoning = majorityDefaultEffort(list)
@@ -376,6 +372,15 @@ func Generate(models []remoteModel, opts GenerateOptions) ([]byte, error) {
 
 			fmt.Fprintf(&out, "          - id: %s\n", yamlScalar(model.ID))
 			fmt.Fprintf(&out, "            name: %s\n", yamlScalar(name))
+			// Written for every model rather than only for the ones that disagree
+			// with the route: the file is generated, and "read this model's line and
+			// you know its wire" is worth 136 lines that never drift. Leaving it off
+			// the majority would make each model's protocol depend on a recount of
+			// the listing, so a probe that dropped one row could move a model from
+			// one wire to another without a line of the patch changing.
+			if modelAPI := modelProtocol(model, providerOverride, api); modelAPI != "" {
+				fmt.Fprintf(&out, "            api: %s\n", modelAPI)
+			}
 			if note != "" {
 				fmt.Fprintf(&out, "            # %s\n", note)
 			}
@@ -475,7 +480,7 @@ func windowFor(model remoteModel, modelOverride override) (int, string) {
 	return 0, "advertised: none; no window declared, compaction uses the catalog default"
 }
 
-// providerProtocol decides the wire one generated route declares.
+// providerProtocol decides the wire one generated route declares as its default.
 //
 // The order is DSH's, and it is the reverse of what this generator used to do:
 //
@@ -488,15 +493,18 @@ func windowFor(model remoteModel, modelOverride override) (int, string) {
 // routes where five answered 404. Reading the listing first makes those overrides
 // redundant instead of load-bearing.
 //
-// An override still wins: DSH's live synthesis has no way to contradict a listing
-// (its shell spec and ModelOverride both lack `api`), but the routes this
-// deployment has proven on another wire are a measurement, not a translation, and
-// the snapshot has to be able to record one.
+// An override still wins: the routes this deployment has proven on another wire
+// are a measurement, not a translation, and the snapshot has to record one.
 //
 // `openai-responses` is the fallback because that is DSH's
 // (`?? 'openai-responses'` in live-catalog.ts): a gateway that left protocols
 // unlabelled is the Responses-speaking one, and defaulting to chat would be a
 // guess in the other direction.
+//
+// This is the route's default, not a constraint on its models: each model writes
+// its own `api:` beside its id, and a group whose rows disagree is generated like
+// any other. Refusing it here is what once made a gateway serving 45 models
+// produce no route at all.
 //
 // The second return carries a comment line: which value won, and why it is not
 // the listing's. A reviewer asking "did the listing move or did someone pin this"
@@ -509,34 +517,52 @@ func providerProtocol(list []remoteModel, providerOverride override) (string, st
 	} else if advertised != "" {
 		advertisedText = advertised
 	}
-	// A group whose rows disagree has no single wire. DSH drops it rather than
-	// serving half its models somewhere they cannot answer; an override does not
-	// rescue it either, because the models it would misroute are the ones that
-	// named the other protocol.
-	if mixed && strings.TrimSpace(providerOverride.API) == "" {
-		return "", "rows advertise more than one protocol, so this route has no single wire"
-	}
 	if override := strings.TrimSpace(providerOverride.API); override != "" {
 		normalized := normalizeProtocol(override)
 		if normalized == "" {
 			// A hand-written value the encoder cannot speak is a configuration
 			// mistake; writing it through would produce a route that nothing can
 			// call.
-			return "", fmt.Sprintf("api %q is not a protocol this build speaks", override)
+			return llm.ProtocolOpenAIResponses, fmt.Sprintf("api %q is not a protocol this build speaks; applied: openai-responses", override)
 		}
 		if normalized != advertised {
 			return normalized, fmt.Sprintf("advertised: %s; applied: %s (override)", advertisedText, normalized)
 		}
 		return normalized, fmt.Sprintf("advertised: %s; applied: %s", advertisedText, normalized)
 	}
-	if advertised != "" {
+	dominant := dominantListingProtocol(list)
+	if advertised != "" && !mixed {
 		return advertised, ""
 	}
-	return llm.ProtocolOpenAIResponses, "advertised: none; applied: openai-responses (DSH's fallback)"
+	if mixed {
+		return dominant, fmt.Sprintf("advertised: %s; this route's default: %s (each model writes its own api)", advertisedText, dominant)
+	}
+	return dominant, "advertised: none; applied: openai-responses (DSH's fallback)"
+}
+
+// modelProtocol is the wire one generated model line declares: the override, then
+// the listing's, then the route default.
+//
+// Written on every model so the file states each model's wire where a reader
+// looks for it. The alternative — omitting the models that agree with the route —
+// makes a model's protocol depend on a recount of its siblings, so a probe that
+// dropped one row could move a model to another wire with no line of the patch
+// changing.
+func modelProtocol(model remoteModel, providerOverride override, routeDefault string) string {
+	if modelOverride := providerOverride; strings.TrimSpace(modelOverride.API) != "" {
+		if normalized := normalizeProtocol(modelOverride.API); normalized != "" {
+			return normalized
+		}
+	}
+	if normalized := normalizeProtocol(model.Protocol); normalized != "" {
+		return normalized
+	}
+	return routeDefault
 }
 
 // listingProtocol is the one wire a provider's rows agree on, or empty when they
-// disagree.
+// disagree. It decides the comment the generated route carries, not whether the
+// route is written.
 //
 // A row that names no protocol has no opinion and does not count as disagreement,
 // which is DSH's rule: it filters the set to the rows that do name one. An
@@ -562,6 +588,31 @@ func listingProtocol(list []remoteModel) (string, bool) {
 		}
 	}
 	return protocol, false
+}
+
+// dominantListingProtocol is the wire most of a provider's rows name: the route's
+// default for the models that name none, and DSH's fallback when none does.
+//
+// It replaces the "one wire or nothing" answer, which refused to describe a
+// gateway that serves two. Ties break on the protocol name so a listing that
+// reorders its rows does not reorder the patch.
+func dominantListingProtocol(list []remoteModel) string {
+	counts := make(map[string]int, 3)
+	for _, model := range list {
+		if current := normalizeProtocol(model.Protocol); current != "" {
+			counts[current]++
+		}
+	}
+	if len(counts) == 0 {
+		return llm.ProtocolOpenAIResponses
+	}
+	best, bestCount := "", -1
+	for protocol, count := range counts {
+		if count > bestCount || (count == bestCount && protocol < best) {
+			best, bestCount = protocol, count
+		}
+	}
+	return best
 }
 
 // majorityDefaultEffort picks the effort most of a provider's models start on.

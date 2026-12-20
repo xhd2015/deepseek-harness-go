@@ -21,6 +21,12 @@ names, a failed probe keeps the previous overlay, and an empty listing clears it
 own overlay. There is no third "fall back to the file" step, because the file was
 never withdrawn.
 
+A probe that serves fewer rows than the listing advertised says so: the rows it
+could not put on a route are named in `models/catalog`'s `failures` array and in
+the log (`models: <shell> dropped "<id>": <why>`). A gateway answering 200 while
+half its rows disappear is otherwise indistinguishable from a gateway that serves
+less — which is exactly how a 48-model provider once showed 8.
+
 ## Why a generator
 
 `GET /v1/models` on the proxy already advertises every route it serves, with
@@ -105,18 +111,27 @@ generator's key and DSH's exist without a migration:
 2. `{owned_by}/{model id}`;
 3. `{model id}` — DSH's `modelOverrides[row.id]`.
 
-`providers` keys are `owned_by`. The wire a generated route declares is decided in
-this order, which is DSH's:
+`providers` keys are `owned_by`. Each model writes its own `api:`, so a route and
+its models answer different questions:
 
-1. an explicit `api:` here;
-2. the listing's `protocol`;
-3. `openai-responses` — DSH's fallback (`?? 'openai-responses'` in
-   `live-catalog.ts`), for a gateway that labels nothing.
+- the **route's** `api:` is the default its models inherit when they name none,
+  decided in this order (DSH's):
+  1. an explicit `api:` under `providers:` here;
+  2. the wire most of the listing's rows name;
+  3. `openai-responses` — DSH's fallback (`?? 'openai-responses'` in
+     `live-catalog.ts`), for a gateway that labels nothing.
+- a **model's** `api:` is decided by: an explicit override for that model, then
+  the listing's `protocol` for that row, then the route default.
 
-This used to be "override, else `openai-chat`", and the difference matters: with
-that order a route the listing already described correctly still needed a
-hand-written entry to avoid being generated on the wrong wire. Five of this
-deployment's seven `api:` lines existed for no other reason, and an empty
+Every model line carries its own `api:`, including the ones that agree with their
+route. Writing only the disagreeing ones would make a model's wire depend on a
+recount of its siblings, so a probe that dropped one row could move a model to
+another wire with no line of the patch changing.
+
+The provider order used to be "override, else `openai-chat`", and the difference
+matters: with that order a route the listing already described correctly still
+needed a hand-written entry to avoid being generated on the wrong wire. Five of
+this deployment's seven `api:` lines existed for no other reason, and an empty
 `providers:` block generated seven chat routes where five answered 404
 (`unknown model`, and on `ais-openai` an upstream 404 with an empty body).
 
@@ -128,10 +143,27 @@ the other's vocabulary as "no opinion" and fall through to `openai-responses`.
 encoder for it, so a route advertising it is reported instead of served on a wire
 it does not answer.
 
-A group whose rows advertise more than one protocol is not generated at all, and
-the patch says so on a comment line. DSH drops such a group for the same reason —
-one route speaks one protocol — and generating it anyway would produce routes that
-fail at the first request instead of a shorter list.
+### One provider, several wires
+
+A group whose rows advertise more than one protocol is generated like any other:
+one route under `{shell}-{owned_by}`, the route's `api:` set to the majority wire,
+and each model's `api:` written beside its id. A gateway that serves an
+Anthropic-shaped route beside an OpenAI Responses route is describing one upstream,
+and the protocol is a property of the model — pi-ai, the engine DSH drives,
+already dispatches per model (`api: single | byApi[model.api]`, see
+`@earendil-works/pi-ai` `dist/models.js`) and ships six of its own forty providers
+that way, `opencode` among them with four wires.
+
+This used to be refused. The old rule read DSH's live-catalog behaviour — "a group
+whose rows disagree has no single wire, so drop it" — and reproduced it, which on
+2026-12-19 meant a gateway advertising 48 models under `compass-api` produced no
+route at all, and the picker fell back to a stale 8-model snapshot from an earlier
+sync. Nothing said why: the listing answered 200 and `failures` was empty.
+
+The other way to keep a route single-wire would be to split the group into
+`{shell}-{owned_by}-{protocol}`. That is what `llm-proxy dsh-models` still emits,
+and this backend reads it fine, but it invents a second provider for one upstream
+and costs every recorded selection its route. Do not reintroduce it here.
 
 ## Naming
 

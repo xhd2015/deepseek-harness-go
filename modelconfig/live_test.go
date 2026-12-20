@@ -126,18 +126,97 @@ func TestLiveProtocolFromListing(t *testing.T) {
 	}
 }
 
-// TestLiveMixedProtocolGroupDropped pins DSH's all-or-nothing rule: a group whose
-// rows disagree has no single wire, so it is dropped instead of sending half its
-// models somewhere they cannot answer.
-func TestLiveMixedProtocolGroupDropped(t *testing.T) {
+// TestLiveMixedProtocolGroupIsOneRoute pins the rule that replaced the
+// all-or-nothing one: one owned_by is one route whatever wires its models speak.
+//
+// The old rule dropped the whole group, which is how a gateway serving 45 models
+// under `compass-api` offered none of them and the picker fell back to a stale
+// snapshot of 8. Splitting the group into `-anthropic-messages` and
+// `-openai-responses` would have been the other way to keep a route single-wire,
+// and it is the wrong one: it invents a second provider for one upstream and
+// invalidates every selection already recorded against the first.
+func TestLiveMixedProtocolGroupIsOneRoute(t *testing.T) {
 	shell := LiveShell{LiveSpec: LiveSpec{ID: "llm-proxy", BaseURL: "http://gw:8890", GroupByProviders: true}}
 	providers := SynthesizeProviders(shell, []LiveRow{
 		{ID: "a", OwnedBy: "mixed", Protocol: "anthropic-messages"},
-		{ID: "b", OwnedBy: "mixed", Protocol: "openai-chat"},
-		{ID: "c", OwnedBy: "clean", Protocol: "openai-chat"},
+		{ID: "b", OwnedBy: "mixed", Protocol: "openai-responses"},
+		{ID: "c", OwnedBy: "mixed", Protocol: "anthropic-messages"},
+		{ID: "d", OwnedBy: "clean", Protocol: "openai-chat"},
 	})
-	if len(providers) != 1 || providers[0].ID != "llm-proxy-clean" {
-		t.Fatalf("providers = %+v, want only the clean group", providers)
+	if len(providers) != 2 {
+		t.Fatalf("providers = %d, want one per owned_by", len(providers))
+	}
+	byRoute := map[string]Provider{}
+	for _, provider := range providers {
+		byRoute[provider.ID] = provider
+	}
+	mixed, ok := byRoute["llm-proxy-mixed"]
+	if !ok {
+		t.Fatalf("routes = %+v, want a plain shell-prefixed owner id", providers)
+	}
+	if len(mixed.Models) != 3 {
+		t.Fatalf("models = %d, want all three kept: %+v", len(mixed.Models), mixed.Models)
+	}
+	// The route default is the majority wire; each model keeps its own.
+	if mixed.Protocol != "anthropic-messages" {
+		t.Fatalf("route protocol = %q, want the majority anthropic-messages", mixed.Protocol)
+	}
+	byID := map[string]string{}
+	for _, model := range mixed.Models {
+		byID[model.ID] = model.Protocol
+	}
+	if byID["a"] != "anthropic-messages" || byID["c"] != "anthropic-messages" {
+		t.Fatalf("anthropic models = %+v", byID)
+	}
+	if byID["b"] != "openai-responses" {
+		t.Fatalf("the disagreeing model's protocol = %q, want openai-responses", byID["b"])
+	}
+	// Every protocol posts under /v1 here, so one route can serve both.
+	if mixed.BaseURL != "http://gw:8890/v1" {
+		t.Fatalf("baseURL = %q", mixed.BaseURL)
+	}
+}
+
+// TestLiveUngroupedMixedProtocolIsOneRoute pins the same rule on the path that
+// used to answer nil: an ungrouped shell whose rows disagree served *nothing*,
+// which is a whole gateway disappearing rather than one provider of it.
+func TestLiveUngroupedMixedProtocolIsOneRoute(t *testing.T) {
+	shell := LiveShell{LiveSpec: LiveSpec{ID: "gw", BaseURL: "http://gw:8890"}}
+	providers := SynthesizeProviders(shell, []LiveRow{
+		{ID: "a", Protocol: "anthropic-messages"},
+		{ID: "b", Protocol: "openai-responses"},
+	})
+	if len(providers) != 1 {
+		t.Fatalf("providers = %d, want the single shell route", len(providers))
+	}
+	if providers[0].ID != "gw" || len(providers[0].Models) != 2 {
+		t.Fatalf("route = %+v, want both models under gw", providers[0])
+	}
+}
+
+// TestLiveUnsupportedProtocolRowIsReported pins the row-level replacement for the
+// silent drop. A wire this build cannot speak is still not served — but it is now
+// named in the failures list and in the log, instead of leaving a shorter catalog
+// that looks exactly like a gateway that serves less.
+func TestLiveUnsupportedProtocolRowIsReported(t *testing.T) {
+	shell := LiveShell{LiveSpec: LiveSpec{ID: "llm-proxy", BaseURL: "http://gw:8890", GroupByProviders: true}}
+	providers, failures := SynthesizeShell(shell, []LiveRow{
+		{ID: "kept", OwnedBy: "vendor", Protocol: "openai-responses"},
+		{ID: "gemini", OwnedBy: "vendor", Protocol: "google-generative-ai"},
+		{ID: "ownerless"},
+	})
+	if len(providers) != 1 || len(providers[0].Models) != 1 || providers[0].Models[0].ID != "kept" {
+		t.Fatalf("providers = %+v, want only the servable row", providers)
+	}
+	byID := map[string]string{}
+	for _, failure := range failures {
+		byID[failure.ID] = failure.Message
+	}
+	if !strings.Contains(byID["gemini"], "Google Generative AI") {
+		t.Fatalf("the unsupported wire was not named: %+v", failures)
+	}
+	if _, ok := byID["ownerless"]; !ok {
+		t.Fatalf("the ownerless row was not reported: %+v", failures)
 	}
 }
 
@@ -422,4 +501,81 @@ func TestLiveAnthropicRouteRequestsTheV1Path(t *testing.T) {
 			t.Fatalf("%s requests %q, want %q", protocol, got, want)
 		}
 	}
+}
+
+// TestGeneratorAndLiveAgree pins the two producers of one patch to the same
+// answer: `models sync` writes provider ids and per-model wires, and the runtime
+// probe synthesizes them from the same listing. If they ever disagree, a
+// deployment serves one catalog before the first probe and a different one after,
+// and nothing says which is right.
+func TestGeneratorAndLiveAgree(t *testing.T) {
+	listing := []map[string]any{
+		{"id": "claude-opus-5", "owned_by": "compass-api", "protocol": "anthropic-messages"},
+		{"id": "claude-haiku-5-5", "owned_by": "compass-api", "protocol": "anthropic-messages"},
+		{"id": "dola-seed-evolving", "owned_by": "compass-api", "protocol": "openai-responses"},
+		{"id": "qwen3-8-27b-ais", "owned_by": "compass-api", "protocol": "openai-responses"},
+		{"id": "gpt-6-astra", "owned_by": "codex", "protocol": "openai-responses"},
+	}
+	rows := mustParseLiveListing(t, listing)
+	shell := LiveShell{LiveSpec: LiveSpec{ID: "llm-proxy", BaseURL: "http://gw:8890", GroupByProviders: true}}
+	providers := SynthesizeProviders(shell, rows)
+
+	remote := make([]remoteModel, 0, len(listing))
+	for _, row := range listing {
+		remote = append(remote, remoteModel{
+			ID:            row["id"].(string),
+			OwnedBy:       row["owned_by"].(string),
+			Protocol:      row["protocol"].(string),
+			ContextWindow: 1000, // A window is required or the generator sizes it from the catalog default.
+		})
+	}
+	out, err := Generate(remote, GenerateOptions{SourceURL: "http://gw:8890"})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+
+	generated := map[string]map[string]string{}
+	for _, routeID := range []string{"llm-proxy-compass-api", "llm-proxy-codex"} {
+		generated[routeID] = modelAPIsOf(t, out, routeID)
+	}
+	live := map[string]map[string]string{}
+	for _, provider := range providers {
+		perModel := map[string]string{}
+		for _, model := range provider.Models {
+			perModel[model.ID] = effectiveProtocol(&provider, &model)
+		}
+		live[provider.ID] = perModel
+	}
+	if len(generated) != len(live) {
+		t.Fatalf("generator wrote %d routes, runtime synthesized %d", len(generated), len(live))
+	}
+	for routeID, models := range generated {
+		liveModels, ok := live[routeID]
+		if !ok {
+			t.Fatalf("route %q is generated but not synthesized (live: %+v)", routeID, live)
+		}
+		if len(models) != len(liveModels) {
+			t.Fatalf("%s: %d generated models, %d live", routeID, len(models), len(liveModels))
+		}
+		for id, api := range models {
+			if liveModels[id] != api {
+				t.Fatalf("%s/%s: generated api = %q, live = %q", routeID, id, api, liveModels[id])
+			}
+		}
+	}
+}
+
+// mustParseLiveListing folds a test listing body through the same parser a probe
+// uses, so the fixture cannot drift from the wire format.
+func mustParseLiveListing(t *testing.T, data []map[string]any) []LiveRow {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"data": data})
+	if err != nil {
+		t.Fatalf("marshal listing: %v", err)
+	}
+	rows, err := ParseLiveListing(body)
+	if err != nil {
+		t.Fatalf("ParseLiveListing: %v", err)
+	}
+	return rows
 }

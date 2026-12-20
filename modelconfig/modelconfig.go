@@ -41,6 +41,17 @@ type Model struct {
 	ContextWindow int      `json:"contextWindow,omitempty"`
 	MaxTokens     int      `json:"maxTokens,omitempty"`
 	Efforts       []Effort `json:"efforts,omitempty"`
+	// Protocol is the wire this model speaks. Empty inherits the provider's,
+	// which is what a route whose models agree keeps declaring.
+	//
+	// The protocol belongs here and not on the provider: a gateway such as
+	// llm-proxy serves an Anthropic-shaped route and an OpenAI Responses route
+	// under one owned_by, and pi-ai — the engine DSH drives — already dispatches
+	// per model (`api: single | byApi[model.api]`, @earendil-works/pi-ai
+	// dist/models.js). One route per protocol was this backend's own narrowing,
+	// not the gateway's shape: a second provider id for the same upstream is a
+	// fact about a data model, never about the thing being described.
+	Protocol string `json:"protocol,omitempty"`
 	// ImageBudget overrides the per-request image allowance for this model. Empty
 	// (all zero) means the route uses llm.DefaultImageBudget().
 	ImageBudget   llm.ImageBudget `json:"images,omitempty"`
@@ -87,11 +98,20 @@ func (m Model) retryPolicy() llm.RetryPolicy {
 	}
 }
 
-// Provider groups models that share one wire protocol and endpoint.
+// Provider groups models served from one endpoint under one credential.
+//
+// Protocol is the default wire for the models that declare none; each model may
+// name its own. A provider no longer promises that all its models speak one
+// protocol, because a real gateway does not: llm-proxy serves
+// anthropic-messages and openai-responses routes under the same owned_by, and
+// pi-ai models that shape natively.
 type Provider struct {
-	ID       string  `json:"id"`
-	Name     string  `json:"name"`
-	Protocol string  `json:"protocol"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Protocol is the wire a model on this route inherits when it declares none.
+	// Empty means every model declares its own, which the loader refuses when a
+	// model leaves it blank too.
+	Protocol string  `json:"protocol,omitempty"`
 	BaseURL  string  `json:"baseURL"`
 	APIKey   string  `json:"-"`
 	Models   []Model `json:"models"`
@@ -306,7 +326,11 @@ type providerPatch struct {
 }
 
 type modelPatch struct {
-	ID               string            `yaml:"id"`
+	ID string `yaml:"id"`
+	// API is the wire this model speaks, overriding the provider's `api:`. Named
+	// `api` to match DSH's provider-level field, so the same key can appear on a
+	// model profile in DSH without a second patch migration.
+	API              string            `yaml:"api"`
 	Name             string            `yaml:"name"`
 	Description      string            `yaml:"description"`
 	ContextWindow    int               `yaml:"contextWindow"`
@@ -378,14 +402,21 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 			})
 			continue
 		}
-		protocol := normalizeProtocol(patch.API)
-		if protocol == "" {
-			c.Failures = append(c.Failures, Failure{
-				ID:      id,
-				Name:    firstNonEmpty(patch.DisplayName, id),
-				Message: "unsupported protocol " + strings.TrimSpace(patch.API),
-			})
-			continue
+		// A provider's `api:` is a default, not a promise: a gateway that serves
+		// more than one wire names one per model and leaves this out. Refusing an
+		// empty value here would push a deployment back into splitting one upstream
+		// into several provider ids, which is the shape this field stopped imposing.
+		protocol := ""
+		if raw := strings.TrimSpace(patch.API); raw != "" {
+			protocol = normalizeProtocol(raw)
+			if protocol == "" {
+				c.Failures = append(c.Failures, Failure{
+					ID:      id,
+					Name:    firstNonEmpty(patch.DisplayName, id),
+					Message: "unsupported protocol " + raw,
+				})
+				continue
+			}
 		}
 		provider := Provider{
 			ID:       id,
@@ -402,9 +433,29 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 		if provider.BaseURL == "" {
 			provider.BaseURL = llm.DefaultBaseURL
 		}
+		// A model that names no wire and inherits none is the one configuration
+		// mistake left here, and it is reported per model rather than swallowing
+		// the whole route: the models that did declare one stay servable.
+		unnamed := make([]string, 0)
 		for _, modelPatch := range patch.Models {
 			modelID := strings.TrimSpace(modelPatch.ID)
 			if modelID == "" {
+				continue
+			}
+			modelProtocol := provider.Protocol
+			if raw := strings.TrimSpace(modelPatch.API); raw != "" {
+				modelProtocol = normalizeProtocol(raw)
+				if modelProtocol == "" {
+					c.Failures = append(c.Failures, Failure{
+						ID:      id + "/" + modelID,
+						Name:    firstNonEmpty(modelPatch.Name, modelID),
+						Message: "unsupported protocol " + raw,
+					})
+					continue
+				}
+			}
+			if modelProtocol == "" {
+				unnamed = append(unnamed, modelID)
 				continue
 			}
 			model := Model{
@@ -414,6 +465,7 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 				ContextWindow:   modelPatch.ContextWindow,
 				MaxTokens:       modelPatch.MaxTokens,
 				InputModalities: modelPatch.InputModalities,
+				Protocol:        modelProtocol,
 			}
 			if modelPatch.Compat != nil {
 				model.Compat.SupportsFinishReason = modelPatch.Compat.SupportsFinishReason
@@ -442,6 +494,13 @@ func (c *Catalog) parseLLMPlugin(config *yaml.Node) error {
 				}
 			}
 			provider.Models = append(provider.Models, model)
+		}
+		for _, modelID := range unnamed {
+			c.Failures = append(c.Failures, Failure{
+				ID:      id + "/" + modelID,
+				Name:    modelID,
+				Message: "declares no api and the provider names no default, so its wire protocol is unknown",
+			})
 		}
 		if len(provider.Models) == 0 {
 			c.Failures = append(c.Failures, Failure{
@@ -612,7 +671,7 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		},
 		ProviderName:           provider.Name,
 		ModelName:              model.Name,
-		Protocol:               provider.Protocol,
+		Protocol:               effectiveProtocol(provider, model),
 		BaseURL:                provider.BaseURL,
 		APIKey:                 provider.APIKey,
 		ContextWindow:          window,
@@ -625,6 +684,25 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		ImageBudget:     model.ImageBudget,
 		RetryPolicy:     model.retryPolicy(),
 	}, nil
+}
+
+// effectiveProtocol names the wire one model is called on: its own declaration,
+// then its route's default.
+//
+// This is the third of the same three-step shape as contextWindowFor and
+// maxTokensFor, and it exists for the same reason: the fact belongs to the
+// model, and the route only fills in when the model is silent. Empty means
+// neither named one — the loader reports that per model rather than inventing a
+// protocol, because a guessed wire is a request refused by whichever endpoint
+// speaks a different one.
+func effectiveProtocol(provider *Provider, model *Model) string {
+	if protocol := strings.TrimSpace(model.Protocol); protocol != "" {
+		return protocol
+	}
+	if provider == nil {
+		return ""
+	}
+	return strings.TrimSpace(provider.Protocol)
 }
 
 // contextWindowFor sizes one model, DSH's resolution order: the model's own

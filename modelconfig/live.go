@@ -465,12 +465,34 @@ var liveDefaultEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 // asked for would otherwise disappear the moment the gateway answered. The lookup
 // tries the generator's key first, then the documented one, then DSH's bare id.
 func SynthesizeProviders(shell LiveShell, rows []LiveRow) []Provider {
+	providers, _ := SynthesizeShell(shell, rows)
+	return providers
+}
+
+// SynthesizeShell is SynthesizeProviders plus the rows it could not serve.
+//
+// One `owned_by` becomes one route, whatever wires its models speak. A gateway
+// that serves an Anthropic-shaped route beside an OpenAI Responses route under
+// one provider name is describing one upstream, and inventing a second provider
+// id for it would make the catalog say something untrue about the thing it
+// describes — and would cost every recorded selection its route.
+//
+// The second return names the rows that did not become models. They used to
+// disappear without a word: the listing answered 200, the picker showed six of
+// seven providers, and nothing anywhere said which rows had been thrown away.
+func SynthesizeShell(shell LiveShell, rows []LiveRow) ([]Provider, []Failure) {
 	if !shell.GroupByProviders {
 		return synthesizeUngrouped(shell, rows)
 	}
 	groups := make(map[string][]LiveRow)
+	failures := make([]Failure, 0)
 	for _, row := range rows {
 		if row.OwnedBy == "" {
+			failures = append(failures, Failure{
+				ID:      row.ID,
+				Name:    firstNonEmpty(row.Name, row.ID),
+				Message: "listing row names no owned_by, so a grouped shell has no route to put it on",
+			})
 			continue
 		}
 		groups[row.OwnedBy] = append(groups[row.OwnedBy], row)
@@ -483,71 +505,57 @@ func SynthesizeProviders(shell LiveShell, rows []LiveRow) []Provider {
 
 	providers := make([]Provider, 0, len(owners))
 	for _, owner := range owners {
-		protocol, ok := groupProtocol(groups[owner])
-		if !ok {
-			continue
-		}
-		providers = append(providers, synthesizeProvider(shell, shell.ID+"-"+owner, owner, protocol, groups[owner]))
+		provider, dropped := synthesizeProvider(shell, shell.ID+"-"+owner, owner, groups[owner])
+		providers = append(providers, provider)
+		failures = append(failures, dropped...)
 	}
-	return providers
+	return providers, failures
 }
 
-func synthesizeUngrouped(shell LiveShell, rows []LiveRow) []Provider {
+// synthesizeUngrouped serves a shell whose listing is not split by `owned_by`:
+// one route under the shell id, still one protocol per model.
+func synthesizeUngrouped(shell LiveShell, rows []LiveRow) ([]Provider, []Failure) {
 	if len(rows) == 0 {
-		return nil
+		return nil, nil
 	}
-	protocol := ""
-	for _, row := range rows {
-		if row.Protocol == "" {
-			continue
-		}
-		if protocol == "" {
-			protocol = normalizeProtocol(row.Protocol)
-			continue
-		}
-		if normalizeProtocol(row.Protocol) != protocol {
-			return nil
-		}
-	}
-	if protocol == "" {
-		protocol = llm.ProtocolOpenAIResponses
-	}
-	return []Provider{synthesizeProvider(shell, shell.ID, shell.DisplayName, protocol, rows)}
+	provider, failures := synthesizeProvider(shell, shell.ID, shell.DisplayName, rows)
+	return []Provider{provider}, failures
 }
 
-// groupProtocol is the one wire a grouped route can serve.
+// dominantProtocol is the wire a row inherits when it names none: the one most
+// of its siblings name, and openai-responses when none of them names any.
 //
-// A route whose rows disagree has no single answer, and DSH drops the whole group
-// rather than sending half its models to a wire they do not speak. A row that
-// names no protocol does not disagree with its siblings; it just has no opinion.
-func groupProtocol(rows []LiveRow) (string, bool) {
-	protocol := ""
+// It is a default, not a constraint. A route that once answered "no single wire"
+// here answered it by refusing to serve the group at all, which is how a gateway
+// serving 45 models ended up offering none of them.
+func dominantProtocol(rows []LiveRow) string {
+	counts := make(map[string]int, 3)
 	for _, row := range rows {
-		if row.Protocol == "" {
-			continue
-		}
-		current := normalizeProtocol(row.Protocol)
-		if current == "" {
-			continue
-		}
-		if protocol == "" {
-			protocol = current
-			continue
-		}
-		if current != protocol {
-			return "", false
+		if current := normalizeProtocol(row.Protocol); current != "" {
+			counts[current]++
 		}
 	}
-	if protocol == "" {
+	if len(counts) == 0 {
 		// DSH's fallback for a listing that names no protocol at all. It is not
 		// openai-chat: the gateway that publishes this catalog speaks Responses on
 		// the routes it left unlabelled.
-		protocol = llm.ProtocolOpenAIResponses
+		return llm.ProtocolOpenAIResponses
 	}
-	return protocol, true
+	best, bestCount := "", -1
+	for protocol, count := range counts {
+		// Ties break on the protocol name so a probe that reorders its rows does
+		// not reorder the patch.
+		if count > bestCount || (count == bestCount && protocol < best) {
+			best, bestCount = protocol, count
+		}
+	}
+	return best
 }
 
-func synthesizeProvider(shell LiveShell, routeID, owner, protocol string, rows []LiveRow) Provider {
+// synthesizeProvider builds one route. Every model carries the protocol the
+// listing declared for it; the route's own protocol is only the default its
+// silent models inherit.
+func synthesizeProvider(shell LiveShell, routeID, owner string, rows []LiveRow) (Provider, []Failure) {
 	overrides := shell.ProviderOverrides[owner]
 	displayName := strings.TrimSpace(overrides.DisplayName)
 	if displayName == "" {
@@ -556,8 +564,10 @@ func synthesizeProvider(shell LiveShell, routeID, owner, protocol string, rows [
 	if shell.DisplayName != "" && routeID == shell.ID {
 		displayName = shell.DisplayName
 	}
-	if forced := normalizeProtocol(overrides.API); forced != "" {
-		protocol = forced
+	forced := normalizeProtocol(overrides.API)
+	protocol := forced
+	if protocol == "" {
+		protocol = dominantProtocol(rows)
 	}
 	provider := Provider{
 		ID:                   routeID,
@@ -572,20 +582,46 @@ func synthesizeProvider(shell LiveShell, routeID, owner, protocol string, rows [
 	}
 	sorted := append([]LiveRow(nil), rows...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	failures := make([]Failure, 0)
 	for _, row := range sorted {
-		provider.Models = append(provider.Models, liveModel(shell, routeID, owner, row))
+		// A wire this build has no encoder for is dropped by name rather than
+		// served on the route default: sending a Google-shaped route to an
+		// OpenAI endpoint fails at the first request with nothing pointing back
+		// here. An unrecognized spelling counts as no opinion, which is DSH's own
+		// rule, so a gateway inventing a word for a protocol still works when its
+		// siblings say what they speak.
+		if reason := UnsupportedProtocolReason(row.Protocol); reason != "" {
+			failures = append(failures, Failure{
+				ID:      row.ID,
+				Name:    firstNonEmpty(row.Name, row.ID),
+				Message: reason,
+			})
+			continue
+		}
+		provider.Models = append(provider.Models, liveModel(shell, routeID, owner, row, forced))
 	}
-	return provider
+	return provider, failures
 }
 
-func liveModel(shell LiveShell, routeID, owner string, row LiveRow) Model {
+func liveModel(shell LiveShell, routeID, owner string, row LiveRow, forced string) Model {
 	override, _ := lookupModelOverride(shell.ModelOverrides, routeID, owner, row.ID)
+	protocol := forced
+	if protocol == "" {
+		protocol = normalizeProtocol(row.Protocol)
+	}
+	if protocol == "" {
+		protocol = normalizeProtocol(override.API)
+	}
 	model := Model{
 		ID:              row.ID,
 		Name:            firstNonEmpty(override.DisplayName, row.Name, row.ID),
 		ContextWindow:   row.ContextWindow,
 		MaxTokens:       row.MaxTokens,
 		InputModalities: row.Input,
+		// Empty here means "inherit the route's", which resolution applies. A row
+		// that named no protocol and has no sibling opinion keeps the route
+		// default rather than a guess made at synthesis time.
+		Protocol: protocol,
 	}
 	if override.ContextWindow > 0 {
 		model.ContextWindow = override.ContextWindow
@@ -638,11 +674,12 @@ type LiveController struct {
 	onChangeMu sync.Mutex
 	onChange   func([]Provider)
 
-	mu      sync.RWMutex
-	routes  map[string]Provider
-	started bool
-	first   chan struct{}
-	ready   chan struct{}
+	mu       sync.RWMutex
+	routes   map[string]Provider
+	failures map[string][]Failure
+	started  bool
+	first    chan struct{}
+	ready    chan struct{}
 	// probeRound guards the mixed case where the first probe is still running when
 	// a forced refresh starts: the refresh re-probes every shell, so the first
 	// probe's result must not reopen `ready` after it has settled.
@@ -659,11 +696,12 @@ func NewLiveController(shells []LiveShell, logf func(format string, args ...any)
 		logf = func(string, ...any) {}
 	}
 	controller := &LiveController{
-		shells: shells,
-		client: &http.Client{},
-		logf:   logf,
-		routes: map[string]Provider{},
-		ready:  make(chan struct{}),
+		shells:   shells,
+		client:   &http.Client{},
+		logf:     logf,
+		routes:   map[string]Provider{},
+		failures: map[string][]Failure{},
+		ready:    make(chan struct{}),
 	}
 	if onChange != nil {
 		controller.onChange = func([]Provider) { onChange() }
@@ -793,6 +831,33 @@ func (c *LiveController) Routes() []Provider {
 	return out
 }
 
+// Failures returns the listing rows the current overlay could not serve.
+//
+// A probe that answers 200 while dropping rows is the failure mode this exists
+// for: without it a gateway serving 45 models under one provider shows none of
+// them, and the catalog reports an empty failures array because nothing was
+// wrong with the file.
+func (c *LiveController) Failures() []Failure {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.failures) == 0 {
+		return nil
+	}
+	shells := make([]string, 0, len(c.failures))
+	for shellID := range c.failures {
+		shells = append(shells, shellID)
+	}
+	sort.Strings(shells)
+	out := make([]Failure, 0)
+	for _, shellID := range shells {
+		out = append(out, c.failures[shellID]...)
+	}
+	return out
+}
+
 // Dispose stops refreshes.
 func (c *LiveController) Dispose() {
 	if c == nil {
@@ -819,7 +884,16 @@ func (c *LiveController) probe(ctx context.Context, shell LiveShell, reschedule 
 		c.logf("models: live listing for %s failed: %v", shell.ID, err)
 		return
 	}
-	next := SynthesizeProviders(shell, rows)
+	next, failures := SynthesizeShell(shell, rows)
+	if len(failures) > 0 {
+		// Said out loud, once per probe: a route that quietly serves fewer models
+		// than the gateway advertised is the one failure nobody can see.
+		c.logf("models: %s served %d of %d row(s); %d could not be served",
+			shell.ID, countModels(next), len(rows), len(failures))
+		for _, failure := range failures {
+			c.logf("models: %s dropped %q: %s", shell.ID, failure.ID, failure.Message)
+		}
+	}
 
 	c.mu.Lock()
 	if c.disposed {
@@ -834,12 +908,29 @@ func (c *LiveController) probe(ctx context.Context, shell LiveShell, reschedule 
 	for _, provider := range next {
 		c.routes[provider.ID] = provider
 	}
+	// Keyed by shell so one gateway's refresh cannot erase another's rejects: the
+	// failure ids are listing row ids, which carry no shell.
+	if len(failures) == 0 {
+		delete(c.failures, shell.ID)
+	} else {
+		c.failures[shell.ID] = failures
+	}
 	c.mu.Unlock()
 
 	c.notify(next)
 	if reschedule {
 		c.schedule(shell)
 	}
+}
+
+// countModels totals the routes a shell serves, for the one log line that says
+// whether a probe delivered the models the gateway advertised.
+func countModels(providers []Provider) int {
+	total := 0
+	for _, provider := range providers {
+		total += len(provider.Models)
+	}
+	return total
 }
 
 func (c *LiveController) schedule(shell LiveShell) {

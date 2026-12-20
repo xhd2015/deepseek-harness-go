@@ -374,6 +374,16 @@ func replayForBlocks(replay json.RawMessage, all []ContentBlock, finish string) 
 
 // --------------------------------------------------------------------- SSE
 
+// isStreamDone reports the OpenAI-compatible end-of-stream sentinel.
+//
+// Every protocol here may be served by a gateway that appends it, so the check
+// lives in one place rather than in each event parser: a parser that never
+// learned it reported a completed response as a malformed chunk, which is how a
+// working /v1/responses route looked like a broken model.
+func isStreamDone(payload []byte) bool {
+	return string(bytes.TrimSpace(payload)) == "[DONE]"
+}
+
 func readSSE(ctx context.Context, body io.Reader, handle func([]byte) error) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
@@ -645,7 +655,7 @@ func (s *chatStreamState) toolBlock(wire int, delta *wireChatToolCall) (int, err
 }
 
 func (s *chatStreamState) event(payload []byte) error {
-	if string(payload) == "[DONE]" {
+	if isStreamDone(payload) {
 		return errStopStream
 	}
 	var parsed wireChatChunk
@@ -1336,6 +1346,15 @@ func (s *responsesStreamState) slot(outputIndex int, item *responsesItem) (*resp
 }
 
 func (s *responsesStreamState) event(payload []byte) error {
+	// `data: [DONE]` is the OpenAI-compatible end-of-stream sentinel. The chat
+	// parser has always known it; this one did not, so a gateway that appends it
+	// after the terminal event turned a completed response into
+	// `malformed stream chunk: invalid character 'D'`. llm-proxy's /v1/responses
+	// route appends it, which is how the gap surfaced: the same model answered
+	// through /v1/messages and failed through /v1/responses.
+	if isStreamDone(payload) {
+		return errStopStream
+	}
 	var event wireResponsesEvent
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return &Failure{Code: "MALFORMED_RESPONSE", Message: "malformed stream chunk: " + err.Error()}

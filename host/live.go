@@ -261,22 +261,27 @@ func (l *liveSurface) refresh(ctx context.Context) error {
 // The replacement is announced for the same reason DSH announces it: a route that
 // silently stops coming from the file it was hand-tuned in is a route whose next
 // surprise has no explanation. The warning is per id, once per process.
+//
+// listingFailures are the rows the probe could not serve. They travel with the
+// catalog so `models/catalog` reports them: a probe that answers 200 while
+// dropping half its rows otherwise looks exactly like a gateway that serves less.
 func mergeLive(static *modelconfig.Catalog, providers []modelconfig.Provider,
-	logf func(string, ...any), warned map[string]bool,
+	listingFailures []modelconfig.Failure, logf func(string, ...any), warned map[string]bool,
 ) *modelconfig.Catalog {
-	if static == nil || len(providers) == 0 {
+	if len(providers) == 0 && len(listingFailures) == 0 {
 		return static
 	}
-	byID := make(map[string]int, len(static.Providers))
-	for index, provider := range static.Providers {
-		byID[provider.ID] = index
+	merged := &modelconfig.Catalog{}
+	if static != nil {
+		merged.Default = static.Default
+		merged.DefaultContextWindow = static.DefaultContextWindow
+		merged.DefaultMaxTokens = static.DefaultMaxTokens
+		merged.Failures = append([]modelconfig.Failure(nil), static.Failures...)
+		merged.Providers = append([]modelconfig.Provider(nil), static.Providers...)
 	}
-	merged := &modelconfig.Catalog{
-		Default:              static.Default,
-		DefaultContextWindow: static.DefaultContextWindow,
-		DefaultMaxTokens:     static.DefaultMaxTokens,
-		Failures:             append([]modelconfig.Failure(nil), static.Failures...),
-		Providers:            append([]modelconfig.Provider(nil), static.Providers...),
+	byID := make(map[string]int, len(merged.Providers))
+	for index, provider := range merged.Providers {
+		byID[provider.ID] = index
 	}
 	for _, provider := range providers {
 		if index, ok := byID[provider.ID]; ok {
@@ -290,6 +295,7 @@ func mergeLive(static *modelconfig.Catalog, providers []modelconfig.Provider,
 		byID[provider.ID] = len(merged.Providers)
 		merged.Providers = append(merged.Providers, provider)
 	}
+	merged.Failures = append(merged.Failures, listingFailures...)
 	// The static default may name a route the overlay replaced; re-resolve so the
 	// selection survives rather than pointing at a provider that no longer exists.
 	if _, err := merged.Resolve(merged.Default); err != nil {

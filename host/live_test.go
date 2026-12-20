@@ -601,3 +601,89 @@ func TestHostReportsRowsItCannotServe(t *testing.T) {
 		}
 	}
 }
+
+// TestHostEmptyPatchServesOnlyTheListing pins the shape a deployment reaches
+// when it keeps its model list where it belongs: an empty patch file and a
+// runtime listing.
+//
+// The legacy fallback used to answer this with a `deepseek/deepseek-chat` route
+// and make it the default, so an empty patch was indistinguishable from a
+// deployment with no catalog: the picker gained a route no gateway serves, and
+// mergeLive preserved that selection because a static default always wins.
+func TestHostEmptyPatchServesOnlyTheListing(t *testing.T) {
+	gateway := &liveGateway{rows: []map[string]any{
+		{"id": "claude-opus-5", "owned_by": "compass-api", "protocol": "anthropic-messages"},
+		{"id": "grok-4.5", "owned_by": "grok", "protocol": "openai-responses"},
+	}}
+	url := gateway.start(t)
+	dataDir := writeDeployment(t, "", "")
+	catalog, _ := buildSurfaceFor(t, Options{DataDir: dataDir, ModelListingBaseURL: url})
+
+	var providers []string
+	for _, provider := range catalog.Providers {
+		providers = append(providers, provider.ID)
+	}
+	if len(providers) != 2 {
+		t.Fatalf("providers = %v, want the listing's two", providers)
+	}
+	for _, id := range providers {
+		if id == "deepseek" {
+			t.Fatal("an empty patch beside a live listing still produced the vendor default")
+		}
+	}
+	if catalog.Default.Provider == "deepseek" || catalog.Default.Provider == "" {
+		t.Fatalf("default = %s/%s, want a route the listing served",
+			catalog.Default.Provider, catalog.Default.Model)
+	}
+}
+
+// TestHostEmptyPatchWithoutAListingKeepsTheVendorDefault is the other side: a
+// host with neither a patch nor a listing has to serve something, so the single
+// deepseek route stays.
+func TestHostEmptyPatchWithoutAListingKeepsTheVendorDefault(t *testing.T) {
+	dataDir := writeDeployment(t, "", "")
+	opts := Options{DataDir: dataDir, ModelListingDynamic: []string{"off"}}
+	if err := opts.ApplyDefaults(); err != nil {
+		t.Fatalf("ApplyDefaults: %v", err)
+	}
+	catalog, _, err := buildModelSurface(opts, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("buildModelSurface: %v", err)
+	}
+	if len(catalog.Providers) != 1 || catalog.Providers[0].ID != "deepseek" {
+		t.Fatalf("providers = %+v, want the single vendor route", catalog.Providers)
+	}
+	if _, ok := buildClients(catalog, t.Logf)[modelRouteKey("deepseek", "deepseek-chat")]; !ok {
+		t.Fatal("the vendor route has no client")
+	}
+}
+
+// TestHostDefaultSurvivesAnEmptyPatchListing is the ordering this file exists
+// for: a patch whose only statement is the model a new session starts on.
+//
+// mergeLive preserves the static selection and then re-resolves it, which
+// replaces an unresolvable one with the first route in catalog order. With no
+// provider blocks that re-resolution always failed, so the declared default was
+// silently swapped for whichever provider sorted first.
+func TestHostDefaultSurvivesAnEmptyPatchListing(t *testing.T) {
+	gateway := &liveGateway{rows: []map[string]any{
+		{"id": "aaa-first", "owned_by": "a-vendor", "protocol": "openai-responses"},
+		{"id": "chosen", "owned_by": "z-vendor", "protocol": "openai-responses"},
+	}}
+	url := gateway.start(t)
+	patch := "- id: agent-default-model\n  config:\n    provider: llm-proxy-z-vendor\n    model: chosen\n"
+	dataDir := writeDeployment(t, patch, "")
+	catalog, _ := buildSurfaceFor(t, Options{DataDir: dataDir, ModelListingBaseURL: url})
+
+	if catalog.Default.Provider != "llm-proxy-z-vendor" || catalog.Default.Model != "chosen" {
+		t.Fatalf("default = %s/%s, want the declared llm-proxy-z-vendor/chosen; the listing order won",
+			catalog.Default.Provider, catalog.Default.Model)
+	}
+	// And it must still resolve, or the picker would open on a route it cannot use.
+	if _, err := catalog.Resolve(catalog.Default); err != nil {
+		t.Fatalf("the kept default does not resolve: %v", err)
+	}
+	if _, ok := buildClients(catalog, t.Logf)[modelRouteKey("llm-proxy-z-vendor", "chosen")]; !ok {
+		t.Fatal("the default route has no client")
+	}
+}

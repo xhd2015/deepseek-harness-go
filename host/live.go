@@ -298,7 +298,18 @@ func mergeLive(static *modelconfig.Catalog, providers []modelconfig.Provider,
 	merged.Failures = append(merged.Failures, listingFailures...)
 	// The static default may name a route the overlay replaced; re-resolve so the
 	// selection survives rather than pointing at a provider that no longer exists.
+	//
+	// A patch that names only `agent-default-model` is the case this ordering has
+	// to keep: its selection is the only thing the file says, and Normalize would
+	// replace it with whichever route the listing happens to sort first. So a
+	// resolvable selection is kept as-is, and only an unresolvable one falls back
+	// to the catalog's own order.
+	if merged.Default.Provider == "" && merged.Default.Model == "" {
+		merged.Normalize()
+		return merged
+	}
 	if _, err := merged.Resolve(merged.Default); err != nil {
+		merged.Default = modelconfig.Selection{}
 		merged.Normalize()
 	}
 	return merged

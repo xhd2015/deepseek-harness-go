@@ -671,10 +671,39 @@ func buildModelSurface(opts Options, logf func(format string, args ...any)) (*mo
 	if err != nil {
 		return nil, nil, fmt.Errorf("load model catalog: %w", err)
 	}
+	// A patch that declares no providers is not a request for a vendor default
+	// when this host runs a runtime listing: the gateway is where the catalog
+	// lives, and an empty patch is how a deployment says so. Only a host with
+	// neither a patch nor a listing falls back to the single deepseek route,
+	// which is the deployment that has nothing else to serve.
+	//
+	// Falling back in both cases made "0 lines of patch" indistinguishable from
+	// "no catalog at all": the picker gained a deepseek/deepseek-chat route no
+	// gateway serves, and mergeLive kept it as the default because it preserves
+	// the static selection.
+	//
+	// A patch may also carry only `agent-default-model`, which LoadPatch keeps
+	// even with no provider blocks. That selection has to survive into the merged
+	// catalog, so the empty catalog keeps it rather than starting from zero.
 	if catalog == nil {
-		logf("models: %s has no providers, using %s/%s", models, opts.Provider, opts.Model)
-		catalog, clients := legacy()
-		return catalog, clients, nil
+		catalog = &modelconfig.Catalog{}
+	}
+	if len(catalog.Providers) == 0 {
+		if len(opts.ModelListingDynamic) == 0 {
+			if catalog.Default.Provider == "" && catalog.Default.Model == "" {
+				logf("models: %s has no providers, using %s/%s", models, opts.Provider, opts.Model)
+				catalog, clients := legacy()
+				return catalog, clients, nil
+			}
+			// A default with no routes to resolve it against is not a catalog: the
+			// host has to serve something, so the vendor route fills the gap and
+			// the declared default names it.
+			logf("models: %s names %s/%s but declares no providers; using %s/%s",
+				models, catalog.Default.Provider, catalog.Default.Model, opts.Provider, opts.Model)
+			catalog, clients := legacy()
+			return catalog, clients, nil
+		}
+		logf("models: %s declares no providers; the runtime listing supplies every route", models)
 	}
 
 	if opts.routeExplicit {

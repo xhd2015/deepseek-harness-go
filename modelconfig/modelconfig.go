@@ -271,7 +271,14 @@ func LoadPatch(path string) (*Catalog, error) {
 		}
 	}
 	if len(catalog.Providers) == 0 {
-		return nil, nil
+		// A patch with no provider blocks is not an empty document: it may still
+		// name the model a new session starts on, which is the only thing a
+		// deployment that gets its whole catalog from a runtime listing has to
+		// say here. Reporting nil discarded that selection, so the default became
+		// whichever route the listing happened to sort first.
+		if catalog.Default.Provider == "" && catalog.Default.Model == "" {
+			return nil, nil
+		}
 	}
 	// A patch-routed catalog inherits DSH's route defaults; a model that
 	// declares nothing is sized by its route, and a route that declares nothing

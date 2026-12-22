@@ -110,6 +110,23 @@ func (r *Runner) buildHistoryChecked(ctx context.Context, sess *session.Session,
 		return nil, nil, err
 	}
 	messages, sources = applyMessageEdits(messages, sources, edits)
+	// A damaged history may hold an assistant tool-call with no answer. Providers
+	// reject that shape, so the model-facing list answers it right after the
+	// assistant message instead of forwarding the dangling call.
+	if missing := unansweredToolCallIDs(messages); len(missing) > 0 {
+		started, err := sess.StartedToolCallIDs(ctx, missing)
+		if err != nil {
+			return nil, nil, err
+		}
+		messages, sources = reconcileToolCallMessages(messages, sources, started)
+		total := 0
+		for _, message := range messages {
+			total += historyMessageBytes(message)
+			if total > sess.MaterializeLimit() {
+				return nil, nil, session.ErrReadBudget
+			}
+		}
+	}
 	return messages, sources, nil
 }
 

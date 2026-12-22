@@ -215,6 +215,10 @@ type Runner struct {
 	// running turn measures one consistent policy.
 	compactionRules atomic.Pointer[CompactionRules]
 	tools           *ToolExecutor
+	// appendToolCallEvent writes one tool/call row. Nil appends directly to the
+	// session; a test replaces it to make the write fail at a chosen call, which
+	// is the state a disk-full append leaves behind.
+	appendToolCallEvent func(sess *session.Session, data map[string]any) (session.Event, error)
 
 	mu             sync.Mutex
 	cancels        map[string]context.CancelCauseFunc

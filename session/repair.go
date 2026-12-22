@@ -17,6 +17,7 @@ package session
 // idempotent, and otherwise verify external state or ask.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 )
@@ -76,8 +77,15 @@ func newToolRecovery(cause string) *toolRecovery {
 func (r *toolRecovery) observe(event Event) {
 	r.lastSeq, r.lastAt, r.seen = event.Seq, event.Time, true
 	switch event.Type {
-	case EventTurnStart, EventTurnEnd, EventStepEnd:
-		// A closed boundary discards whatever was still pending in it.
+	case EventTurnStart, EventTurnEnd:
+		// A closed turn boundary discards whatever was still pending in it. A
+		// step/end does not: a step can end while a call it committed has no
+		// result (the tool/call append or the tool/result append failed), and
+		// the assistant/message that named the call is still in the history.
+		// Keeping it pending lets OpenTurnClosers answer it before the turn is
+		// closed. DSH clears pending at step/end; its live ToolCallRecovery
+		// normally answers the call before that boundary, so the mismatch only
+		// shows up when the step ends early.
 		r.pending = map[string]*pendingToolCall{}
 		r.order = nil
 	case EventAssistantMessage:
@@ -273,4 +281,34 @@ func CloserWording(cause string, started bool) (text, code, name string) {
 		return wording.started, ToolOutcomeUnknown, "ToolOutcomeUnknownError"
 	}
 	return wording.notStarted, ToolNotStarted, "ToolNotStartedError"
+}
+
+// StartedToolCallIDs reports which of the given call IDs have a committed
+// tool/call row in the log. A request-time reconciliation uses it to choose the
+// wording for a call with no result: a call that started may already have had
+// side effects, one that never started cannot have run.
+func (s *Session) StartedToolCallIDs(ctx context.Context, callIDs []string) (map[string]bool, error) {
+	wanted := make(map[string]bool, len(callIDs))
+	for _, callID := range callIDs {
+		if callID != "" {
+			wanted[callID] = true
+		}
+	}
+	started := map[string]bool{}
+	if len(wanted) == 0 {
+		return started, nil
+	}
+	events, err := s.ReadEvents(ctx, EventToolCall)
+	if err != nil {
+		return nil, err
+	}
+	for _, event := range events {
+		var stored struct {
+			CallID string `json:"callId"`
+		}
+		if json.Unmarshal(event.Data, &stored) == nil && wanted[stored.CallID] {
+			started[stored.CallID] = true
+		}
+	}
+	return started, nil
 }

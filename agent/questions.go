@@ -457,7 +457,15 @@ func (r *Runner) resumeHandedOffQuestion(sess *session.Session, wait *pendingQue
 		r.logf("session %s: rebuild step calls: %v", sess.ID(), err)
 		return
 	}
-	if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+	blocks := make([]llm.ContentBlock, 0, len(calls))
+	for _, call := range calls {
+		blocks = append(blocks, call.block)
+	}
+	recovery := newStepToolRecovery(blocks)
+	for _, call := range calls {
+		recovery.markStarted(call.block.ID, call.seq)
+	}
+	if err := r.settleToolRecovery(sess, turn, step, recovery); err != nil {
 		r.logf("session %s: could not settle tool calls after question handoff: %v", sess.ID(), err)
 		return
 	}

@@ -311,8 +311,18 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			return
 		}
 		attempt.Settle(session.EventAssistantMessage, seq)
+		// Seed recovery from the assistant message's own tool-call blocks, before
+		// any tool/call row is written: a failed append must not leave a call the
+		// model asked for permanently unanswered.
+		recovery := newStepToolRecovery(completion.Blocks)
 
 		if completion.FinishReason == "max-tokens" {
+			// A tool call can arrive with the ceiling; the step must still answer it
+			// before closing, or the next request carries a dangling tool_use.
+			if err := r.settleToolRecovery(sess, turn, step, recovery); err != nil {
+				r.logf("session %s: could not settle tool calls at token limit: %v", sess.ID(), err)
+				return true
+			}
 			r.endStep(sess, turn, step)
 			r.endTurn(sess, turn, map[string]any{"kind": "max-tokens"})
 			// A reasoning-only stop spent the whole budget thinking and said nothing.
@@ -324,10 +334,13 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		}
 
 		calls, callErr := r.appendToolCalls(sess, turn, step, completion.Blocks)
+		for _, call := range calls {
+			recovery.markStarted(call.block.ID, call.seq)
+		}
 		if callErr != nil {
-			// A call appended before the failure has no result yet; answer it before
-			// the step ends so the history stays sendable.
-			if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+			// Answer every block the assistant message committed, including the ones
+			// whose tool/call row never landed, before the step ends.
+			if err := r.settleToolRecovery(sess, turn, step, recovery); err != nil {
 				r.logf("session %s: could not settle tool calls after append failed (%v): %v", sess.ID(), callErr, err)
 				return true
 			}
@@ -335,6 +348,10 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 			return
 		}
 		if len(calls) == 0 {
+			if err := r.settleToolRecovery(sess, turn, step, recovery); err != nil {
+				r.logf("session %s: could not settle tool calls before ending step %d: %v", sess.ID(), step, err)
+				return true
+			}
 			r.endStep(sess, turn, step)
 			r.endTurn(sess, turn, map[string]any{"kind": "completed"})
 			return
@@ -349,7 +366,7 @@ func (r *Runner) drive(ctx context.Context, sess *session.Session, turn int, rou
 		}
 		// Every committed call must be answered, including one whose tool never ran
 		// because the step was cancelled.
-		if err := r.answerMissingToolResults(sess, turn, step, calls); err != nil {
+		if err := r.settleToolRecovery(sess, turn, step, recovery); err != nil {
 			r.logf("session %s: could not settle tool calls before ending step %d: %v", sess.ID(), step, err)
 			return true
 		}
@@ -481,7 +498,7 @@ func (r *Runner) appendToolCalls(sess *session.Session, turn, step int, blocks [
 		if block.Type != "tool-call" {
 			continue
 		}
-		event, err := sess.Append(session.EventToolCall, map[string]any{
+		event, err := r.appendToolCall(sess, map[string]any{
 			"turn":      turn,
 			"step":      step,
 			"callId":    block.ID,
@@ -496,6 +513,14 @@ func (r *Runner) appendToolCalls(sess *session.Session, turn, step int, blocks [
 		calls = append(calls, pendingCall{block: block, seq: event.Seq})
 	}
 	return calls, nil
+}
+
+// appendToolCall commits one tool/call row, unless a test injected a failure.
+func (r *Runner) appendToolCall(sess *session.Session, data map[string]any) (session.Event, error) {
+	if r.appendToolCallEvent != nil {
+		return r.appendToolCallEvent(sess, data)
+	}
+	return sess.Append(session.EventToolCall, data)
 }
 
 // runToolCalls runs one step's calls and commits their results in the model's
@@ -983,45 +1008,4 @@ func toolNamesOf(tools any) []string {
 		}
 	}
 	return names
-}
-
-// answerMissingToolResults writes a result for every call this step committed that
-// has none.
-//
-// DSH does the same on the failure path (ToolCallRecovery, agent.ts:606-617): a step
-// that throws must not leave a tool/call without a tool/result, because the next
-// request would show the model a call it never got an answer to and the provider
-// rejects such a history. dsh-go writes each result as the tool finishes, so the gap
-// is narrower -- a call whose tool never ran, or whose result could not be written,
-// still needs an answer.
-func (r *Runner) answerMissingToolResults(sess *session.Session, turn, step int, calls []pendingCall) error {
-	// A handed-off question stays open for the next process.
-	if len(calls) == 0 || r.handoffFor(sess.ID()) {
-		return nil
-	}
-	sequences := make([]int64, 0, len(calls))
-	ids := make(map[int64]string, len(calls))
-	for _, call := range calls {
-		sequences = append(sequences, call.seq)
-		ids[call.seq] = call.block.ID
-	}
-	return sess.AppendMissingToolResults(context.Background(), sequences, func(seq int64) (json.RawMessage, error) {
-		// An interrupted tool may already have had side effects. Mark the
-		// outcome unknown so the model can check before it retries.
-		text, code, name := session.CloserWording(session.CloseCauseInterrupted, true)
-		callID := ids[seq]
-		return session.EncodeData(map[string]any{
-			"turn": turn,
-			"step": step,
-			"message": map[string]any{
-				"id":         session.NewID(),
-				"role":       "tool",
-				"toolCallId": callID,
-				"content":    []any{map[string]any{"type": "text", "text": text}},
-				"source":     map[string]any{"kind": "tool", "callId": callID},
-				"isError":    true,
-			},
-			"error": map[string]any{"name": name, "code": code},
-		})
-	})
 }

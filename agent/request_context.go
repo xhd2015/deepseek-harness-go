@@ -15,6 +15,7 @@ import (
 // the same request. The actual messages are visited one at a time.
 type modelRequestContext struct {
 	runner             *Runner
+	sess               *session.Session
 	snapshot           *session.ModelContextSnapshot
 	tools              json.RawMessage
 	system             string
@@ -43,7 +44,7 @@ func (r *Runner) openRequestContext(ctx context.Context, sess *session.Session, 
 	if err != nil {
 		return nil, err
 	}
-	req := &modelRequestContext{runner: r, system: prompt, span: span, instruction: instruction,
+	req := &modelRequestContext{runner: r, sess: sess, system: prompt, span: span, instruction: instruction,
 		snapshot: snapshot, tools: schema, openToolOrder: -1}
 	if instruction == "" {
 		req.openToolOrder, err = snapshot.OpenToolAssistantOrder(ctx)
@@ -152,6 +153,41 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 	if len(s.attachmentVersions) != 0 {
 		load, changed, untracked = s.requestAttachmentReader()
 	}
+	// Pending tool calls of the assistant message just visited: when a damaged
+	// history leaves one unanswered, a synthetic result is visited right after
+	// the assistant message (before the next user message), because providers
+	// reject a tool_use that has no tool_result. Synthetic messages add no
+	// prefix-digest entry: the checkpoint a replay agrees on was recorded
+	// without them, and both measurement and this walk must agree on the digest.
+	var pendingCalls []string
+	var pendingItem session.ModelContextItem
+	flushPending := func() error {
+		if len(pendingCalls) == 0 {
+			return nil
+		}
+		calls := pendingCalls
+		pendingCalls = nil
+		started := map[string]bool{}
+		if s.sess != nil {
+			found, err := s.sess.StartedToolCallIDs(ctx, calls)
+			if err != nil {
+				s.runner.logf("session %s: read started tool calls: %v", s.sess.ID(), err)
+			} else {
+				started = found
+			}
+		}
+		for _, callID := range calls {
+			message := syntheticToolResultMessage(callID, started[callID])
+			item := session.ModelContextItem{
+				Event: session.Event{Seq: pendingItem.Event.Seq, Type: session.EventToolResult},
+				Order: pendingItem.Order,
+			}
+			if err := visit(item, message, digest, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	walk := func(item session.ModelContextItem) error {
 		if changed != nil {
 			*changed, *untracked = nil, false
@@ -168,6 +204,20 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 		}
 		if historyMessageBytes(message) > llm.RequestBufferLimit {
 			return session.ErrReadBudget
+		}
+		switch message.Role {
+		case "assistant":
+			if err := flushPending(); err != nil {
+				return err
+			}
+			pendingItem = item
+			pendingCalls = toolCallIDsOf(message)
+		case "tool":
+			pendingCalls = removeToolCallID(pendingCalls, message.ToolCallID)
+		default:
+			if err := flushPending(); err != nil {
+				return err
+			}
 		}
 		needsSignatureCheck := message.Role == "assistant" && item.Order != s.openToolOrder && signedReasoning(message)
 		if replay != nil {
@@ -195,9 +245,18 @@ func (s *modelRequestContext) walkHistory(ctx context.Context, digest string, af
 		return visit(item, message, digest, external)
 	}
 	if s.span != (session.SeqRange{}) {
-		return s.snapshot.Walk(ctx, s.span, walk)
+		if err := s.snapshot.Walk(ctx, s.span, walk); err != nil {
+			return err
+		}
+		return nil
 	}
-	return s.snapshot.WalkAfter(ctx, afterOrder, walk)
+	if err := s.snapshot.WalkAfter(ctx, afterOrder, walk); err != nil {
+		return err
+	}
+	// A round still pending at the end of the walk is an open tool round (or a
+	// handoff); the step has not closed it, so no synthetic answer is invented
+	// here. Only a round closed by a following message is answered.
+	return nil
 }
 
 func (s *modelRequestContext) contextMessage(item session.ModelContextItem, load func(string) ([]byte, error)) (llm.Message, bool, bool) {

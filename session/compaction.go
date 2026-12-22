@@ -39,21 +39,33 @@ var (
 )
 
 // CompactionBudget is the pressure an automatic trigger resolved.
+// ThresholdSource names which rule produced ThresholdTokens.
+const (
+	ThresholdSourceRatio    = "ratio"
+	ThresholdSourceAbsolute = "absolute"
+)
+
 type CompactionBudget struct {
 	// ContextWindowTokens is the routed model's capacity.
 	ContextWindowTokens int64 `json:"contextWindowTokens"`
 	// ReservedCompletionTokens is the output budget one request of this route
 	// reserves, DSH's `reservedCompletionTokens`: pressure is measured against the
 	// window minus that reservation, because the answer has to fit too.
-	ReservedCompletionTokens int64 `json:"reservedCompletionTokens"`
-	// HeadroomTokens is the slack kept below the ratio, DSH's `headroomTokens`.
-	HeadroomTokens int64 `json:"headroomTokens"`
+	ReservedCompletionTokens int64 `json:"reservedCompletionTokens"` // HeadroomTokens is the slack kept below the ratio, DSH's `headroomTokens`.
+	HeadroomTokens           int64 `json:"headroomTokens"`
 	// ThresholdRatio is the share of the message budget at which pressure starts.
 	ThresholdRatio float64 `json:"thresholdRatio"`
 	// ThresholdTokens is the pressure at or above which compaction fires.
 	ThresholdTokens int64 `json:"thresholdTokens"`
 	// RetainTokens is what the replacement keeps from the recent end.
 	RetainTokens int64 `json:"retainTokens"`
+	// AbsoluteThresholdTokens is the configured absolute token cap, when one
+	// was set. The effective trigger is the smaller of this and the ratio
+	// budget; recording it lets a reader see both inputs.
+	AbsoluteThresholdTokens int64 `json:"absoluteThresholdTokens,omitempty"`
+	// ThresholdSource names which input produced ThresholdTokens: "ratio" or
+	// "absolute".
+	ThresholdSource string `json:"thresholdSource,omitempty"`
 	// WindowSource names where ContextWindowTokens came from. A window assumed
 	// from the deployment default and one read off the session's own model are
 	// different claims, and recording a compaction against the wrong one is what

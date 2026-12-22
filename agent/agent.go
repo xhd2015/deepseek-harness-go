@@ -211,7 +211,10 @@ type Runner struct {
 	// model the old client map had never heard of, and the next turn failed with
 	// "no client configured" for a route the page had just offered.
 	surface atomic.Pointer[Surface]
-	tools   *ToolExecutor
+	// compactionRules is the caller-configured rule pair, swapped atomically so a
+	// running turn measures one consistent policy.
+	compactionRules atomic.Pointer[CompactionRules]
+	tools           *ToolExecutor
 
 	mu             sync.Mutex
 	cancels        map[string]context.CancelCauseFunc
@@ -378,6 +381,12 @@ func New(cfg Config) *Runner {
 		waking:             map[string]bool{},
 	}
 	created.surface.Store(NewSurface(catalog, clients))
+	if cfg.Compaction != nil {
+		created.compactionRules.Store(&CompactionRules{
+			Percent:        cfg.Compaction.ThresholdRatio,
+			AbsoluteTokens: cfg.Compaction.AbsoluteThresholdTokens,
+		})
+	}
 	// The steer hook closes over the runner for the same reason the approval hook
 	// does: the signal belongs to the session's runner, not to the executor.
 	tools.yieldWait = created.registerYieldWait

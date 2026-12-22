@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/xhd2015/deepseek-harness-go/llm"
 	"github.com/xhd2015/deepseek-harness-go/modelconfig"
@@ -60,6 +61,11 @@ type CompactionConfig struct {
 	RetainRatio float64
 	// HeadroomTokens overrides the default slack below the ratio.
 	HeadroomTokens int64
+	// AbsoluteThresholdTokens is the absolute context size at or above which
+	// automatic compaction triggers, independent of the model window. Zero
+	// leaves the ratio-only budget; the effective trigger is the smaller of
+	// this cap and the ratio budget.
+	AbsoluteThresholdTokens int64
 	// Summarize writes the replacement text. A failure aborts this compaction and
 	// leaves the history untouched, the way DSH's summarize hook does: a fold
 	// without its summary would replace the model's actual history with a line
@@ -73,6 +79,47 @@ type CompactionConfig struct {
 	// last selection, or the legacy answered route), so the summarizer can run
 	// on that model instead of re-deriving one of its own.
 	SummarizeRouteCall SummarizeRouteCall
+}
+
+// CompactionRules is the neutral pair of automatic-compaction rules a caller
+// can set on a running runner. Zero values mean "not set": Percent 0 keeps the
+// configured/default ratio, AbsoluteTokens 0 leaves the ratio as the only
+// trigger. Percent is a fraction of the routed model's window in (0, 1), not a
+// percentage; when both are set the effective trigger is whichever is smaller.
+type CompactionRules struct {
+	Percent        float64 `json:"percent,omitempty"`
+	AbsoluteTokens int64   `json:"absoluteTokens,omitempty"`
+}
+
+// ValidateCompactionRules reports whether a rule set can be applied. Zero is
+// always allowed (unset), Percent must lie strictly in (0, 1) and
+// AbsoluteTokens must not be negative.
+func ValidateCompactionRules(rules CompactionRules) error {
+	if math.IsNaN(rules.Percent) || math.IsInf(rules.Percent, 0) || rules.Percent < 0 || rules.Percent >= 1 {
+		return fmt.Errorf("compaction percent must be a fraction in (0, 1) where 0.8 means 80%% (0 unsets); got %v", rules.Percent)
+	}
+	if rules.AbsoluteTokens < 0 {
+		return fmt.Errorf("compaction absoluteTokens must be zero or positive, where zero means unset; got %d", rules.AbsoluteTokens)
+	}
+	return nil
+}
+
+// CompactionRules returns the rules currently configured on the runner. Zero
+// fields report "not set", never the runner's implicit defaults.
+func (r *Runner) CompactionRules() CompactionRules {
+	rules := r.compactionRules.Load()
+	if rules == nil {
+		return CompactionRules{}
+	}
+	return *rules
+}
+
+// SetCompactionRules replaces the runner's automatic-compaction rules. The
+// value is swapped atomically so a turn measuring its budget reads one
+// consistent policy; the next pre-step check uses it.
+func (r *Runner) SetCompactionRules(rules CompactionRules) {
+	copied := rules
+	r.compactionRules.Store(&copied)
 }
 
 // compactionBudget resolves the pressure numbers one run compares against, for
@@ -117,7 +164,18 @@ func (r *Runner) compactionBudgetFor(opened *session.Session, route SummaryRoute
 	if window <= 0 {
 		return nil
 	}
-	threshold := cfg.ThresholdRatio
+	threshold := 0.0
+	absolute := int64(0)
+	if rules := r.compactionRules.Load(); rules != nil {
+		// A present policy is authoritative even when both fields are zero:
+		// clearing through the rules endpoint must not resurrect the values
+		// the runner was constructed with.
+		threshold = rules.Percent
+		absolute = rules.AbsoluteTokens
+	} else {
+		threshold = cfg.ThresholdRatio
+		absolute = cfg.AbsoluteThresholdTokens
+	}
 	if threshold <= 0 {
 		threshold = compactionThresholdRatio
 	}
@@ -152,13 +210,25 @@ func (r *Runner) compactionBudgetFor(opened *session.Session, route SummaryRoute
 	if thresholdTokens < 0 {
 		thresholdTokens = 0
 	}
+	// An absolute cap is the second, window-independent rule: when it is
+	// smaller than the ratio budget it becomes the trigger, and the retained
+	// tail scales from it so the tail always stays below what fires.
+	retainBase := messageBudget
+	thresholdSource := session.ThresholdSourceRatio
+	if absolute > 0 && absolute < thresholdTokens {
+		thresholdTokens = absolute
+		thresholdSource = session.ThresholdSourceAbsolute
+		retainBase = absolute
+	}
 	return &session.CompactionBudget{
 		ContextWindowTokens:      window,
 		ReservedCompletionTokens: reserved,
 		HeadroomTokens:           headroom,
 		ThresholdRatio:           threshold,
 		ThresholdTokens:          thresholdTokens,
-		RetainTokens:             int64(float64(messageBudget) * retain),
+		RetainTokens:             int64(float64(retainBase) * retain),
+		AbsoluteThresholdTokens:  absolute,
+		ThresholdSource:          thresholdSource,
 		WindowSource:             source,
 	}
 }

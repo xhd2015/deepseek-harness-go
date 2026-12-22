@@ -351,6 +351,14 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		merged := mergeLive(staticCatalog, providers, failures, logf, warnedReplacements)
 		return merged, buildClients(merged, logf)
 	}
+	// The compaction rules are deployment configuration saved by
+	// compaction/rules/set. A file that cannot be read or lies outside the
+	// valid ranges fails boot instead of silently reverting to defaults.
+	compactionRules, err := api.LoadCompactionRules(opts.DataDir)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
 	var live *liveSurface
 	// The session store is handed to the runner as well: compaction and the
 	// manual /compact path open a session by id, with no handle in hand.
@@ -383,7 +391,11 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		// nothing, the way DSH's summarizer does: a fold without its summary would
 		// replace the model's history with a line saying a fold happened, and the log
 		// would then call a failure a success.
-		Compaction: &agent.CompactionConfig{ContextWindowTokens: compactionWindow(catalog)},
+		Compaction: &agent.CompactionConfig{
+			ContextWindowTokens:     compactionWindow(catalog),
+			ThresholdRatio:          compactionRules.Percent,
+			AbsoluteThresholdTokens: compactionRules.AbsoluteTokens,
+		},
 		// Scheduled tasks live in the Host's storages directory; the runner only
 		// needs the service to answer the four tools.
 		Schedule: scheduleService,
@@ -482,6 +494,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		DSHHome:     opts.DataDir,
 		Workspaces:  workspaces,
 		Drafts:      drafts,
+		SaveCompactionRules: func(rules agent.CompactionRules) error {
+			return api.SaveCompactionRules(opts.DataDir, rules)
+		},
 		ReloadModels: func(path string) (*modelconfig.Catalog, map[string]*llm.Client, error) {
 			return buildModelSurface(Options{
 				DataDir:   opts.DataDir,

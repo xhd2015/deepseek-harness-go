@@ -40,6 +40,14 @@ DSH references are to `packages/compaction/compaction-basic/src/`,
 
 A tool result pruned later in the log keeps its original position in the message list. Compaction selects nodes in that order for pairing, summary replay, and the recorded replacement. The commit checks that the selected nodes still match before it writes the summary.
 
+dsh-go also serves an eluc-configurable absolute threshold through
+`compaction/rules` and `compaction/rules/set` (`AbsoluteThresholdTokens`).
+When it is smaller than the ratio budget it becomes the trigger, the retained
+tail scales from it so it stays below the trigger, and the recorded budget
+carries `absoluteThresholdTokens` and `thresholdSource` (`ratio` or
+`absolute`). Node DSH has no equivalent setting, so this is an extension of the
+budget, not a parity gap.
+
 ### Why the summarizer route departs from DSH
 
 DSH's `conversationTarget` prefers the answered route. That is wrong after a

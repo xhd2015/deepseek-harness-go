@@ -68,6 +68,9 @@ type Config struct {
 	EventWait time.Duration
 	// SaveDefaultModel persists models/selectDefaultModel.
 	SaveDefaultModel func(selection modelconfig.Selection) error
+	// SaveCompactionRules persists compaction/rules/set. Nil keeps the rules in
+	// memory for this process only, like SaveDefaultModel.
+	SaveCompactionRules func(rules agent.CompactionRules) error
 	// SetDefaultModel applies a new deployment default for sessions created
 	// after this call.
 	SetDefaultModel func(selection modelconfig.Selection)
@@ -282,6 +285,10 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.compaction(args)
 	case "session/compactionSummary":
 		return s.compactionSummary(args)
+	case "compaction/rules":
+		return s.compactionRules(args)
+	case "compaction/rules/set":
+		return s.setCompactionRules(args)
 	case "session/compactIntoNew":
 		return s.compactIntoNew(args)
 	case "workspace/archiveSession":

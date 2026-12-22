@@ -352,10 +352,65 @@ func TestAnthropicCompleteReportsProviderErrorEvent(t *testing.T) {
 	defer server.Close()
 
 	client := New(Config{BaseURL: server.URL, Protocol: ProtocolAnthropicMessages, Model: "m"})
-	_, err := client.Complete(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	// One attempt only: an in-stream overloaded_error is now SERVER, which the
+	// retry policy repeats. The retry loop is exercised in the agent package.
+	_, err := client.Stream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
 	var failure *Failure
-	if !errors.As(err, &failure) || failure.Code != "PI_AI_ERROR" || failure.Message != "busy" {
-		t.Fatalf("error = %v, want PROVIDER busy", err)
+	if !errors.As(err, &failure) || failure.Code != "SERVER" || failure.Message != "busy" {
+		t.Fatalf("error = %v, want SERVER busy", err)
+	}
+}
+
+func TestAnthropicStreamErrorEventClassification(t *testing.T) {
+	cases := map[string]struct {
+		eventType string
+		code      string
+		message   string
+		wantCode  string
+	}{
+		"proxy empty stream":          {"api_error", "", "Command Code stream ended with no content", "SERVER"},
+		"overloaded":                  {"overloaded_error", "", "busy", "SERVER"},
+		"no type":                     {"", "", "busy", "SERVER"},
+		"rate limit":                  {"rate_limit_error", "", "slow down", "RATE_LIMIT"},
+		"authentication":              {"authentication_error", "", "bad key", "AUTH"},
+		"permission":                  {"permission_error", "", "denied", "AUTH"},
+		"invalid request":             {"invalid_request_error", "", "bad request", "INVALID_REQUEST"},
+		"quota wording":               {"api_error", "", "insufficient_quota", "QUOTA"},
+		"context overflow wording":    {"api_error", "", "prompt is too long for this model", "CONTEXT_WINDOW_EXCEEDED"},
+		"invalid tool arguments code": {"api_error", "INVALID_TOOL_ARGUMENTS", "tool input was not completed", "INVALID_TOOL_ARGUMENTS"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			errorObj := map[string]any{"message": tc.message}
+			if tc.eventType != "" {
+				errorObj["type"] = tc.eventType
+			}
+			if tc.code != "" {
+				errorObj["code"] = tc.code
+			}
+			payload, err := json.Marshal(map[string]any{"type": "error", "error": errorObj})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("event: error\ndata: " + string(payload) + "\n\n"))
+			}))
+			defer server.Close()
+
+			client := New(Config{BaseURL: server.URL, Protocol: ProtocolAnthropicMessages, Model: "m"})
+			_, err = client.Stream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}}, nil)
+			var failure *Failure
+			if !errors.As(err, &failure) {
+				t.Fatalf("error = %v, want *Failure", err)
+			}
+			if failure.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", failure.Code, tc.wantCode)
+			}
+			if failure.Message != tc.message {
+				t.Fatalf("message = %q, want %q", failure.Message, tc.message)
+			}
+		})
 	}
 }
 

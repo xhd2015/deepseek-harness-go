@@ -282,3 +282,70 @@ data: {"type":"error","error":{"type":"api_error","code":"INVALID_TOOL_ARGUMENTS
 		})
 	}
 }
+
+// emptyStreamModel answers the first request with the in-band error an
+// llm-proxy Command Code route sends when the upstream stream ends with no
+// content, then streams a complete answer.
+type emptyStreamModel struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (m *emptyStreamModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	m.calls++
+	call := m.calls
+	m.mu.Unlock()
+	w.Header().Set("Content-Type", "text/event-stream")
+	if call == 1 {
+		_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Command Code stream ended with no content\"}}\n\n"))
+		return
+	}
+	_, _ = w.Write([]byte(anthropicWhole("done")))
+}
+
+func (m *emptyStreamModel) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+// TestRetryInStreamAnthropicError pins the DSH alignment: an in-band api_error
+// with no HTTP status is a SERVER failure, which the retry policy repeats, so
+// the turn recovers instead of ending on the first empty upstream stream.
+func TestRetryInStreamAnthropicError(t *testing.T) {
+	model := &emptyStreamModel{}
+	runner, opened := anthropicRetryFixture(t, model, llm.RetryPolicy{InitialDelayMs: 1, MaxDelayMs: 2})
+	if err := runRetryTurn(t, runner, opened); err != nil {
+		t.Fatalf("in-stream api_error was not retried: %v", err)
+	}
+	scheduled, started := retryEvents(opened.Events())
+	if scheduled != 1 || started != 1 {
+		t.Fatalf("retry events = %d/%d, want 1/1", scheduled, started)
+	}
+	if got := model.callCount(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+	var failure struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	for _, event := range opened.Events() {
+		if event.Type != session.EventLlmRetry {
+			continue
+		}
+		var record struct {
+			Failure struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"failure"`
+		}
+		if err := json.Unmarshal(event.Data, &record); err != nil {
+			t.Fatal(err)
+		}
+		failure.Code, failure.Message = record.Failure.Code, record.Failure.Message
+	}
+	if failure.Code != "SERVER" || failure.Message != "Command Code stream ended with no content" {
+		t.Fatalf("retry failure = %+v, want SERVER with the provider message", failure)
+	}
+}

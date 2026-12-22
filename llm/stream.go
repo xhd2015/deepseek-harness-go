@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -881,6 +882,7 @@ type wireAnthropicEvent struct {
 	Usage      *anthropicUsage `json:"usage"`
 	StopReason string          `json:"stop_reason"`
 	Error      *struct {
+		Type    string `json:"type"`
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -1067,15 +1069,14 @@ func (s *anthropicStreamState) event(payload []byte) error {
 		return s.finish()
 	case "error":
 		message := "provider error"
+		errType, errCode := "", ""
 		if event.Error != nil {
 			if event.Error.Message != "" {
 				message = event.Error.Message
 			}
-			if event.Error.Code == codeInvalidToolArguments {
-				return &Failure{Code: codeInvalidToolArguments, Message: message}
-			}
+			errType, errCode = event.Error.Type, event.Error.Code
 		}
-		return streamProviderFailure(message)
+		return anthropicStreamFailure(errType, errCode, message)
 	}
 	return nil
 }
@@ -2322,6 +2323,46 @@ func streamProviderFailure(message string) *Failure {
 	}
 	return &Failure{Code: "PI_AI_ERROR", Message: message}
 }
+
+// anthropicStreamFailure classifies an error the Anthropic Messages wire
+// reported in the stream itself instead of through an HTTP status. DSH's
+// providerError reads the same `error.type` vocabulary when an in-band
+// Messages error arrives with no status: auth and invalid-request types keep
+// their condition, an exhausted quota is QUOTA, a rate limit is RATE_LIMIT,
+// and api_error/overloaded_error -- or an error that names no type -- is a
+// provider-side SERVER failure. SERVER is in the retry policy, so an empty
+// upstream stream a proxy reports as `api_error` is repeated instead of
+// ending the turn.
+func anthropicStreamFailure(errType, code, message string) *Failure {
+	if code == codeInvalidToolArguments {
+		return &Failure{Code: codeInvalidToolArguments, Message: message}
+	}
+	detail := strings.TrimSpace(errType + " " + code + " " + message)
+	switch strings.ToLower(strings.TrimSpace(errType)) {
+	case "authentication_error", "permission_error":
+		return &Failure{Code: "AUTH", Message: message}
+	}
+	if quotaExceededWording.MatchString(detail) {
+		return &Failure{Code: "QUOTA", Message: message}
+	}
+	if strings.EqualFold(strings.TrimSpace(errType), "rate_limit_error") || rateLimitWording.MatchString(detail) {
+		return &Failure{Code: "RATE_LIMIT", Message: message}
+	}
+	if contextWindowExceeded(detail) {
+		return &Failure{Code: CodeContextWindowExceeded, Message: message}
+	}
+	if strings.EqualFold(strings.TrimSpace(errType), "invalid_request_error") {
+		return &Failure{Code: "INVALID_REQUEST", Message: message}
+	}
+	return &Failure{Code: "SERVER", Message: message}
+}
+
+// quotaExceededWording and rateLimitWording mirror DSH's isQuotaExceededError
+// and its rate-limit rule so an in-band Messages error and an HTTP refusal
+// land on the same failure code.
+var quotaExceededWording = regexp.MustCompile(`(?i)(?:\binsufficient[\s_-]+(?:quota|balance|credits?)\b|\b(?:quota|usage[\s_-]+limit)[\s_-]+(?:exceeded|exhausted|reached)\b|\bexceed(?:ed|s)?[\s_-]+(?:(?:your|the)[\s_-]+)?(?:current[\s_-]+)?quota\b|\b(?:balance|credits?)[\s_-]+(?:exhausted|depleted)\b|\bout[\s_-]+of[\s_-]+(?:credits?|budget)\b)`)
+
+var rateLimitWording = regexp.MustCompile(`(?i)rate.?limit`)
 
 func contextWindowExceeded(message string) bool {
 	lower := strings.ToLower(message)

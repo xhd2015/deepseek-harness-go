@@ -15,8 +15,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
 // UnitName and UnitVersion identify the persisted unit.
@@ -129,6 +132,7 @@ func (r *Registry) load() error {
 		}
 		item := &Workspace{ID: id}
 		item.Path, _ = record["path"].(string)
+		item.Path = normalizePath(item.Path)
 		item.Title, _ = record["title"].(string)
 		if item.Title == "" {
 			item.Title = filepath.Base(item.Path)
@@ -185,7 +189,7 @@ func (r *Registry) persistLocked() error {
 			ids = []string{}
 		}
 		records[item.ID] = map[string]any{
-			"path":       item.Path,
+			"path":       pathfmt.FoldHome(item.Path),
 			"title":      item.Title,
 			"sessionIds": ids,
 			"createdAt":  item.CreatedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
@@ -215,7 +219,10 @@ func (r *Registry) Add(path string) (*Workspace, bool) {
 	if path == "" {
 		return nil, false
 	}
-	path = filepath.Clean(path)
+	path = normalizePath(path)
+	if path == "" {
+		return nil, false
+	}
 	r.mu.Lock()
 	for _, item := range r.items {
 		if item.Path == path {
@@ -256,7 +263,7 @@ func (r *Registry) SetSessions(path string, ids []string) {
 	if path == "" {
 		return
 	}
-	path = filepath.Clean(path)
+	path = normalizePath(path)
 	r.mu.Lock()
 	changed := false
 	for _, item := range r.items {
@@ -296,7 +303,7 @@ func (r *Registry) Touch(path string) {
 	if path == "" {
 		return
 	}
-	path = filepath.Clean(path)
+	path = normalizePath(path)
 	r.mu.Lock()
 	found := false
 	for _, item := range r.items {
@@ -369,6 +376,17 @@ func (r *Registry) notify() {
 func IDOf(path string) string {
 	sum := sha256.Sum256([]byte(path))
 	return "ws-" + hex.EncodeToString(sum[:6])
+}
+
+// normalizePath expands a portable "~/..." spelling and cleans the path so a
+// workspace registered by its portable form matches one registered by its
+// absolute path.
+func normalizePath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(pathfmt.ExpandHome(path))
 }
 
 // NewID returns a random lowercase UUID v4 string.

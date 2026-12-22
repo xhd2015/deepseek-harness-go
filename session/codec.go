@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+
+	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
 // SurfaceOp is one DeepSeek Harness surface marker: either the literal
@@ -109,6 +111,7 @@ func DecodeHeader(raw []byte) (Header, error) {
 	if header.DelegationDepth < 0 {
 		return Header{}, fmt.Errorf("session: header delegationDepth must not be negative")
 	}
+	header.Cwd = pathfmt.ExpandHome(header.Cwd)
 	if header.Cwd != "" && !filepath.IsAbs(header.Cwd) {
 		return Header{}, fmt.Errorf("session: header cwd %q is not absolute", header.Cwd)
 	}
@@ -120,7 +123,9 @@ func DecodeHeader(raw []byte) (Header, error) {
 
 // EncodeHeader marshals one physical header line.
 func EncodeHeader(header Header) ([]byte, error) {
-	return json.Marshal(header)
+	stored := header
+	stored.Cwd = pathfmt.FoldHome(header.Cwd)
+	return json.Marshal(stored)
 }
 
 var envelopeKeys = map[string]bool{

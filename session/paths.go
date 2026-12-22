@@ -2,11 +2,14 @@ package session
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
 // Compression is the physical encoding of a session artifact.
@@ -85,6 +88,7 @@ func ProjectKey(cwd string) string {
 	if cwd == "" {
 		return NoCwdDir
 	}
+	cwd = portableProjectPath(cwd)
 	var readable strings.Builder
 	separatorRun := false
 	for _, unit := range utf16.Encode([]rune(cwd)) {
@@ -111,6 +115,34 @@ func ProjectKey(cwd string) string {
 		slug = slug[:MaxProjectSlug]
 	}
 	return "--" + slug + "--"
+}
+
+// portableProjectPath folds this machine's home prefix to "~" while preserving
+// the rest of the spelling (including a trailing separator), so the project
+// directory name is independent of which home prefix (host or pod) created it.
+func portableProjectPath(cwd string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return cwd
+	}
+	if cwd == home {
+		return "~"
+	}
+	prefix := home + string(filepath.Separator)
+	if strings.HasPrefix(cwd, prefix) {
+		return "~" + strings.TrimPrefix(cwd, home)
+	}
+	return cwd
+}
+
+// normalizeCwd expands a leading "~" and trims surrounding space while leaving
+// an absolute path otherwise as written.
+func normalizeCwd(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	return pathfmt.ExpandHome(cwd)
 }
 
 // Slug is kept for callers that only need the project directory component.

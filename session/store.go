@@ -214,6 +214,7 @@ func (s *Store) create(cwd, agentPreset, forcedID string) (*Session, error) {
 			cwd = current
 		}
 	}
+	cwd = normalizeCwd(cwd)
 	dir, err := SessionDir(s.root, cwd, id)
 	if err != nil {
 		return nil, err
@@ -352,6 +353,7 @@ func (s *Store) createSeeded(cwd string, parent Header, appendSeed func(*Session
 	defer s.createMu.Unlock()
 
 	id := SessionPrefix + NewID()
+	cwd = normalizeCwd(cwd)
 	dir, err := SessionDir(s.root, cwd, id)
 	if err != nil {
 		return nil, err
@@ -578,7 +580,7 @@ func rewriteIdentity(selected artifact, header Header) error {
 // sameCwd compares working directories after cleaning so a retry with a
 // relative spelling still matches the header written by the first call.
 func sameCwd(a, b string) bool {
-	return filepath.Clean(a) == filepath.Clean(b)
+	return filepath.Clean(normalizeCwd(a)) == filepath.Clean(normalizeCwd(b))
 }
 
 // Forget drops the cached handle for a session without closing it; callers

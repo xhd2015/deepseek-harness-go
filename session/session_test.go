@@ -175,9 +175,11 @@ func TestBaselineEmptySessionUsesMinusOne(t *testing.T) {
 }
 
 func TestSlugIsStableAndFilesystemSafe(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	cases := map[string]string{
-		"/Users/xhd2015/tmp/tzi": "--Users-xhd2015-tmp-tzi--",
-		"/":                      "--root--",
+		filepath.Join(home, "tmp", "tzi"): "--~007E-tmp-tzi--",
+		"/":                               "--root--",
 	}
 	for input, want := range cases {
 		got := Slug(input)

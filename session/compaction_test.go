@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -345,11 +346,12 @@ func TestCompactNamesTheCommandOnEveryEvent(t *testing.T) {
 	}
 }
 
-// TestFailCompactionWritesStartAndEnd: an attempt that produced no summary is a
-// start and an end carrying the reason, and nothing more. DSH records the failed
-// attempt the same way (compaction-basic/src/region.ts), which is what lets a
+// TestFailCompactionClosesTheBracket: an attempt opened by BeginCompaction that
+// produced no summary is one end carrying the reason, and nothing more. DSH
+// writes compaction/start before summarizing and closes it with compaction/end
+// carrying the error (compaction-basic/src/region.ts), which is what lets a
 // reader answer "why is there no summary" instead of "there is none".
-func TestFailCompactionWritesStartAndEnd(t *testing.T) {
+func TestFailCompactionClosesTheBracket(t *testing.T) {
 	opened := newProjectionSession(t)
 	for i := 0; i < 4; i++ {
 		if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
@@ -360,6 +362,12 @@ func TestFailCompactionWritesStartAndEnd(t *testing.T) {
 		}
 	}
 	before := len(opened.Events())
+	if err := opened.BeginCompaction(CompactionInput{
+		CompactionID:    "compaction-failed",
+		SourceCommandID: "command-9",
+	}); err != nil {
+		t.Fatalf("begin compaction: %v", err)
+	}
 	if err := opened.FailCompaction(CompactionFailureInput{
 		CompactionID:    "compaction-failed",
 		SourceCommandID: "command-9",
@@ -412,5 +420,27 @@ func TestFailCompactionRequiresAReason(t *testing.T) {
 	}
 	if err := opened.FailCompaction(CompactionFailureInput{Error: "boom"}); err == nil {
 		t.Fatal("a failure with no compaction id was accepted")
+	}
+}
+
+// TestBeginCompactionWritesStartBeforeSummary pins the durable lock: start is
+// appended before a summarizer can run, and a second begin is refused while the
+// first bracket is open.
+func TestBeginCompactionWritesStartBeforeSummary(t *testing.T) {
+	opened := newProjectionSession(t)
+	if err := opened.BeginCompaction(CompactionInput{CompactionID: "c-early"}); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if state := FoldCompaction(opened.Events()); !state.Started || len(state.CompactedSeqs) != 0 {
+		t.Fatalf("state after begin = %+v", state)
+	}
+	if err := opened.BeginCompaction(CompactionInput{CompactionID: "c-second"}); !errors.Is(err, ErrCompactionActive) {
+		t.Fatalf("second begin = %v, want ErrCompactionActive", err)
+	}
+	if err := opened.FailCompaction(CompactionFailureInput{CompactionID: "c-early", Error: "cancelled"}); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+	if state := FoldCompaction(opened.Events()); state.Started {
+		t.Fatal("a closed bracket still read as started")
 	}
 }

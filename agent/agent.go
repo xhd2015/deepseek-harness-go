@@ -246,6 +246,11 @@ type Runner struct {
 	// maintenance marks a session whose agent is busy with work that opens no turn.
 	maintenance        map[string]bool
 	maintenanceCancels map[string]context.CancelCauseFunc
+	// maintenanceWake latches prompt/notice wakes during maintenance, the Go
+	// counterpart of DSH's maintenance.wakeRequested. It is consumed when the
+	// maintenance job settles (success or failure), after which queued input opens
+	// the next turn.
+	maintenanceWake map[string]bool
 	// approvals carries pending escalation questions between a tool call and the
 	// page that answers it.
 	approvals *approvalGate
@@ -363,6 +368,7 @@ func New(cfg Config) *Runner {
 		paused:             map[string]bool{},
 		maintenance:        map[string]bool{},
 		maintenanceCancels: map[string]context.CancelCauseFunc{},
+		maintenanceWake:    map[string]bool{},
 		pendingNotices:     map[string][]string{},
 		pendingFollowup:    map[string]bool{},
 		approvals:          newApprovalGate(),
@@ -464,8 +470,10 @@ func (r *Runner) SetOnStatus(callback func(sessionID string, running bool)) {
 	r.mu.Unlock()
 }
 
-// Start begins a turn in the background. It reports false when a turn is
-// already running for the session.
+// Start begins a turn in the background. It reports false only when the prompt
+// could not be accepted at all. A session already running a turn or held by a
+// maintenance job accepts the prompt into its durable inbox and returns true; the
+// queued message opens the next turn when that activity settles.
 func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	id := req.Session.ID()
 	r.mu.Lock()
@@ -474,32 +482,53 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 		return true
 	}
 	if _, running := r.cancels[id]; running {
-		r.mu.Unlock()
 		// Busy is not an error: the prompt waits in the queue its mode names, the
-		// way DSH's inbox does. Returning false here used to make the page show a
-		// failure for a prompt that should simply have waited.
+		// way DSH's inbox does. The turn claims it at its next boundary.
 		if err := r.enqueue(req.Session, req); err != nil {
 			r.logf("session %s: enqueue prompt: %v", id, err)
+			r.mu.Unlock()
 			return false
 		}
+		r.mu.Unlock()
 		return true
 	}
 	if r.maintenance[id] {
-		// Maintenance needs the agent to itself: a turn opening here would read a
-		// surface the job is rewriting.
+		// Maintenance owns the agent until it settles. A prompt waits in the inbox
+		// and the release wakes it; a continuation has no durable message to queue,
+		// so it is latched for the wake pass instead.
+		r.maintenanceWake[id] = true
+		if req.Continuation {
+			r.mu.Unlock()
+			return false
+		}
+		// No turn is running, so there is no step to join: a steer waits as the
+		// next turn's message, exactly like a queued prompt.
+		if req.Mode == QueueNextStep {
+			req.Mode = QueueNextTurn
+		}
+		if err := r.enqueue(req.Session, req); err != nil {
+			r.logf("session %s: enqueue prompt during maintenance: %v", id, err)
+			r.mu.Unlock()
+			return false
+		}
 		r.mu.Unlock()
-		return false
+		return true
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	r.cancels[id] = cancel
 	req.Session.SetBusy(true)
 	r.notifyStatusLocked(id, true)
-	r.mu.Unlock()
 
 	// The session's opening rows precede the first prompt's queue row, the way DSH
 	// records them when the session is created rather than at its first turn.
 	if err := r.ensurePreamble(req.Session); err != nil {
 		r.logf("session %s: preamble: %v", id, err)
+		r.mu.Lock()
+		delete(r.cancels, id)
+		req.Session.SetBusy(false)
+		r.notifyStatusLocked(id, false)
+		r.mu.Unlock()
+		return false
 	}
 	// The prompt is recorded before the turn opens and taken back out as the
 	// turn's first claim: a queue row, then the claim that moves it into the
@@ -521,7 +550,17 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 			return false
 		}
 	}
+	r.mu.Unlock()
+	r.launchTurn(ctx, req)
+	return true
+}
 
+// launchTurn runs the reserved turn and leaves the session idle afterwards. The
+// wake pass drains input that arrived during the race between the turn's last
+// queue read and its release, or starts the notice/follow-up turn that was
+// latched behind it.
+func (r *Runner) launchTurn(ctx context.Context, req PromptRequest) {
+	id := req.Session.ID()
 	go func() {
 		stopQueue := false
 		defer func() {
@@ -532,12 +571,87 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 			r.notifyStatusLocked(id, false)
 			r.mu.Unlock()
 			if !stopQueue {
-				r.wakeIdle(req.Session)
+				if ctx.Err() == nil {
+					r.wakeAfterIdle(req.Session)
+				} else {
+					// A paused or cancelled turn keeps its inbox for the reader; only
+					// the non-prompt wake paths (notices, committed follow-ups) run.
+					r.wakeIdle(req.Session)
+				}
 			}
 		}()
 		stopQueue = r.run(ctx, req)
 	}()
-	return true
+}
+
+// inboxHasPending reports whether the session's durable inbox holds input that
+// still owes a turn.
+func (r *Runner) inboxHasPending(sess *session.Session) bool {
+	state, err := r.inboxState(sess)
+	if err != nil {
+		return false
+	}
+	return len(state.NextTurn) > 0 || len(state.NextStep) > 0
+}
+
+// wakeAfterIdle resumes the work a settled turn or maintenance job may have
+// latched: a queued prompt first, then the notice/follow-up path.
+func (r *Runner) wakeAfterIdle(sess *session.Session) {
+	if sess == nil {
+		return
+	}
+	id := sess.ID()
+	r.mu.Lock()
+	if _, running := r.cancels[id]; running || r.maintenance[id] || r.waking[id] {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	if r.inboxHasPending(sess) {
+		r.startQueuedTurn(sess)
+		return
+	}
+	r.wakeIdle(sess)
+}
+
+// startQueuedTurn opens one turn for input that is already durable in the
+// session's inbox. It is the release point of maintenance and the safety net
+// for a queue message that landed after a turn read the queue empty.
+func (r *Runner) startQueuedTurn(sess *session.Session) {
+	id := sess.ID()
+	r.mu.Lock()
+	if _, running := r.cancels[id]; running || r.maintenance[id] || r.waking[id] {
+		r.mu.Unlock()
+		return
+	}
+	state, err := r.inboxState(sess)
+	if err != nil || (len(state.NextTurn) == 0 && len(state.NextStep) == 0) {
+		r.mu.Unlock()
+		return
+	}
+	var req PromptRequest
+	if len(state.NextTurn) > 0 {
+		claimed, ok, claimErr := r.claimNextTurnPrompt(sess)
+		if claimErr != nil {
+			r.logf("session %s: claim queued prompt: %v", id, claimErr)
+			r.mu.Unlock()
+			return
+		}
+		if ok {
+			req = promptFromInboxMessage(sess, claimed)
+		}
+	}
+	if req.Session == nil {
+		// Only steered input is waiting: the turn claims it at its first step and
+		// opens as a continuation, with no opening prompt of its own.
+		req = PromptRequest{Session: sess, Continuation: true}
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	r.cancels[id] = cancel
+	sess.SetBusy(true)
+	r.notifyStatusLocked(id, true)
+	r.mu.Unlock()
+	r.launchTurn(ctx, req)
 }
 
 // notifyStatusLocked reports one transition while the runner lock serializes
@@ -548,10 +662,15 @@ func (r *Runner) notifyStatusLocked(sessionID string, running bool) {
 	}
 }
 
-// Cancel aborts a running turn and reports whether one was running.
+// Cancel aborts a running turn or a maintenance job and reports whether either
+// was active. The durable inbox is kept, so a prompt waiting behind the stopped
+// activity runs once the runner settles.
 func (r *Runner) Cancel(sessionID string) bool {
 	r.mu.Lock()
 	cancel, ok := r.cancels[sessionID]
+	if !ok {
+		cancel, ok = r.maintenanceCancels[sessionID]
+	}
 	r.mu.Unlock()
 	if !ok {
 		return false
@@ -567,6 +686,7 @@ func (r *Runner) Close() {
 	r.cancels = map[string]context.CancelCauseFunc{}
 	maintenance := r.maintenanceCancels
 	r.maintenanceCancels = map[string]context.CancelCauseFunc{}
+	r.maintenanceWake = map[string]bool{}
 	r.instructionCache = nil
 	r.stepTouches = nil
 	r.mu.Unlock()
@@ -807,6 +927,11 @@ func (r *Runner) wakeIdle(sess *session.Session) {
 	id := sess.ID()
 	r.mu.Lock()
 	if _, running := r.cancels[id]; running || r.waking[id] {
+		r.mu.Unlock()
+		return
+	}
+	if r.maintenance[id] {
+		r.maintenanceWake[id] = true
 		r.mu.Unlock()
 		return
 	}

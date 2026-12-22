@@ -143,12 +143,18 @@ func (s *Service) commandsExecute(args json.RawMessage) (any, error) {
 			Model:           modelSuggestion,
 		})
 		if compactErr != nil {
-			if !compacted && errors.Is(compactErr, agent.ErrCompactionSummary) {
+			switch {
+			case errors.Is(compactErr, agent.ErrCompactionBusy):
+				return settle("error", "Compaction is unavailable because this process has an active compaction, or the agent is not idle.", 0)
+			case errors.Is(compactErr, agent.ErrCompactionCancelled):
+				return settle("error", "Compaction cancelled.", 0)
+			case !compacted && errors.Is(compactErr, agent.ErrCompactionSummary):
 				// DSH's own wording (packages/compaction/command-compact): the row
 				// says what happened, the recorded attempt carries the reason.
 				return settle("error", "Compaction could not produce a useful summary. The attempt is recorded in the session log.", 0)
+			default:
+				return settle("error", compactErr.Error(), 0)
 			}
-			return settle("error", compactErr.Error(), 0)
 		}
 		if !compacted {
 			return settle("success", "No compactable history yet.", 0)

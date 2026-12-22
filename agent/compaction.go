@@ -21,6 +21,19 @@ import (
 // ErrCompactionSummary marks an unavailable, failed, or insufficient checkpoint.
 var ErrCompactionSummary = errors.New("compaction could not produce a useful summary")
 
+// Compaction lifecycle sentinels classify the other expected outcomes an API
+// caller acts on: the agent was busy, the span moved under the summary, or the
+// maintenance activity was cancelled.
+var (
+	// ErrCompactionBusy marks a manual compaction refused because a turn or another
+	// compaction owns the agent.
+	ErrCompactionBusy = errors.New("compaction is unavailable while the agent is busy")
+	// ErrCompactionChanged marks a selected span that changed during summarization.
+	ErrCompactionChanged = errors.New("the compacted history changed during compaction")
+	// ErrCompactionCancelled marks a compaction aborted by the maintenance activity.
+	ErrCompactionCancelled = errors.New("compaction was cancelled")
+)
+
 // Compaction defaults, matching DSH's basic backend.
 const (
 	// compactionThresholdRatio is the share of the window at which pressure
@@ -340,6 +353,21 @@ func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Se
 	}
 	window := int64(route.Route.ContextWindow)
 	id := "compaction-" + session.NewID()
+	// DSH writes compaction/start before summarization: the durable marker is the
+	// compaction lock while the model call is in flight (compaction-basic/src/
+	// region.ts). It precedes fit and summarize so every later failure closes this
+	// one bracket with exactly one compaction/end.
+	if err := opened.BeginCompaction(session.CompactionInput{
+		CompactionID:    id,
+		Turn:            turn,
+		Budget:          budget,
+		SourceCommandID: sourceCommandID,
+	}); err != nil {
+		if errors.Is(err, session.ErrCompactionActive) {
+			return false, fmt.Errorf("%w: %v", ErrCompactionBusy, err)
+		}
+		return false, err
+	}
 	selected, err = r.fitSummaryNodes(ctx, opened, selected, window)
 	if err != nil {
 		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
@@ -351,12 +379,16 @@ func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Se
 	if budget != nil {
 		pressure, _, _ := r.pressureTokens(opened)
 		if err := checkpointOnlyRefusal(selected, budget, pressure); err != nil {
-			return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
+			return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 		}
 	}
 	span := session.SeqRange{Start: selected[0].Seq, End: selected[len(selected)-1].Seq}
 	summary, call, err := r.summarizeForCompaction(ctx, opened, span, route)
 	if err != nil {
+		if ctx.Err() != nil {
+			failure := r.closeCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
+			return false, fmt.Errorf("%w: %v", ErrCompactionCancelled, failure)
+		}
 		return false, r.recordCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
 	}
 	tokenCount := int64(0)
@@ -384,7 +416,7 @@ func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Se
 		tokens, source, anchorSeq := r.pressureTokens(opened)
 		pressure = &session.CompactionPressure{Tokens: tokens, Source: source, AnchorSeq: anchorSeq}
 	}
-	if err := opened.Compact(session.CompactionInput{
+	if err := opened.CommitCompaction(session.CompactionInput{
 		CompactionID:       id,
 		Turn:               turn,
 		Budget:             budget,
@@ -403,7 +435,11 @@ func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Se
 		InputChars:         call.InputChars,
 		InputTruncated:     call.InputTruncated,
 	}); err != nil {
-		return false, fmt.Errorf("%w: %v", ErrCompactionSummary, err)
+		failure := r.closeCompactionFailure(opened, budget, turn, sourceCommandID, id, err)
+		if errors.Is(err, session.ErrCompactionChanged) {
+			return false, fmt.Errorf("%w: %w: %v", ErrCompactionSummary, ErrCompactionChanged, failure)
+		}
+		return false, fmt.Errorf("%w: %v", ErrCompactionSummary, failure)
 	}
 	if budget != nil && budget.RetainTokens > 0 {
 		r.logf("session %s: compacted span %d..%d, window %d tokens (%s), retain target %d",
@@ -418,8 +454,9 @@ func (r *Runner) compactSurfaceWithRoute(ctx context.Context, opened *session.Se
 	return true, r.compactionResultCheck(opened, budget)
 }
 
-// recordCompactionFailure closes the failed attempt without replacing its span.
-func (r *Runner) recordCompactionFailure(opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID, id string, err error) error {
+// closeCompactionFailure closes the bracket opened by compactSurfaceWithRoute
+// without replacing its span, preserving the original cause.
+func (r *Runner) closeCompactionFailure(opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID, id string, err error) error {
 	r.logf("session %s: summarize span: %v", opened.ID(), err)
 	if recordErr := opened.FailCompaction(session.CompactionFailureInput{
 		CompactionID: id, Turn: turn, Budget: budget, SourceCommandID: sourceCommandID,
@@ -427,7 +464,13 @@ func (r *Runner) recordCompactionFailure(opened *session.Session, budget *sessio
 	}); recordErr != nil {
 		err = fmt.Errorf("%v (failed to record compaction: %w)", err, recordErr)
 	}
-	return fmt.Errorf("%w: %v", ErrCompactionSummary, err)
+	return err
+}
+
+// recordCompactionFailure closes the failed attempt without replacing its span
+// and reports it as the compaction failure class.
+func (r *Runner) recordCompactionFailure(opened *session.Session, budget *session.CompactionBudget, turn *int64, sourceCommandID, id string, err error) error {
+	return fmt.Errorf("%w: %v", ErrCompactionSummary, r.closeCompactionFailure(opened, budget, turn, sourceCommandID, id, err))
 }
 
 // compactionResultCheck reports the session as unusable when the surface still
@@ -610,29 +653,37 @@ func (r *Runner) Compact(sessionID string, opts CompactOptions) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if r.Busy(sessionID) {
-		return false, fmt.Errorf("compaction is unavailable while a turn is running; wait for it to finish")
-	}
-	// The manual path prunes too, for the same reason the automatic one does: a
-	// user who asked for a smaller session gets the cheap win first.
-	if _, err := r.PruneSession(opened); err != nil {
-		return false, err
-	}
-	route, err := r.compactionChoice(opened, opts.Model)
+	var compacted bool
+	err = r.RunMaintenance(opened, func(ctx context.Context) error {
+		// The manual path prunes too, for the same reason the automatic one does: a
+		// user who asked for a smaller session gets the cheap win first.
+		if _, err := r.PruneSession(opened); err != nil {
+			return err
+		}
+		route, err := r.compactionChoice(opened, opts.Model)
+		if err != nil {
+			return err
+		}
+		// The manual path resolves the same budget the automatic one does. Passing nil
+		// here is what let `/compact` report success without freeing anything usable:
+		// with no budget there is no window to measure the result against, and no
+		// retained-token cap to choose the tail by.
+		budget := r.compactionBudgetFor(opened, route)
+		if budget == nil {
+			return fmt.Errorf("compaction needs a known context window; this session's model declares none")
+		}
+		// The forced path retains the tail needed to fit the summary request.
+		budget.RetainTokens = r.summarizerRetainFor(opened, budget, route)
+		compacted, err = r.compactSurfaceWithRoute(ctx, opened, budget, nil, opts.SourceCommandID, route)
+		return err
+	})
 	if err != nil {
-		return false, err
+		if errors.Is(err, ErrAgentBusy) {
+			return false, fmt.Errorf("%w: %v", ErrCompactionBusy, err)
+		}
+		return compacted, err
 	}
-	// The manual path resolves the same budget the automatic one does. Passing nil
-	// here is what let `/compact` report success without freeing anything usable:
-	// with no budget there is no window to measure the result against, and no
-	// retained-token cap to choose the tail by.
-	budget := r.compactionBudgetFor(opened, route)
-	if budget == nil {
-		return false, fmt.Errorf("compaction needs a known context window; this session's model declares none")
-	}
-	// The forced path retains the tail needed to fit the summary request.
-	budget.RetainTokens = r.summarizerRetainFor(opened, budget, route)
-	return r.compactSurfaceWithRoute(context.Background(), opened, budget, nil, opts.SourceCommandID, route)
+	return compacted, nil
 }
 
 // compactableNodes selects the surface nodes a compaction replaces.

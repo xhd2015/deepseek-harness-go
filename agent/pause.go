@@ -97,12 +97,18 @@ func haltReason(cause *cancelCause) map[string]any {
 func (r *Runner) Pause(sessionID string) bool {
 	r.mu.Lock()
 	cancel, ok := r.cancels[sessionID]
+	if ok {
+		r.paused[sessionID] = true
+	}
 	if !ok {
-		r.mu.Unlock()
+		// Maintenance is active work too: DSH's pause cancels its phase and keeps
+		// the inbox, so a queued prompt can still open a turn after it settles.
+		cancel, ok = r.maintenanceCancels[sessionID]
+	}
+	r.mu.Unlock()
+	if !ok {
 		return false
 	}
-	r.paused[sessionID] = true
-	r.mu.Unlock()
 	cancel(errPaused)
 	return true
 }
@@ -114,8 +120,9 @@ func (r *Runner) Resume(sessionID string, opened *session.Session) bool {
 	r.mu.Lock()
 	wasPaused := r.paused[sessionID]
 	_, running := r.cancels[sessionID]
+	_, maintenance := r.maintenance[sessionID]
 	r.mu.Unlock()
-	if !wasPaused || running || opened == nil {
+	if !wasPaused || running || maintenance || opened == nil {
 		return false
 	}
 	started := r.Start(context.Background(), PromptRequest{
@@ -131,32 +138,56 @@ func (r *Runner) Resume(sessionID string, opened *session.Session) bool {
 	return started
 }
 
+// ErrAgentBusy marks a maintenance request refused because a turn or another
+// maintenance job already owns the agent.
+var ErrAgentBusy = errors.New("agent already has active work")
+
 // RunMaintenance runs work that needs the agent while refusing to open a turn.
 //
-// DSH's runMaintenance throws when the agent already has active work, and on the way
-// out returns to idle and wakes a latched driver if the queue has something waiting.
-// Both are kept: a maintenance job that runs beside a turn could mutate the surface a
-// live request is reading.
-func (r *Runner) RunMaintenance(sessionID string, job func(context.Context) error) error {
+// DSH's runMaintenance throws when the agent already has active work, and on the
+// way out returns to idle and wakes a latched driver if the queue has something
+// waiting. Both are kept: a maintenance job that runs beside a turn could mutate
+// the surface a live request is reading. The wake is latched by Start for input
+// that arrived during the job, and is consumed on both success and failure, the
+// way DSH's finally clause does.
+func (r *Runner) RunMaintenance(sess *session.Session, job func(context.Context) error) error {
+	if sess == nil {
+		return fmt.Errorf("maintenance needs a session")
+	}
+	id := sess.ID()
 	r.mu.Lock()
-	if _, running := r.cancels[sessionID]; running {
+	if _, running := r.cancels[id]; running {
 		r.mu.Unlock()
-		return fmt.Errorf("agent %s already has active work", sessionID)
+		return fmt.Errorf("%w: %s already has active work", ErrAgentBusy, id)
+	}
+	if r.maintenance[id] {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: %s is already in maintenance", ErrAgentBusy, id)
 	}
 	if r.maintenance == nil {
 		r.maintenance = map[string]bool{}
 	}
-	r.maintenance[sessionID] = true
+	r.maintenance[id] = true
+	delete(r.maintenanceWake, id)
 	ctx, cancel := context.WithCancelCause(context.Background())
-	r.maintenanceCancels[sessionID] = cancel
+	r.maintenanceCancels[id] = cancel
 	r.mu.Unlock()
 
 	defer func() {
+		cause := context.Cause(ctx)
 		cancel(nil)
 		r.mu.Lock()
-		delete(r.maintenance, sessionID)
-		delete(r.maintenanceCancels, sessionID)
+		delete(r.maintenance, id)
+		delete(r.maintenanceCancels, id)
+		wake := r.maintenanceWake[id]
+		delete(r.maintenanceWake, id)
 		r.mu.Unlock()
+		if errors.Is(cause, errDisposed) {
+			return
+		}
+		if wake || r.inboxHasPending(sess) {
+			r.wakeAfterIdle(sess)
+		}
 	}()
 	return job(ctx)
 }

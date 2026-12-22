@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -63,7 +64,10 @@ func (s *Service) compact(args json.RawMessage) (any, error) {
 	}
 	compacted, err := s.cfg.Runner.Compact(request.SessionID, agent.CompactOptions{Model: suggestion})
 	if err != nil {
-		return nil, fail(CodeBusy, err.Error())
+		if errors.Is(err, agent.ErrCompactionBusy) {
+			return nil, fail(CodeBusy, err.Error())
+		}
+		return nil, fail(CodeInternal, err.Error())
 	}
 	return map[string]any{"compacted": compacted}, nil
 }
@@ -348,7 +352,7 @@ func (s *Service) compactIntoNew(args json.RawMessage) (any, error) {
 	if s.cfg.Runner == nil || s.cfg.Store == nil {
 		return nil, fail(CodeUnimplemented, "a compacted reset needs a session store")
 	}
-	if s.cfg.Runner.Busy(request.SessionID) {
+	if s.cfg.Runner.Busy(request.SessionID) || s.cfg.Runner.InMaintenance(request.SessionID) {
 		// The surface must not move while it is being read into a request.
 		return nil, fail(CodeBusy, "session is running; wait for the current turn before resetting")
 	}

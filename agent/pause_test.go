@@ -119,37 +119,41 @@ func TestResumeOpensATurnWithoutNewInput(t *testing.T) {
 	}
 }
 
-// TestMaintenanceRefusesTurns: a job that owns the agent must not find a turn opening
-// beside it.
-func TestMaintenanceRefusesTurns(t *testing.T) {
+// TestMaintenanceHoldsPromptUntilRelease: a job that owns the agent accepts a
+// prompt into the inbox, opens no turn beside it, and wakes the queued prompt
+// after the job releases the agent.
+func TestMaintenanceHoldsPromptUntilRelease(t *testing.T) {
 	runner, opened, _ := newTitleFixture(t, "Name")
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- runner.RunMaintenance(opened.ID(), func(ctx context.Context) error {
+		done <- runner.RunMaintenance(opened, func(ctx context.Context) error {
 			close(started)
 			<-release
 			return nil
 		})
 	}()
 	<-started
-	if runner.Start(context.Background(), PromptRequest{
+	if !runner.Start(context.Background(), PromptRequest{
 		Session: opened, Content: []ContentPart{{Type: "text", Text: "hi"}}, RPCID: "rpc-1",
 	}) {
+		t.Fatal("a prompt during maintenance was rejected")
+	}
+	if runner.Running(opened.ID()) {
 		t.Fatal("a turn started while maintenance held the agent")
+	}
+	if turns, _ := runner.QueuedPrompts(opened); len(turns) != 1 {
+		t.Fatalf("queued prompts = %d, want the held prompt", len(turns))
 	}
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("maintenance: %v", err)
 	}
-	// After the job, the agent accepts turns again.
-	if !runner.Start(context.Background(), PromptRequest{
-		Session: opened, Content: []ContentPart{{Type: "text", Text: "hi"}}, RPCID: "rpc-2",
-	}) {
-		t.Fatal("the agent stayed locked after maintenance")
-	}
 	waitIdle(t, runner, opened)
+	if turns, steps := runner.queued(opened); turns != 0 || steps != 0 {
+		t.Fatalf("after release: %d next-turn / %d next-step, want drained", turns, steps)
+	}
 }
 
 func waitUntil(t *testing.T, ready func() bool) {

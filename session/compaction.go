@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,6 +25,17 @@ const (
 	EventCompactionEnd     = "compaction/end"
 	// EventGoalChange records a goal's creation or transition.
 	EventGoalChange = "goal/change"
+)
+
+// Compaction sentinels classify an explicit failed attempt. A busy refusal
+// means the session already has an open compaction bracket or active work; a
+// changed refusal means the surface no longer matches the span the summary was
+// prepared for.
+var (
+	// ErrCompactionActive marks a second compaction started while one bracket is open.
+	ErrCompactionActive = errors.New("compaction already in progress")
+	// ErrCompactionChanged marks a selected span that moved or was shadowed before commit.
+	ErrCompactionChanged = errors.New("compaction range changed on the surface")
 )
 
 // CompactionBudget is the pressure an automatic trigger resolved.
@@ -138,27 +150,19 @@ type CompactionPressure struct {
 	AnchorSeq int64 `json:"anchorSeq,omitempty"`
 }
 
-// Compact replaces one range with a summary and records the four events.
+// BeginCompaction appends the opening marker of one compaction bracket.
 //
-// The order is contractual: start, summary, the replacement, end. A reader that
-// sees the replacement prices it from the summary immediately before, so writing
-// them out of order makes the arithmetic wrong even though every event is present.
-func (s *Session) Compact(input CompactionInput) error {
+// DSH writes `compaction/start` before summarization so the durable marker is the
+// compaction lock while a model call is in flight (compaction-basic/src/region.ts).
+// The caller must close the bracket exactly once with CommitCompaction or
+// FailCompaction. Summary, range and pricing are not known yet and are ignored
+// here; only the fold identity and its lifecycle fields are recorded.
+func (s *Session) BeginCompaction(input CompactionInput) error {
 	if input.CompactionID == "" {
 		return fmt.Errorf("compaction id is required")
 	}
-	if strings.TrimSpace(input.Summary) == "" {
-		return fmt.Errorf("compaction summary is empty")
-	}
-	seqs, err := s.ModelContextSeqs(context.Background(), input.Range)
-	if err != nil {
-		return err
-	}
-	if len(seqs) == 0 {
-		return fmt.Errorf("compaction range is missing from the surface or already shadowed")
-	}
-	if len(input.ShadowedSeqs) > 0 && !slices.Equal(input.ShadowedSeqs, seqs) {
-		return fmt.Errorf("compaction range changed on the surface before its summary could be recorded")
+	if FoldCompaction(s.Events(EventCompactionStart, EventCompactionEnd)).Started {
+		return fmt.Errorf("%w: the session compaction lock is already active", ErrCompactionActive)
 	}
 	start := map[string]any{
 		"compactionId": input.CompactionID,
@@ -170,13 +174,30 @@ func (s *Session) Compact(input CompactionInput) error {
 	// The manual command is recorded on every event of the fold, not only on the
 	// summary: DSH writes `sourceCommandId` on start, summary, end and the
 	// checkpoint source (compaction/src/types.ts, compaction/src/checkpoint.ts).
-	// A reader holding the command row has only the command's identity, and the
-	// checkpoint is what its own projection skips — one missing field and one
-	// `/compact` shows up as two rows, the second of them unresolvable.
 	if input.SourceCommandID != "" {
 		start["sourceCommandId"] = input.SourceCommandID
 	}
-	if _, err := s.Append(EventCompactionStart, start); err != nil {
+	_, err := s.Append(EventCompactionStart, start)
+	return err
+}
+
+// CommitCompaction replaces one range with a summary and closes the bracket.
+//
+// The order is contractual: start (from BeginCompaction), summary, the
+// replacement, end. A reader that sees the replacement prices it from the
+// summary immediately before, so writing them out of order makes the arithmetic
+// wrong even though every event is present. The selected span is re-checked
+// against the surface here: a compaction whose range moved during summarization
+// is refused instead of replacing the wrong nodes.
+func (s *Session) CommitCompaction(input CompactionInput) error {
+	if input.CompactionID == "" {
+		return fmt.Errorf("compaction id is required")
+	}
+	if strings.TrimSpace(input.Summary) == "" {
+		return fmt.Errorf("compaction summary is empty")
+	}
+	seqs, err := s.compactionRangeSeqs(input)
+	if err != nil {
 		return err
 	}
 	summary := map[string]any{
@@ -250,6 +271,42 @@ func (s *Session) Compact(input CompactionInput) error {
 	return nil
 }
 
+// Compact is the all-in-one form for a synchronous caller: it validates the
+// range and summary up front, opens the bracket, then commits it atomically.
+func (s *Session) Compact(input CompactionInput) error {
+	if input.CompactionID == "" {
+		return fmt.Errorf("compaction id is required")
+	}
+	if strings.TrimSpace(input.Summary) == "" {
+		return fmt.Errorf("compaction summary is empty")
+	}
+	if _, err := s.compactionRangeSeqs(input); err != nil {
+		return err
+	}
+	if err := s.BeginCompaction(input); err != nil {
+		return err
+	}
+	return s.CommitCompaction(input)
+}
+
+// compactionRangeSeqs resolves the current surface nodes for input.Range and
+// refuses a span that is absent, shadowed, or different from what the caller
+// selected. The caller may leave ShadowedSeqs empty when it has no prior
+// snapshot (the all-in-one Compact path), otherwise it must match.
+func (s *Session) compactionRangeSeqs(input CompactionInput) ([]int64, error) {
+	seqs, err := s.ModelContextSeqs(context.Background(), input.Range)
+	if err != nil {
+		return nil, err
+	}
+	if len(seqs) == 0 {
+		return nil, fmt.Errorf("%w: compaction range is missing from the surface or already shadowed", ErrCompactionChanged)
+	}
+	if len(input.ShadowedSeqs) > 0 && !slices.Equal(input.ShadowedSeqs, seqs) {
+		return nil, fmt.Errorf("%w: compaction range changed on the surface before its summary could be recorded", ErrCompactionChanged)
+	}
+	return seqs, nil
+}
+
 // compactCheckpointSource is the replacement's source: a marker a reader can
 // recognize as a fold rather than a question, and the identities that reach the
 // summary it stands for.
@@ -292,36 +349,19 @@ type CompactionFailureInput struct {
 	RawResponse string
 }
 
-// FailCompaction records an attempt that produced no summary, and nothing else.
+// FailCompaction closes an attempt that produced no summary, and nothing else.
 //
-// DSH writes `compaction/start` before summarizing and closes it with
-// `compaction/end` carrying `error` when the call fails
-// (compaction-basic/src/region.ts). No summary, no checkpoint, no surface op:
-// the range the attempt would have replaced stays exactly as it was, and the
-// next request still sees the history the model has been reading.
-//
-// The pair is also why a failed `/compact` is answerable at all: the daemon log
-// is not the only witness, and a reader can say which model failed and why
-// instead of showing a fold that never happened.
+// The bracket was opened by BeginCompaction before summarization. A failure makes
+// exactly one `compaction/end` carrying the reason (compaction-basic/src/region.ts).
+// No summary, no checkpoint, no surface op: the range the attempt would have
+// replaced stays exactly as it was, and the next request still sees the history
+// the model has been reading.
 func (s *Session) FailCompaction(input CompactionFailureInput) error {
 	if input.CompactionID == "" {
 		return fmt.Errorf("compaction id is required")
 	}
 	if strings.TrimSpace(input.Error) == "" {
 		return fmt.Errorf("compaction failure needs an error")
-	}
-	start := map[string]any{
-		"compactionId": input.CompactionID,
-		"turn":         input.Turn,
-	}
-	if input.Budget != nil {
-		start["budget"] = input.Budget
-	}
-	if input.SourceCommandID != "" {
-		start["sourceCommandId"] = input.SourceCommandID
-	}
-	if _, err := s.Append(EventCompactionStart, start); err != nil {
-		return err
 	}
 	end := map[string]any{
 		"compactionId": input.CompactionID,

@@ -268,8 +268,13 @@ type Runner struct {
 	notifyApproval func(ApprovalRequest)
 	// withdrawApproval tells the page a question is no longer waiting.
 	withdrawApproval func(ApprovalRequest, ApprovalOutcome)
-	// approvalWait bounds how long a call waits for an answer before failing closed.
+	// approvalWait is the source's approval window: zero waits indefinitely (the
+	// default, and DSH's behaviour); a positive window ends an unanswered ask as
+	// `unavailable`.
 	approvalWait time.Duration
+	// approvalWaitBySession overrides the window for one session. Absent means the
+	// session follows the source default.
+	approvalWaitBySession map[string]time.Duration
 	// questions carries the asks in flight between a tool call and the page, so a
 	// waterfall answer reaches the call that asked. The set is small on purpose: an
 	// entry lives exactly as long as its call, and a question that outlived its call
@@ -309,12 +314,12 @@ func New(cfg Config) *Runner {
 	// must be a user decision. The hook closes over the runner so the ask lands on
 	// the session's own log.
 	var runner *Runner
-	tools.askApproval = func(inv ToolInvocation, requested, effective, command string) ApprovalOutcome {
+	tools.askApproval = func(ctx context.Context, inv ToolInvocation, requested, effective, command string) ApprovalOutcome {
 		if runner == nil || inv.Session == nil {
 			// No session to record the pair on: fail closed rather than grant.
 			return ApprovalUnavailable
 		}
-		return runner.requestApproval(inv.Session, requested, effective, inv, command)
+		return runner.requestApproval(ctx, inv.Session, requested, effective, inv, command)
 	}
 	// A question is the same shape of decision: the call waits, the page answers,
 	// and the wait belongs to the caller rather than to the notifier.
@@ -379,7 +384,7 @@ func New(cfg Config) *Runner {
 		pendingNotices:     map[string][]string{},
 		pendingFollowup:    map[string]bool{},
 		approvals:          newApprovalGate(),
-		approvalWait:       5 * time.Minute,
+		approvalWait:       0,
 		questions:          newQuestionGate(),
 		yields:             newYieldSignals(),
 		waking:             map[string]bool{},

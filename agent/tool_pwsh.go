@@ -55,7 +55,7 @@ func (e *ToolExecutor) pwsh(ctx context.Context, inv ToolInvocation, args map[st
 		return e.pwshIgnoredEscalation(ctx, inv, command, workdir, timeout, args, effective.Mode)
 	}
 	if requested := pwshEscalationRequest(args); requested != "" {
-		granted, refusal, isRefusal := e.approvePwshEscalation(inv, requested, pwshJustification(args), command)
+		granted, refusal, isRefusal := e.approvePwshEscalation(ctx, inv, requested, pwshJustification(args), command)
 		if isRefusal {
 			return ToolOutcome{Text: refusal, IsError: true}
 		}
@@ -70,7 +70,7 @@ func (e *ToolExecutor) pwsh(ctx context.Context, inv ToolInvocation, args map[st
 // It returns the granted mode, or a refusal sentence. The three refusals mirror the
 // reference: no approver and no session fail closed, a rejected ask stays denied, and
 // an `never` policy answers deterministically without ever writing an approval pair.
-func (e *ToolExecutor) approvePwshEscalation(inv ToolInvocation, requested, justification, command string) (string, string, bool) {
+func (e *ToolExecutor) approvePwshEscalation(ctx context.Context, inv ToolInvocation, requested, justification, command string) (string, string, bool) {
 	if e.approval == "never" {
 		// Deterministic: the policy already decided no prompt will be shown, so offering
 		// one would be a lie the model waits on.
@@ -80,7 +80,7 @@ func (e *ToolExecutor) approvePwshEscalation(inv ToolInvocation, requested, just
 		return "", "cannot escalate: " + sandboxDenialMarker(e.policyFor(inv).Mode) +
 			"\napproval was unavailable", true
 	}
-	outcome := e.askApproval(inv, requested, e.policyFor(inv).Mode, command)
+	outcome := e.askApproval(ctx, inv, requested, e.policyFor(inv).Mode, command)
 	if outcome != ApprovalAllowedOnce {
 		effective := e.policyFor(inv).Mode
 		return "", "cannot escalate: " + sandboxDenialMarker(effective) +

@@ -102,7 +102,7 @@ func driveGoParityCase(spec ParityCaseSpec, facts *ParityFacts) error {
 	executor.SetApproval(approvalFor(spec))
 	// The parity side must never prompt: a case's approval outcome is decided by the case, and a
 	// prompt in a headless run would hang the driver waiting for a user who is not there.
-	executor.setApprovalResponder(func(ToolInvocation, string, string, string) ApprovalOutcome {
+	executor.setApprovalResponder(func(context.Context, ToolInvocation, string, string, string) ApprovalOutcome {
 		if spec.Approval == "allow-once" {
 			return ApprovalAllowedOnce
 		}
@@ -163,7 +163,7 @@ func approvalFor(spec ParityCaseSpec) string {
 }
 
 // setApprovalResponder installs the deterministic answer for a headless parity run.
-func (e *ToolExecutor) setApprovalResponder(responder func(ToolInvocation, string, string, string) ApprovalOutcome) {
+func (e *ToolExecutor) setApprovalResponder(responder func(context.Context, ToolInvocation, string, string, string) ApprovalOutcome) {
 	if e == nil {
 		return
 	}

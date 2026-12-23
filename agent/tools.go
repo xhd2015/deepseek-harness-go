@@ -83,7 +83,8 @@ type ToolExecutor struct {
 	approval string
 	// askApproval runs one escalation through the approval gate. Nil means this
 	// executor cannot ask, so a widened retry fails closed instead of proceeding.
-	askApproval func(inv ToolInvocation, requested, effective, command string) ApprovalOutcome
+	// The ctx is the call's own: a cancelled turn ends the wait as `cancelled`.
+	askApproval func(ctx context.Context, inv ToolInvocation, requested, effective, command string) ApprovalOutcome
 	// askQuestion runs one ask_user_question through the question gate. Nil means
 	// this deployment cannot show questions, so the call fails closed instead of
 	// waiting for a page that is not there.

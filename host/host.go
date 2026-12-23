@@ -359,6 +359,14 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
+	// The approval wait policy is the same kind of deployment configuration: no
+	// window unless the file or the API set one, and a corrupt file fails boot
+	// rather than silently changing how long a call blocks.
+	approvalTimeout, err := api.LoadApprovalTimeout(opts.DataDir)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
 	var live *liveSurface
 	// The session store is handed to the runner as well: compaction and the
 	// manual /compact path open a session by id, with no handle in hand.
@@ -438,6 +446,7 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 	// of the 40-character placeholder that made `/compact` look successful while the
 	// next prompt still did not fit.
 	runner.SetSummarizeRouteCall(runner.SummarizeSpanCallWithRoute)
+	runner.ApplyApprovalTimeout(approvalTimeout)
 	// The page decides approvals; the runner only records and waits. Without this
 	// hook an escalation would be recorded and then fail closed on timeout, which
 	// looks to the user like a hang rather than a question.
@@ -496,6 +505,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		Drafts:      drafts,
 		SaveCompactionRules: func(rules agent.CompactionRules) error {
 			return api.SaveCompactionRules(opts.DataDir, rules)
+		},
+		SaveApprovalTimeout: func(policy agent.ApprovalTimeout) error {
+			return api.SaveApprovalTimeout(opts.DataDir, policy)
 		},
 		ReloadModels: func(path string) (*modelconfig.Catalog, map[string]*llm.Client, error) {
 			return buildModelSurface(Options{

@@ -71,6 +71,9 @@ type Config struct {
 	// SaveCompactionRules persists compaction/rules/set. Nil keeps the rules in
 	// memory for this process only, like SaveDefaultModel.
 	SaveCompactionRules func(rules agent.CompactionRules) error
+	// SaveApprovalTimeout persists approval/timeout/set. Nil keeps the policy in
+	// memory for this process only, like SaveCompactionRules.
+	SaveApprovalTimeout func(policy agent.ApprovalTimeout) error
 	// SetDefaultModel applies a new deployment default for sessions created
 	// after this call.
 	SetDefaultModel func(selection modelconfig.Selection)
@@ -289,6 +292,10 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.compactionRules(args)
 	case "compaction/rules/set":
 		return s.setCompactionRules(args)
+	case "approval/timeout":
+		return s.approvalTimeout(args)
+	case "approval/timeout/set":
+		return s.setApprovalTimeout(args)
 	case "session/compactIntoNew":
 		return s.compactIntoNew(args)
 	case "workspace/archiveSession":

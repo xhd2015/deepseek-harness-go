@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,7 +138,7 @@ func TestEscalationAsksAndGrantsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := 0
-	executor.askApproval = func(inv ToolInvocation, requested, effective, command string) ApprovalOutcome {
+	executor.askApproval = func(_ context.Context, inv ToolInvocation, requested, effective, command string) ApprovalOutcome {
 		asked++
 		return ApprovalAllowedOnce
 	}
@@ -182,7 +183,7 @@ func TestEscalationRejectionStopsTheCall(t *testing.T) {
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	executor.askApproval = func(ToolInvocation, string, string, string) ApprovalOutcome {
+	executor.askApproval = func(context.Context, ToolInvocation, string, string, string) ApprovalOutcome {
 		return ApprovalRejected
 	}
 	target := filepath.Join(userHomeForTest(t), "rejected.txt")
@@ -212,7 +213,7 @@ func TestNarrowerEscalationIsIgnoredRatherThanGranted(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := 0
-	executor.askApproval = func(ToolInvocation, string, string, string) ApprovalOutcome {
+	executor.askApproval = func(context.Context, ToolInvocation, string, string, string) ApprovalOutcome {
 		asked++
 		return ApprovalAllowedOnce
 	}

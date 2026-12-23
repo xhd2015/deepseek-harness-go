@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -154,13 +155,13 @@ func (r *Runner) AnswerApproval(id string, outcome ApprovalOutcome) bool {
 // The `never` policy short-circuits before any wait: it is a decision the log can
 // state without asking, and pretending to ask would make the audit trail lie about
 // whether the user was consulted.
-func (r *Runner) requestApproval(sess *session.Session, requested, effective string, inv ToolInvocation, command string) ApprovalOutcome {
+func (r *Runner) requestApproval(ctx context.Context, sess *session.Session, requested, effective string, inv ToolInvocation, command string) ApprovalOutcome {
 	toolName := inv.Name
 	if toolName == "" {
 		toolName = "bash"
 	}
 	reason := approvalReason(command, requested, effective)
-	return r.askApproval(sess, toolName, inv.CallID, reason, escalation{
+	return r.askApproval(ctx, sess, toolName, inv.CallID, reason, escalation{
 		Requested: requested,
 		Effective: effective,
 		Command:   command,
@@ -168,7 +169,12 @@ func (r *Runner) requestApproval(sess *session.Session, requested, effective str
 }
 
 // askApproval writes the audit pair around one wait.
-func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason string, esc escalation) ApprovalOutcome {
+//
+// The wait has no deadline unless the deployment configured one: a person who
+// comes back to the page later still finds the question and can answer it
+// (DSH's behaviour). The turn it belongs to is the bound — a cancelled turn ends
+// the wait as `cancelled`, a steer as `interrupted`.
+func (r *Runner) askApproval(ctx context.Context, sess *session.Session, toolName, callID, reason string, esc escalation) ApprovalOutcome {
 	policy := e_policyOf(r, sess)
 	if policy.Approval == session.ApprovalNever {
 		// No prompt is shown under `never`; the log states the refusal without
@@ -237,9 +243,20 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 			if steerPending && r.approvals.claim(id) {
 				outcome = ApprovalInterrupted
 			} else {
-				// The wait is bounded by the same window the page is given: a
-				// decision that never arrives must release the call, not hold the
-				// turn open.
+				// Only a configured window ends the wait on its own; the default is
+				// to wait for the person, as DSH does. A turn that is cancelled is
+				// the third exit: without it, turning off the timer would leave a
+				// cancelled call blocked on a question nobody can answer any more.
+				var expire <-chan time.Time
+				if window := r.approvalWindow(sess.ID()); window > 0 {
+					timer := time.NewTimer(window)
+					defer timer.Stop()
+					expire = timer.C
+				}
+				var ctxDone <-chan struct{}
+				if ctx != nil {
+					ctxDone = ctx.Done()
+				}
 				select {
 				case outcome = <-answer:
 				case <-steer:
@@ -250,8 +267,23 @@ func (r *Runner) askApproval(sess *session.Session, toolName, callID, reason str
 						// happened; read it rather than reporting an interruption.
 						outcome = <-answer
 					}
-				case <-time.After(r.approvalWindow()):
-					outcome = ApprovalUnavailable
+				case <-ctxDone:
+					if r.approvals.claim(id) {
+						outcome = ApprovalCancelled
+					} else {
+						// The decision landed just as the turn was cancelled; its
+						// outcome is the decision that was actually made.
+						outcome = <-answer
+					}
+				case <-expire:
+					// Claim the entry the way the other exits do: a window that ended
+					// must not leave the question in the gate, or a late answer would
+					// still be accepted and PendingApprovals would list a closed ask.
+					if r.approvals.claim(id) {
+						outcome = ApprovalUnavailable
+					} else {
+						outcome = <-answer
+					}
 				}
 			}
 			// Whatever ends the wait — a timeout, a cancellation, another answerer —
@@ -304,13 +336,13 @@ func (r *Runner) SetApprovalNotifier(notify func(ApprovalRequest)) {
 
 // RequestApprovalForTest asks one approval by hand, for tests and diagnostics.
 func (r *Runner) RequestApprovalForTest(sess *session.Session, toolName, callID, reason string) ApprovalOutcome {
-	return r.askApproval(sess, toolName, callID, reason, escalation{})
+	return r.askApproval(context.Background(), sess, toolName, callID, reason, escalation{})
 }
 
 // RequestEscalationForTest asks one widening approval with its structured facts,
 // so a test can assert the frame a page receives.
 func (r *Runner) RequestEscalationForTest(sess *session.Session, toolName, callID, requested, effective, command string) ApprovalOutcome {
-	return r.askApproval(sess, toolName, callID,
+	return r.askApproval(context.Background(), sess, toolName, callID,
 		approvalReason(command, requested, effective),
 		escalation{Requested: requested, Effective: effective, Command: command})
 }
@@ -347,24 +379,79 @@ func (r *Runner) ClearApprovalNotifier() {
 	r.mu.Unlock()
 }
 
-// approvalWindow bounds how long a call waits for a decision.
-func (r *Runner) approvalWindow() time.Duration {
+// approvalWindow answers how long one session waits for a decision.
+//
+// Zero means wait indefinitely, which is DSH's behaviour and the default: a
+// question a person has not answered yet is still theirs when they come back.
+// A positive window is an opt-in deployment setting; its end is recorded as
+// `unavailable`, never as a refusal nobody made.
+func (r *Runner) approvalWindow(sessionID string) time.Duration {
 	r.mu.Lock()
-	window := r.approvalWait
-	r.mu.Unlock()
-	if window <= 0 {
-		return 5 * time.Minute
+	defer r.mu.Unlock()
+	if window, ok := r.approvalWaitBySession[strings.TrimSpace(sessionID)]; ok {
+		return window
 	}
-	return window
+	if r.approvalWait < 0 {
+		return 0
+	}
+	return r.approvalWait
 }
 
-// SetApprovalWindow changes how long a call waits for a decision.
+// ApprovalTimeout answers the configured approval wait policy: the source
+// default and the per-session overrides.
+func (r *Runner) ApprovalTimeout() ApprovalTimeout {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	policy := ApprovalTimeout{Default: r.approvalWait, Sessions: map[string]time.Duration{}}
+	for id, window := range r.approvalWaitBySession {
+		policy.Sessions[id] = window
+	}
+	return policy
+}
+
+// ApplyApprovalTimeout installs a whole policy: the source default and the
+// per-session overrides in one step, replaced rather than merged.
+func (r *Runner) ApplyApprovalTimeout(policy ApprovalTimeout) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.approvalWait = policy.Default
+	r.approvalWaitBySession = map[string]time.Duration{}
+	for id, window := range policy.Sessions {
+		r.approvalWaitBySession[id] = window
+	}
+}
+
+// SetApprovalWindow changes the source default window (zero waits indefinitely).
 //
 // A test shortens it rather than waiting out the production default; a deployment
-// may lengthen it when its operator steps away.
+// that wants an expiry sets it, and pays for it with an unanswered question that
+// stops being answerable.
 func (r *Runner) SetApprovalWindow(window time.Duration) {
 	r.mu.Lock()
 	r.approvalWait = window
+	r.mu.Unlock()
+}
+
+// SetSessionApprovalWindow sets one session's own window, overriding the source
+// default for it. Zero means this session waits indefinitely.
+func (r *Runner) SetSessionApprovalWindow(sessionID string, window time.Duration) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.approvalWaitBySession == nil {
+		r.approvalWaitBySession = map[string]time.Duration{}
+	}
+	r.approvalWaitBySession[id] = window
+	r.mu.Unlock()
+}
+
+// ClearSessionApprovalWindow drops one session's override so it follows the
+// source default again.
+func (r *Runner) ClearSessionApprovalWindow(sessionID string) {
+	r.mu.Lock()
+	delete(r.approvalWaitBySession, strings.TrimSpace(sessionID))
 	r.mu.Unlock()
 }
 

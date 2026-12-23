@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -197,7 +198,7 @@ func shellWriteTargets(command string) []string {
 // The order matters: an explicit `sandbox_permissions` is validated first, because
 // a widened retry is the sanctioned response to a denial and must not itself be
 // refused for the reason it exists to lift.
-func (e *ToolExecutor) bashDenial(inv ToolInvocation, base, command string, args map[string]any) string {
+func (e *ToolExecutor) bashDenial(ctx context.Context, inv ToolInvocation, base, command string, args map[string]any) string {
 	policy := e.policyFor(inv)
 	requested, justification := escalationArgs(args)
 	ignoredHint := ""
@@ -227,7 +228,7 @@ func (e *ToolExecutor) bashDenial(inv ToolInvocation, base, command string, args
 		}
 		outcome := ApprovalUnavailable
 		if e.askApproval != nil {
-			outcome = e.askApproval(inv, requested, policy.Mode, command)
+			outcome = e.askApproval(ctx, inv, requested, policy.Mode, command)
 		}
 		if outcome == ApprovalAllowedOnce {
 			// Allowed once: this call runs wider, and no standing permission is

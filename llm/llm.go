@@ -14,6 +14,13 @@ import (
 // DefaultBaseURL is the DeepSeek OpenAI-compatible endpoint.
 const DefaultBaseURL = "https://api.deepseek.com/v1"
 
+// defaultResponseHeaderTimeout bounds the wait for a provider's response
+// headers when Config.ResponseHeaderTimeout leaves it zero. Four minutes sits
+// above llm-proxy's three-minute default, so a proxied stall fails at the
+// proxy with 504 upstream_timeout instead of here; a direct provider that
+// accepts the connection and never answers is caught here.
+const defaultResponseHeaderTimeout = 4 * time.Minute
+
 // Wire protocols supported by the client.
 const (
 	// ProtocolOpenAIChat is the OpenAI-compatible /chat/completions protocol.
@@ -43,6 +50,13 @@ type Config struct {
 	// default, which keeps providers that legitimately omit it working.
 	SupportsFinishReason bool
 	HTTPClient           *http.Client
+	// ResponseHeaderTimeout bounds how long a request waits for the provider's
+	// response headers before it counts as a transport failure. Zero applies
+	// defaultResponseHeaderTimeout. It leaves the body unguarded: a stream that
+	// has started keeps reading under HTTPClient's own Timeout (10 minutes), so
+	// a server that accepts the connection and never answers fails in four
+	// minutes instead of holding the step for ten.
+	ResponseHeaderTimeout time.Duration
 	// Headers are added to every request.
 	Headers map[string]string
 	// AuthHeader names how this route expects its credential, because the protocol and the gateway
@@ -356,7 +370,13 @@ func New(cfg Config) *Client {
 		cfg.Protocol = ProtocolOpenAIChat
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Minute}
+		headerTimeout := cfg.ResponseHeaderTimeout
+		if headerTimeout <= 0 {
+			headerTimeout = defaultResponseHeaderTimeout
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = headerTimeout
+		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Minute, Transport: transport}
 	}
 	return &Client{cfg: cfg}
 }

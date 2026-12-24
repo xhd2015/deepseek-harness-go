@@ -400,16 +400,24 @@ func (r *Runner) UpdateQueue(sess *session.Session, itemID, action string, conte
 	}
 }
 
-// promptAlreadyAccepted reports whether one RPC id already has a queued or
-// committed message on this session. The durable queue and the session log are
-// the identities, so the answer survives a restart instead of living in a map.
+// promptAlreadyAccepted reports whether one RPC id already has a queued,
+// claimed or committed message on this session. The durable queue and the
+// session log are the identities, so the answer survives a restart instead of
+// living in a map.
+//
+// The four places a message can be are all checked: the two queues, the batch a
+// turn claimed for a step it has not opened yet (`Pending`), and the batch an
+// interrupted turn parked for the next turn (`Interrupted`). A turn that has
+// claimed a message but not yet committed it (pre-step compaction can take a
+// while) is still the same message; a resend under its id must not queue it a
+// second time.
 func (r *Runner) promptAlreadyAccepted(sess *session.Session, rpcID string) bool {
 	rpcID = strings.TrimSpace(rpcID)
 	if rpcID == "" || sess == nil {
 		return false
 	}
 	if state, err := r.inboxState(sess); err == nil {
-		for _, queue := range [][]session.InboxMessage{state.NextTurn, state.NextStep} {
+		for _, queue := range [][]session.InboxMessage{state.NextTurn, state.NextStep, state.Pending, state.Interrupted} {
 			for _, message := range queue {
 				if value, _ := message.Source["rpcId"].(string); strings.TrimSpace(value) == rpcID {
 					return true

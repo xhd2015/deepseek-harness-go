@@ -157,6 +157,15 @@ func (s *Session) Cwd() string {
 // Writable reports whether this handle owns the write lease.
 func (s *Session) Writable() bool { return s.writable }
 
+// Closed reports whether this handle has been closed, either explicitly or by
+// the store's idle sweep. A closed handle must be reopened through Store.Open
+// before it can be read or appended to.
+func (s *Session) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 // LastSeq returns the newest durable seq, or -1 for an empty log.
 func (s *Session) LastSeq() int64 {
 	s.mu.Lock()

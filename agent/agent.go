@@ -494,6 +494,19 @@ func (r *Runner) SetOnStatus(callback func(sessionID string, running bool)) {
 // queued message opens the next turn when that activity settles.
 func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	id := req.Session.ID()
+	// A caller may still point at a handle the store has closed while it held
+	// it — the idle sweep closes a session that was idle for IdleTTL, and a job
+	// notice or a late answer still names that session by its old pointer.
+	// Reopen the session by id before reserving a turn: a closed handle cannot
+	// record the preamble, and the turn would be refused for a reason that is
+	// neither the user's nor a real failure.
+	if r.cfg.Store != nil {
+		if opened, err := r.cfg.Store.Open(id); err == nil {
+			req.Session = opened
+		} else if req.Session.Closed() {
+			r.logf("session %s: reopen closed session: %v", id, err)
+		}
+	}
 	r.mu.Lock()
 	if req.RPCID != "" && r.promptAlreadyAccepted(req.Session, req.RPCID) {
 		r.mu.Unlock()
@@ -541,7 +554,6 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 	// records them when the session is created rather than at its first turn.
 	if err := r.ensurePreamble(req.Session); err != nil {
 		r.logf("session %s: preamble: %v", id, err)
-		r.mu.Lock()
 		delete(r.cancels, id)
 		req.Session.SetBusy(false)
 		r.notifyStatusLocked(id, false)
@@ -560,7 +572,6 @@ func (r *Runner) Start(parent context.Context, req PromptRequest) bool {
 		}
 		if err := r.enqueue(req.Session, req); err != nil {
 			r.logf("session %s: enqueue prompt: %v", id, err)
-			r.mu.Lock()
 			delete(r.cancels, id)
 			req.Session.SetBusy(false)
 			r.notifyStatusLocked(id, false)

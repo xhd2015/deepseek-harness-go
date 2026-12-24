@@ -26,7 +26,7 @@ require (
 )
 
 require (
-	github.com/xhd2015/agent-pro v0.0.372
+	github.com/xhd2015/agent-pro v0.0.423
 	golang.org/x/term v0.45.0 // indirect
 	modernc.org/sqlite v1.36.1
 )

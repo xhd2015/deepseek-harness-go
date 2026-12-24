@@ -117,7 +117,7 @@ func (s *Service) selectModel(args json.RawMessage) (any, error) {
 	}
 	route, err := catalog.Resolve(selection)
 	if err != nil {
-		return nil, fail(CodeBadRequest, err.Error())
+		return nil, modelRouteFailure(err, selection)
 	}
 	selected := route.Selection
 	if _, err := opened.Append(session.EventModelSelection, session.ModelSelection{

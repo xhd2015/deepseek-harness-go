@@ -93,12 +93,13 @@ func (s *Service) create(args json.RawMessage) (any, error) {
 	// An explicit initial selection is validated before anything exists, so a
 	// bad route never leaves a half-created session behind.
 	if request.ModelSelection != nil {
-		if _, err := s.catalog().Resolve(modelconfig.Selection{
+		selection := modelconfig.Selection{
 			Provider:        request.ModelSelection.Provider,
 			Model:           request.ModelSelection.Model,
 			ReasoningEffort: request.ModelSelection.ReasoningEffort,
-		}); err != nil {
-			return nil, fail(CodeBadRequest, err.Error())
+		}
+		if _, err := s.catalog().Resolve(selection); err != nil {
+			return nil, modelRouteFailure(err, selection)
 		}
 	}
 	var (

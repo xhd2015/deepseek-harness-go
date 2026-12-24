@@ -152,13 +152,14 @@ func (s *Service) selectDefaultModel(args json.RawMessage) (any, error) {
 	if err := decodeRequest(args, &request); err != nil {
 		return nil, fail(CodeBadRequest, err.Error())
 	}
-	route, err := s.catalog().Resolve(modelconfig.Selection{
+	selection := modelconfig.Selection{
 		Provider:        request.Provider,
 		Model:           request.Model,
 		ReasoningEffort: request.ReasoningEffort,
-	})
+	}
+	route, err := s.catalog().Resolve(selection)
 	if err != nil {
-		return nil, fail(CodeBadRequest, err.Error())
+		return nil, modelRouteFailure(err, selection)
 	}
 	if s.cfg.SaveDefaultModel != nil {
 		if err := s.cfg.SaveDefaultModel(route.Selection); err != nil {
@@ -566,13 +567,14 @@ func (s *Service) applyInitialSelection(opened *session.Session, selection *sess
 	if selection == nil {
 		return nil, nil
 	}
-	route, err := s.catalog().Resolve(modelconfig.Selection{
+	selectionRoute := modelconfig.Selection{
 		Provider:        selection.Provider,
 		Model:           selection.Model,
 		ReasoningEffort: selection.ReasoningEffort,
-	})
+	}
+	route, err := s.catalog().Resolve(selectionRoute)
 	if err != nil {
-		return nil, fail(CodeBadRequest, err.Error())
+		return nil, modelRouteFailure(err, selectionRoute)
 	}
 	accepted := sessionSelection(route.Selection)
 	for _, event := range opened.Events(session.EventModelSelection) {

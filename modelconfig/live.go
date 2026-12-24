@@ -18,7 +18,6 @@ package modelconfig
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +42,18 @@ const (
 	// under DSH with nothing gained: the listing changes when the deployment
 	// changes it, not on a half-hour boundary.
 	DefaultLiveMaxAgeMs = 3_600_000
+
+	// DefaultLiveRetryMs is the first retry delay after a probe fails before
+	// its shell has ever succeeded. DSH reschedules a background probe at
+	// max-age whether it succeeded or not, which leaves a gateway that was not
+	// up yet unlisted until max-age (an hour by default). A shell that has
+	// never produced a listing retries on this shorter budget, doubling up to
+	// DefaultLiveRetryMaxMs, until its first success; once a shell has
+	// succeeded, its failures keep the last-known-good overlay and wait
+	// max-age as DSH does.
+	DefaultLiveRetryMs = 1_000
+	// DefaultLiveRetryMaxMs caps the first-success retry backoff.
+	DefaultLiveRetryMaxMs = 30_000
 
 	// DefaultLiveAgentRunner narrows a gateway that serves one upstream model per
 	// client variant. llm-proxy keeps a `-from-codex`, `-from-grok` and
@@ -205,6 +216,10 @@ type LiveShell struct {
 	// the background refresh runs again.
 	TimeoutMs int
 	MaxAgeMs  int
+	// RetryMs is the first retry delay for a probe of a shell that has not
+	// succeeded yet. Zero uses DefaultLiveRetryMs; MaxAgeMs <= 0 still disables
+	// every background probe, retries included.
+	RetryMs int
 	// DefaultContextWindow and DefaultMaxTokens size a model that declares
 	// neither, at synthesis time.
 	DefaultContextWindow int
@@ -680,11 +695,17 @@ type LiveController struct {
 	started  bool
 	first    chan struct{}
 	ready    chan struct{}
-	// probeRound guards the mixed case where the first probe is still running when
-	// a forced refresh starts: the refresh re-probes every shell, so the first
-	// probe's result must not reopen `ready` after it has settled.
-	timers   []*time.Timer
-	disposed bool
+	// timers holds at most one pending background probe per shell id. A probe
+	// that fails before the shell has ever succeeded retries on the short
+	// first-success backoff; a success, and a failure after a success, waits
+	// max-age.
+	timers    map[string]*time.Timer
+	succeeded map[string]bool
+	retryNext map[string]time.Duration
+	// lastFailure records the failure each shell last logged, so a retry loop
+	// reports a stable failure once instead of on every attempt.
+	lastFailure map[string]string
+	disposed    bool
 }
 
 // NewLiveController builds a controller over the given shells.
@@ -696,12 +717,16 @@ func NewLiveController(shells []LiveShell, logf func(format string, args ...any)
 		logf = func(string, ...any) {}
 	}
 	controller := &LiveController{
-		shells:   shells,
-		client:   &http.Client{},
-		logf:     logf,
-		routes:   map[string]Provider{},
-		failures: map[string][]Failure{},
-		ready:    make(chan struct{}),
+		shells:      shells,
+		client:      &http.Client{},
+		logf:        logf,
+		routes:      map[string]Provider{},
+		failures:    map[string][]Failure{},
+		timers:      map[string]*time.Timer{},
+		succeeded:   map[string]bool{},
+		retryNext:   map[string]time.Duration{},
+		lastFailure: map[string]string{},
+		ready:       make(chan struct{}),
 	}
 	if onChange != nil {
 		controller.onChange = func([]Provider) { onChange() }
@@ -791,14 +816,23 @@ func (c *LiveController) Ready(ctx context.Context) error {
 }
 
 // Refresh re-probes every shell now, ignoring max-age. A failed probe keeps the
-// previous overlay.
+// previous overlay. Pending background probes are cancelled first, and each
+// shell schedules its next probe once this round settles: max-age after a
+// success (or after a failure once the shell has succeeded), the short retry
+// backoff while its first probe has not succeeded yet.
 func (c *LiveController) Refresh(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
+	c.mu.Lock()
 	shells := append([]LiveShell(nil), c.shells...)
-	c.mu.RUnlock()
+	for id, timer := range c.timers {
+		if timer != nil {
+			timer.Stop()
+		}
+		delete(c.timers, id)
+	}
+	c.mu.Unlock()
 	if len(shells) == 0 {
 		return nil
 	}
@@ -807,7 +841,7 @@ func (c *LiveController) Refresh(ctx context.Context) error {
 		wait.Add(1)
 		go func(shell LiveShell) {
 			defer wait.Done()
-			c.probe(ctx, shell, false)
+			c.probe(ctx, shell, true)
 		}(shell)
 	}
 	wait.Wait()
@@ -866,22 +900,28 @@ func (c *LiveController) Dispose() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.disposed = true
-	for _, timer := range c.timers {
-		timer.Stop()
+	for id, timer := range c.timers {
+		if timer != nil {
+			timer.Stop()
+		}
+		delete(c.timers, id)
 	}
-	c.timers = nil
 }
 
 // probe fetches one shell and swaps its overlay in.
-func (c *LiveController) probe(ctx context.Context, shell LiveShell, reschedule bool) {
+//
+// Every background probe leaves one pending probe behind: a failure before the
+// shell has ever succeeded retries on the short first-success backoff, while a
+// success — and a failure once the shell has succeeded — waits max-age. A
+// failed probe keeps the last successful overlay, so the static layer stays
+// served.
+func (c *LiveController) probe(ctx context.Context, shell LiveShell, background bool) {
 	rows, err := FetchLiveRows(ctx, shell, c.client)
 	if err != nil {
-		if isContextCanceled(err) {
-			return
+		c.noteFailedProbe(shell.ID, err)
+		if background {
+			c.scheduleAfterFailure(shell)
 		}
-		// Keep the last successful overlay. The static layer never went away, so a
-		// first probe that fails simply leaves the routes the file already declared.
-		c.logf("models: live listing for %s failed: %v", shell.ID, err)
 		return
 	}
 	next, failures := SynthesizeShell(shell, rows)
@@ -895,6 +935,7 @@ func (c *LiveController) probe(ctx context.Context, shell LiveShell, reschedule 
 		}
 	}
 
+	recovered := false
 	c.mu.Lock()
 	if c.disposed {
 		c.mu.Unlock()
@@ -915,12 +956,39 @@ func (c *LiveController) probe(ctx context.Context, shell LiveShell, reschedule 
 	} else {
 		c.failures[shell.ID] = failures
 	}
+	c.succeeded[shell.ID] = true
+	delete(c.retryNext, shell.ID)
+	if _, failed := c.lastFailure[shell.ID]; failed {
+		delete(c.lastFailure, shell.ID)
+		recovered = true
+	}
 	c.mu.Unlock()
 
-	c.notify(next)
-	if reschedule {
-		c.schedule(shell)
+	if recovered {
+		c.logf("models: live listing for %s recovered after a failed probe", shell.ID)
 	}
+	c.notify(next)
+	if background {
+		c.scheduleAfterSuccess(shell)
+	}
+}
+
+// noteFailedProbe logs one shell's probe failure once per distinct failure, so
+// the first-success retry loop does not print the same sentence every second.
+func (c *LiveController) noteFailedProbe(shellID string, err error) {
+	detail := err.Error()
+	c.mu.Lock()
+	if c.disposed {
+		c.mu.Unlock()
+		return
+	}
+	if previous, ok := c.lastFailure[shellID]; ok && previous == detail {
+		c.mu.Unlock()
+		return
+	}
+	c.lastFailure[shellID] = detail
+	c.mu.Unlock()
+	c.logf("models: live listing for %s failed: %v", shellID, err)
 }
 
 // countModels totals the routes a shell serves, for the one log line that says
@@ -933,11 +1001,67 @@ func countModels(providers []Provider) int {
 	return total
 }
 
-func (c *LiveController) schedule(shell LiveShell) {
+// scheduleAfterSuccess puts the next background probe at the shell's max-age.
+// MaxAgeMs <= 0 disables background probes entirely, retries included.
+func (c *LiveController) scheduleAfterSuccess(shell LiveShell) {
 	maxAge := time.Duration(shell.MaxAgeMs) * time.Millisecond
 	if maxAge <= 0 {
-		// Zero disables the background refresh; the shell is then only re-probed by
-		// an explicit refresh, which is what a test wants.
+		return
+	}
+	c.schedule(shell.ID, maxAge)
+}
+
+// scheduleAfterFailure puts the next background probe after a failed one: the
+// short backoff while the shell has never succeeded (doubling up to the retry
+// cap or max-age, whichever is smaller), else max-age, with the previous
+// overlay still served.
+func (c *LiveController) scheduleAfterFailure(shell LiveShell) {
+	maxAge := time.Duration(shell.MaxAgeMs) * time.Millisecond
+	if maxAge <= 0 {
+		return
+	}
+	delay := maxAge
+	c.mu.Lock()
+	if c.disposed {
+		c.mu.Unlock()
+		return
+	}
+	if !c.succeeded[shell.ID] {
+		limit := time.Duration(DefaultLiveRetryMaxMs) * time.Millisecond
+		if maxAge < limit {
+			limit = maxAge
+		}
+		base := time.Duration(shell.RetryMs) * time.Millisecond
+		if base <= 0 {
+			base = time.Duration(DefaultLiveRetryMs) * time.Millisecond
+		}
+		if base > limit {
+			base = limit
+		}
+		next := c.retryNext[shell.ID]
+		if next <= 0 || next > limit {
+			next = base
+		}
+		delay = next
+		doubled := next * 2
+		if doubled > limit {
+			doubled = limit
+		}
+		if doubled < base {
+			doubled = base
+		}
+		c.retryNext[shell.ID] = doubled
+	}
+	c.mu.Unlock()
+	c.schedule(shell.ID, delay)
+}
+
+// schedule installs the one pending background probe for one shell, replacing
+// any earlier timer. The callback reads the shell by ID when it fires, so an
+// override edit installed through WithShells reaches the next probe instead of
+// a stale copy captured here.
+func (c *LiveController) schedule(shellID string, delay time.Duration) {
+	if delay <= 0 {
 		return
 	}
 	c.mu.Lock()
@@ -945,13 +1069,38 @@ func (c *LiveController) schedule(shell LiveShell) {
 	if c.disposed {
 		return
 	}
-	c.timers = append(c.timers, time.AfterFunc(maxAge, func() {
+	if _, ok := c.shellLocked(shellID); !ok {
+		return
+	}
+	if previous := c.timers[shellID]; previous != nil {
+		previous.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		c.mu.Lock()
+		if c.timers[shellID] == timer {
+			delete(c.timers, shellID)
+		}
+		disposed := c.disposed
+		shell, ok := c.shellLocked(shellID)
+		c.mu.Unlock()
+		if disposed || !ok {
+			return
+		}
 		c.probe(context.Background(), shell, true)
-	}))
+	})
+	c.timers[shellID] = timer
 }
 
-func isContextCanceled(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// shellLocked returns the current shell for an id, for a timer that must use
+// the shells as they are now.
+func (c *LiveController) shellLocked(shellID string) (LiveShell, bool) {
+	for _, shell := range c.shells {
+		if shell.ID == shellID {
+			return shell, true
+		}
+	}
+	return LiveShell{}, false
 }
 
 // osGetenv is a seam so a test can supply credentials without the environment.
@@ -997,7 +1146,41 @@ func (c *LiveController) SetShells(shells []LiveShell) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.replaceShellsLocked(shells)
+}
+
+// replaceShellsLocked installs the next shell slice and drops the pending
+// probe and first-success state of shells it no longer names.
+func (c *LiveController) replaceShellsLocked(shells []LiveShell) {
 	c.shells = append([]LiveShell(nil), shells...)
+	live := make(map[string]bool, len(c.shells))
+	for _, shell := range c.shells {
+		live[shell.ID] = true
+	}
+	for id, timer := range c.timers {
+		if live[id] {
+			continue
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		delete(c.timers, id)
+	}
+	for id := range c.succeeded {
+		if !live[id] {
+			delete(c.succeeded, id)
+		}
+	}
+	for id := range c.retryNext {
+		if !live[id] {
+			delete(c.retryNext, id)
+		}
+	}
+	for id := range c.lastFailure {
+		if !live[id] {
+			delete(c.lastFailure, id)
+		}
+	}
 }
 
 // WithShells applies one edit to a copy of the current shells and installs it.
@@ -1014,5 +1197,5 @@ func (c *LiveController) WithShells(edit func([]LiveShell)) {
 	defer c.mu.Unlock()
 	next := append([]LiveShell(nil), c.shells...)
 	edit(next)
-	c.shells = next
+	c.replaceShellsLocked(next)
 }

@@ -94,6 +94,7 @@ func newLiveShell(spec modelconfig.LiveSpec, layer modelconfig.OverrideLayer) mo
 		LiveSpec:             spec,
 		TimeoutMs:            modelconfig.DefaultLiveTimeoutMs,
 		MaxAgeMs:             modelconfig.DefaultLiveMaxAgeMs,
+		RetryMs:              modelconfig.DefaultLiveRetryMs,
 		DefaultContextWindow: modelconfig.DefaultLiveContextWindow,
 		DefaultMaxTokens:     modelconfig.DefaultLiveMaxTokens,
 		ProviderOverrides:    layer.Providers,

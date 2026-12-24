@@ -545,15 +545,35 @@ func (c *Catalog) normalize() {
 	}
 }
 
+// routeFailure is a route-resolution error in the shape the session log records:
+// DSH's typed LlmError (packages/llm/llm/src/error.ts), carrying a failure code a
+// reader can classify. A plain error would reach agent.failureOf as UNKNOWN.
+func routeFailure(code, format string, args ...any) error {
+	return &llm.Failure{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// Neutral failures a route resolution can answer with. Their messages are what
+// a caller shows; callers that branch use errors.Is.
+var (
+	// ErrNoModelCatalog reports that no model catalog was configured.
+	ErrNoModelCatalog = errors.New("no model catalog configured")
+	// ErrNoModelSelection reports that no selection was given and the catalog
+	// has no default to fill it from.
+	ErrNoModelSelection = errors.New("no provider/model selection: the model catalog has no default model")
+)
+
 // Resolve validates a selection and fills in omitted parts from the default.
 func (c *Catalog) Resolve(selection Selection) (Route, error) {
 	if c == nil {
-		return Route{}, fmt.Errorf("no model catalog configured")
+		return Route{}, ErrNoModelCatalog
 	}
 	providerID := strings.TrimSpace(selection.Provider)
 	modelID := strings.TrimSpace(selection.Model)
 	if providerID == "" {
 		providerID = c.Default.Provider
+	}
+	if providerID == "" {
+		return Route{}, ErrNoModelSelection
 	}
 	if modelID == "" {
 		if providerID == c.Default.Provider {
@@ -564,10 +584,10 @@ func (c *Catalog) Resolve(selection Selection) (Route, error) {
 				provider = c.aliasProvider(providerID)
 			}
 			if provider == nil {
-				return Route{}, fmt.Errorf("unknown provider %s", providerID)
+				return Route{}, routeFailure(llm.CodeNoAdapter, "no adapter registered for provider %q", providerID)
 			}
 			if len(provider.Models) == 0 {
-				return Route{}, fmt.Errorf("provider %s has no models", providerID)
+				return Route{}, routeFailure(llm.CodeUnknownModel, "provider %q has no models", providerID)
 			}
 			modelID = provider.Models[0].ID
 		}
@@ -644,7 +664,7 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		provider = c.aliasProvider(providerID)
 	}
 	if provider == nil {
-		return Route{}, fmt.Errorf("unknown provider %s", providerID)
+		return Route{}, routeFailure(llm.CodeNoAdapter, "no adapter registered for provider %q", providerID)
 	}
 	for index := range provider.Models {
 		if provider.Models[index].ID == modelID {
@@ -653,14 +673,14 @@ func (c *Catalog) resolve(providerID, modelID, effort string) (Route, error) {
 		}
 	}
 	if model == nil {
-		return Route{}, fmt.Errorf("unknown model %s in provider %s", modelID, providerID)
+		return Route{}, routeFailure(llm.CodeUnknownModel, "provider %q has no configured model %q", providerID, modelID)
 	}
 	effort = normalizeEffort(effort)
 	if effort == "" {
 		effort = model.DefaultEffort
 	}
 	if effort != "" && len(model.Efforts) > 0 && !hasEffort(model.Efforts, effort) {
-		return Route{}, fmt.Errorf("unknown reasoning effort %s for %s/%s", effort, providerID, modelID)
+		return Route{}, routeFailure(llm.CodeUnsupportedReasoningEffort, "provider %q model %q does not support reasoning effort %q", providerID, modelID, effort)
 	}
 	// A declared image budget is checked rather than clamped: a quantum above the
 	// ceiling it rounds is a configuration mistake (DSH rejects it at load), and

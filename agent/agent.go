@@ -758,6 +758,11 @@ func (r *Runner) ensurePreamble(sess *session.Session) error {
 		ReasoningEffort: selectionEffort(sess),
 	}); err != nil || !seen[session.EventModelSelection] {
 		selection := catalog.Default
+		// An empty catalog has no default to give: writing provider "" would
+		// record an unusable selection. A later turn, once routes exist, fills it.
+		if _, err := catalog.Resolve(selection); err != nil {
+			return nil
+		}
 		if _, err := sess.Append(session.EventModelSelection, session.ModelSelection{
 			Provider:        selection.Provider,
 			Model:           selection.Model,

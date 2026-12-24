@@ -37,6 +37,13 @@ func (r *Runner) run(ctx context.Context, req PromptRequest) (stopQueue bool) {
 		if stopQueue || ctx.Err() != nil {
 			return
 		}
+		// DSH's driver contains a failed turn at kick(): turn() throws instead of
+		// returning true to open the next queued turn, so the prompt endTurn just
+		// returned to the inbox stays there for the user. Without this check run()
+		// re-claims that prompt at once, failing in a tight loop.
+		if turnEndedInError(ctx, sess, turn) {
+			return true
+		}
 		// A prompt queued for the next turn runs without waiting for the page to ask
 		// again: the inbox drains at the turn boundary, not on a new request.
 		next, ok, err := r.claimNextTurnPrompt(sess)
@@ -101,13 +108,46 @@ func (r *Runner) driveTurn(ctx context.Context, req PromptRequest, sess *session
 	if err := r.awaitCatalog(ctx); err != nil {
 		r.logf("session %s: catalog not ready, routing against the installed surface: %v", sess.ID(), err)
 	}
-	route, client, err := r.resolve(r.currentSelection(sess))
+	selection := r.currentSelection(sess)
+	if selection.Provider == "" || selection.Model == "" {
+		// DSH's preStep refuses a step with no route to call
+		// (packages/core/agent-loop/src/agent.ts:562-564); a plain error keeps its
+		// failure code UNKNOWN there and here.
+		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(fmt.Errorf(
+			"agent %q has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection", sess.ID()))})
+		return
+	}
+	route, client, err := r.resolve(selection)
 	if err != nil {
 		r.endTurn(sess, turn, map[string]any{"kind": "error", "error": failureOf(err)})
 		return
 	}
 	// The claimed input is committed by drive(), after the pre-step compaction.
 	return r.drive(ctx, sess, turn, route, client, req, claimed)
+}
+
+// turnEndedInError reports whether the turn that just settled ended in an error
+// or an abort. DSH throws such a turn out of turn() to kick(), where it is
+// contained, so the queue is never drained from a failed turn.
+func turnEndedInError(ctx context.Context, sess *session.Session, turn int) bool {
+	kind := ""
+	_, ok, err := sess.FindEvent(ctx, session.EventTurnEnd, -1, func(event session.Event) bool {
+		var end struct {
+			Turn   int `json:"turn"`
+			Reason struct {
+				Kind string `json:"kind"`
+			} `json:"reason"`
+		}
+		if json.Unmarshal(event.Data, &end) != nil || end.Turn != turn {
+			return false
+		}
+		kind = end.Reason.Kind
+		return true
+	})
+	if err != nil || !ok {
+		return false
+	}
+	return kind == session.TurnError || kind == session.TurnAborted
 }
 
 // recoverTurn closes a turn that panicked and reports the fault, so the log

@@ -201,6 +201,15 @@ type Message struct {
 // loop recovers from by compacting.
 const CodeContextWindowExceeded = "CONTEXT_WINDOW_EXCEEDED"
 
+// Route-resolution failure codes, DSH's LLM_FAILURE_CODES
+// (packages/llm/llm/src/error.ts). Keeping DSH's names means a reader and a
+// client classify the same failure the same way instead of seeing UNKNOWN.
+const (
+	CodeNoAdapter                  = "NO_ADAPTER"
+	CodeUnknownModel               = "UNKNOWN_MODEL"
+	CodeUnsupportedReasoningEffort = "UNSUPPORTED_REASONING_EFFORT"
+)
+
 // Request is one completion request.
 type Request struct {
 	Model           string

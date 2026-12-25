@@ -17,16 +17,6 @@ import (
 // immediately before it — so a reader can subtract the compacted span's cost
 // without keeping per-node prices.
 
-// The four events of one compaction, spelled as DSH spells them.
-const (
-	EventCompactionStart   = "compaction/start"
-	EventCompactionSummary = "compaction/summary"
-	EventCompactionPrune   = "compaction/prune"
-	EventCompactionEnd     = "compaction/end"
-	// EventGoalChange records a goal's creation or transition.
-	EventGoalChange = "goal/change"
-)
-
 // Compaction sentinels classify an explicit failed attempt. A busy refusal
 // means the session already has an open compaction bracket or active work; a
 // changed refusal means the surface no longer matches the span the summary was

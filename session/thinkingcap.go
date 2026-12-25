@@ -9,9 +9,6 @@ import (
 // per-session policy to follow such a stop with `continue(auto)`, a bounded number
 // of times, so a person does not have to type "keep going" after every cap.
 
-// ThinkingCapAutoContinueEvent is the durable policy toggle.
-const ThinkingCapAutoContinueEvent = "session/thinking-cap-auto-continue"
-
 // ThinkingCapAutoContinueText is the model-visible followup.
 const ThinkingCapAutoContinueText = "continue(auto)"
 

@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	core "github.com/xhd2015/agent-pro/agent/sessiontransfer"
 )
 
 // newTransferStore opens a store over a fresh root for one transfer test.
@@ -67,7 +65,7 @@ func importedLog(t *testing.T, encoding Compression, header Header, eventLines .
 		events.WriteByte('\n')
 	}
 	if encoding == CompressionZstd {
-		encoder, err := core.NewFrameEncoder()
+		encoder, err := newFrameEncoder()
 		if err != nil {
 			t.Fatalf("NewFrameEncoder: %v", err)
 		}

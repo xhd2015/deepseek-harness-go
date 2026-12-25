@@ -1,13 +1,10 @@
 package session
 
 import (
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
-	"fmt"
-	"os"
 	"strings"
-	"time"
+
+	"github.com/xhd2015/agent-pro/agent/dsh/sessionlayout"
 )
 
 // ModelSelection is one complete model choice.
@@ -115,20 +112,7 @@ func eventData[T any](event Event) (T, bool) {
 }
 
 // NewID returns a random lowercase UUID v4 string.
-func NewID() string {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		// crypto/rand is effectively infallible here; stay useful if it is not.
-		binary.BigEndian.PutUint64(raw[0:8], uint64(time.Now().UnixNano()))
-		binary.BigEndian.PutUint64(raw[8:16], uint64(os.Getpid()))
-	}
-	raw[6] = (raw[6] & 0x0f) | 0x40
-	raw[8] = (raw[8] & 0x3f) | 0x80
-	return fmt.Sprintf(
-		"%x-%x-%x-%x-%x",
-		raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16],
-	)
-}
+func NewID() string { return sessionlayout.NewID() }
 
 // NewSessionID returns a DeepSeek Harness shaped session id.
-func NewSessionID() string { return SessionPrefix + NewID() }
+func NewSessionID() string { return sessionlayout.NewSessionID() }

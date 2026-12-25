@@ -577,12 +577,6 @@ func rewriteIdentity(selected artifact, header Header) error {
 	return os.Rename(tmp.Name(), selected.path)
 }
 
-// sameCwd compares working directories after cleaning so a retry with a
-// relative spelling still matches the header written by the first call.
-func sameCwd(a, b string) bool {
-	return filepath.Clean(normalizeCwd(a)) == filepath.Clean(normalizeCwd(b))
-}
-
 // Forget drops the cached handle for a session without closing it; callers
 // must have closed it first.
 func (s *Store) Forget(id string) {

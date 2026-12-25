@@ -52,6 +52,11 @@ func (s *Service) permissionPresetsCatalog(args json.RawMessage) (any, error) {
 // All three records are written because a preset is a bundle: writing only the
 // name would leave the sandbox on the previous mode, which is exactly the state the
 // user asked to leave. The reply reports the selection the way the page renders it.
+//
+// A write issued while a turn is running is accepted and applies to the tool
+// calls that have not started yet: ToolExecutor.policyFor folds these events per
+// tool invocation, while a call already executing keeps the gear it resolved.
+// That matches native DSH, whose permissionPresets/set has no busy gate.
 func (s *Service) permissionPresetsSet(args json.RawMessage) (any, error) {
 	var request struct {
 		SessionID string `json:"sessionId"`
@@ -75,17 +80,6 @@ func (s *Service) permissionPresetsSet(args json.RawMessage) (any, error) {
 	opened, err := s.openSession(request.SessionID)
 	if err != nil {
 		return nil, err
-	}
-	// A turn in flight must not have its policy swapped under it.
-	//
-	// The policy is folded per tool call (see ToolExecutor.policyFor), so a write
-	// that lands mid-turn changes the gate for the steps that have not run yet:
-	// two calls in one turn would be checked against different rules, and the
-	// transcript would show one mode while half the turn ran under another. The
-	// page disables its control while a turn runs, but a page is not the only
-	// caller — refusing here is what makes the rule true for every caller.
-	if s.cfg.Runner != nil && s.cfg.Runner.Busy(opened.ID()) {
-		return nil, fail(CodeBusy, "cannot change permission while a turn is running")
 	}
 	if err := applyPreset(opened, preset); err != nil {
 		return nil, fail(CodeInternal, err.Error())

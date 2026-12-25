@@ -14,8 +14,8 @@ github.com/ncruces/go-strftime v0.1.9 h1:bY0MQC28UADQmHmaF5dgpLmImcShSi2kHU9XLdh
 github.com/ncruces/go-strftime v0.1.9/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
-github.com/xhd2015/agent-pro v0.0.423 h1:vejZdG8Q2Oz9qDP5eAaU0iQixGZIy8Wt0/5E9rxm3uM=
-github.com/xhd2015/agent-pro v0.0.423/go.mod h1:dTj3gq0GrBxevXR68QinzXG3YDLmygYjDamwetp0YDI=
+github.com/xhd2015/agent-pro v0.0.429 h1:z+1cPvIKgvQ/OUcJvctR9tobExY1IcSmfqiSniS9cLs=
+github.com/xhd2015/agent-pro v0.0.429/go.mod h1:jE8MFXO9ch0isXdVeRstL1NKgVQAmyq0uRRvNzxEVJg=
 github.com/xhd2015/dot-pkgs/go-pkgs v0.0.282 h1:HNaoyCeQpOH6OXs547GpxDT4lKFv6Ujk2GxjdSdl/+Q=
 github.com/xhd2015/dot-pkgs/go-pkgs v0.0.282/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
 github.com/xhd2015/less-flags v1.0.6 h1:AhOBXezoNPpvjT+CtKCpWDDwjY+2LxY4DwBNR5xXDs8=

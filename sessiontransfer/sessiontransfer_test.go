@@ -1,9 +1,7 @@
 package sessiontransfer
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,235 +94,6 @@ func (e *transferEnv) seed(t *testing.T) (opened *session.Session, cwd, attachme
 	return opened, cwd, attachmentID, missingID
 }
 
-// sampleArchive builds one archive from a seeded env.
-func sampleArchive(t *testing.T, env *transferEnv) (manifest Manifest, log []byte, objects []AttachmentObject, headerLine []byte, snapshot session.Snapshot, opened *session.Session, cwd, attachmentID, missingID string) {
-	t.Helper()
-	opened, cwd, attachmentID, missingID = env.seed(t)
-	snapshot, err := env.store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	headerLine, err = session.EncodeHeader(snapshot.Header)
-	if err != nil {
-		t.Fatalf("EncodeHeader: %v", err)
-	}
-	data, err := agent.LoadStoredAttachment(env.home, attachmentID)
-	if err != nil {
-		t.Fatalf("LoadStoredAttachment: %v", err)
-	}
-	manifest = Manifest{
-		Format:             FormatV1,
-		Compression:        CompressionGzip,
-		Encoding:           string(snapshot.Encoding),
-		SourceSessionID:    snapshot.ID,
-		SourceCwd:          snapshot.Cwd,
-		LastSeq:            snapshot.LastSeq,
-		Header:             headerLine,
-		Attachments:        []Attachment{{ID: attachmentID, Size: int64(len(data))}},
-		MissingAttachments: []string{missingID},
-	}
-	objects = []AttachmentObject{{ID: attachmentID, Data: data}}
-	return manifest, snapshot.Log, objects, headerLine, snapshot, opened, cwd, attachmentID, missingID
-}
-
-func TestArchiveIsDeterministicAndRoundTrips(t *testing.T) {
-	env := newTransferEnv(t, session.CompressionZstd)
-	manifest, logBytes, objects, _, _, _, _, attachmentID, missingID := sampleArchive(t, env)
-	image := objects[0].Data
-
-	var first bytes.Buffer
-	size, digest, err := EncodeArchive(&first, manifest, logBytes, objects)
-	if err != nil {
-		t.Fatalf("EncodeArchive: %v", err)
-	}
-	if size != int64(first.Len()) {
-		t.Fatalf("size = %d, want %d", size, first.Len())
-	}
-	sum := sha256.Sum256(first.Bytes())
-	if hex.EncodeToString(sum[:]) != digest {
-		t.Fatalf("sha = %s, want the bytes' digest", digest)
-	}
-	// Encoding again (attachments handed in the other order) is byte identical.
-	reversed := []AttachmentObject{{ID: objects[0].ID, Data: objects[0].Data}}
-	var second bytes.Buffer
-	if _, digest2, err := EncodeArchive(&second, manifest, logBytes, reversed); err != nil {
-		t.Fatalf("second EncodeArchive: %v", err)
-	} else if digest2 != digest || !bytes.Equal(first.Bytes(), second.Bytes()) {
-		t.Fatal("the same archive content encoded to different bytes")
-	}
-
-	decoded, err := DecodeArchive(bytes.NewReader(first.Bytes()))
-	if err != nil {
-		t.Fatalf("DecodeArchive: %v", err)
-	}
-	if decoded.Manifest.Format != FormatV1 || decoded.Manifest.Compression != CompressionGzip {
-		t.Fatalf("decoded manifest = %+v", decoded.Manifest)
-	}
-	if decoded.Manifest.SourceSessionID != manifest.SourceSessionID || decoded.Manifest.SourceCwd != manifest.SourceCwd {
-		t.Fatalf("decoded manifest source = %s / %s", decoded.Manifest.SourceSessionID, decoded.Manifest.SourceCwd)
-	}
-	if decoded.Manifest.LastSeq != manifest.LastSeq {
-		t.Fatalf("decoded lastSeq = %d, want %d", decoded.Manifest.LastSeq, manifest.LastSeq)
-	}
-	if !bytes.Equal(decoded.Log, logBytes) {
-		t.Fatal("decoded log differs from the exported log")
-	}
-	if len(decoded.Attachments) != 1 || decoded.Attachments[0].ID != attachmentID || !bytes.Equal(decoded.Attachments[0].Data, image) {
-		t.Fatalf("decoded attachments = %+v", decoded.Attachments)
-	}
-	if len(decoded.Manifest.MissingAttachments) != 1 || decoded.Manifest.MissingAttachments[0] != missingID {
-		t.Fatalf("decoded missing = %v", decoded.Manifest.MissingAttachments)
-	}
-	if _, err := decoded.Manifest.HeaderValue(); err != nil {
-		t.Fatalf("HeaderValue: %v", err)
-	}
-}
-
-// writeTarGz builds an arbitrary tar.gz from entries, for the invalid cases.
-func writeTarGz(t *testing.T, entries []struct {
-	name string
-	data []byte
-}) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	for _, entry := range entries {
-		if err := tw.WriteHeader(&tar.Header{
-			Name: entry.name, Mode: 0o600, Size: int64(len(entry.data)),
-			Typeflag: tar.TypeReg,
-		}); err != nil {
-			t.Fatalf("tar header: %v", err)
-		}
-		if _, err := tw.Write(entry.data); err != nil {
-			t.Fatalf("tar write: %v", err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatalf("tar close: %v", err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatalf("gzip close: %v", err)
-	}
-	return buf.Bytes()
-}
-
-func TestArchiveValidationRefusesBrokenArchives(t *testing.T) {
-	env := newTransferEnv(t, session.CompressionZstd)
-	manifest, logBytes, objects, _, _, _, _, attachmentID, _ := sampleArchive(t, env)
-	validManifest, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatalf("marshal manifest: %v", err)
-	}
-	hexID := strings.TrimPrefix(attachmentID, "sha256:")
-	entry := func(name string, data []byte) struct {
-		name string
-		data []byte
-	} {
-		return struct {
-			name string
-			data []byte
-		}{name: name, data: data}
-	}
-	good := []struct {
-		name string
-		data []byte
-	}{
-		entry(manifestName, validManifest),
-		entry(logName, logBytes),
-		entry(attachmentsDir+hexID, objects[0].Data),
-	}
-	// Baseline: the hand-built archive decodes.
-	if _, err := DecodeArchive(bytes.NewReader(writeTarGz(t, good))); err != nil {
-		t.Fatalf("baseline archive: %v", err)
-	}
-
-	manifestWith := func(mutate func(*Manifest)) []byte {
-		copied := manifest
-		copied.Attachments = append([]Attachment(nil), manifest.Attachments...)
-		copied.MissingAttachments = append([]string(nil), manifest.MissingAttachments...)
-		mutate(&copied)
-		raw, err := json.Marshal(copied)
-		if err != nil {
-			t.Fatalf("marshal manifest: %v", err)
-		}
-		return raw
-	}
-	cases := map[string][]byte{
-		"not gzip": []byte("this is not a gzip stream"),
-		"manifest missing": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(logName, logBytes)}),
-		"log missing": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, validManifest)}),
-		"unexpected entry": writeTarGz(t, append(append([]struct {
-			name string
-			data []byte
-		}{}, good...), entry("notes.txt", []byte("hi")))),
-		"path traversal entry": writeTarGz(t, append(append([]struct {
-			name string
-			data []byte
-		}{}, good...), entry("attachments/../escape", []byte("hi")))),
-		"duplicate manifest": writeTarGz(t, append(append([]struct {
-			name string
-			data []byte
-		}{}, good...), entry(manifestName, validManifest))),
-		"attachment absent": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, validManifest), entry(logName, logBytes)}),
-		"unlisted attachment": writeTarGz(t, good[:2]),
-		"attachment content wrong": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, validManifest), entry(logName, logBytes), entry(attachmentsDir+hexID, []byte("tampered"))}),
-		"bad format": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Format = "v0" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"bad compression": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Compression = "zstd" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"bad encoding": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Encoding = "jsonl.gzip" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"bad header": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Header = json.RawMessage(`{"type":"not-session"}`) })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"header id mismatch": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.SourceSessionID = "session-somebody-else" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"bad attachment id": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Attachments[0].ID = "sha256:zz" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"attachment size mismatch": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.Attachments[0].Size++ })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"relative source cwd": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, manifestWith(func(m *Manifest) { m.SourceCwd = "relative" })), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-		"manifest not json": writeTarGz(t, []struct {
-			name string
-			data []byte
-		}{entry(manifestName, []byte("{not json")), entry(logName, logBytes), entry(attachmentsDir+hexID, objects[0].Data)}),
-	}
-	for name, archive := range cases {
-		if _, err := DecodeArchive(bytes.NewReader(archive)); !errors.Is(err, ErrArchiveInvalid) {
-			t.Errorf("%s: err = %v, want ErrArchiveInvalid", name, err)
-		}
-	}
-}
-
 func TestExportImportRoundTrip(t *testing.T) {
 	source := newTransferEnv(t, session.CompressionZstd)
 	opened, sourceCwd, attachmentID, missingID := source.seed(t)
@@ -342,7 +111,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if summary.SessionID != opened.ID() || summary.Path != outPath {
 		t.Fatalf("summary = %+v", summary)
 	}
-	if summary.Format != FormatV1 || summary.Compression != CompressionGzip {
+	if summary.Format != "dsh-session-archive/v1" || summary.Compression != "gzip" {
 		t.Fatalf("format = %s/%s", summary.Format, summary.Compression)
 	}
 	if summary.Attachments != 1 || len(summary.MissingAttachments) != 1 || summary.MissingAttachments[0] != missingID {
@@ -570,9 +339,6 @@ func TestExportAndImportRefusals(t *testing.T) {
 	}
 	if _, _, err := DefaultImportCwd(filepath.Join(t.TempDir(), "absent.tar.gz")); !errors.Is(err, ErrPathInvalid) {
 		t.Fatalf("DefaultImportCwd absent = %v, want ErrPathInvalid", err)
-	}
-	if _, err := ReadManifest(archivePath); err != nil {
-		t.Fatalf("ReadManifest: %v", err)
 	}
 	_ = result
 }

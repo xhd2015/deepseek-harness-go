@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"image"
 	"image/draw"
@@ -16,6 +15,8 @@ import (
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"github.com/xhd2015/agent-pro/agent/sessiontransfer"
 )
 
 const (
@@ -266,29 +267,19 @@ func LoadStoredAttachment(home, attachmentID string) ([]byte, error) {
 }
 
 func loadAttachment(home, attachmentID string) ([]byte, error) {
-	path, err := attachmentPath(home, attachmentID)
+	home, err := defaultAttachmentHome(home)
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(path)
+	return sessiontransfer.LoadAttachment(home, attachmentID)
 }
 
 func attachmentPath(home, attachmentID string) (string, error) {
-	digest := strings.TrimPrefix(attachmentID, "sha256:")
-	if len(digest) != 64 {
-		return "", fmt.Errorf("invalid attachment id")
+	home, err := defaultAttachmentHome(home)
+	if err != nil {
+		return "", err
 	}
-	if _, err := hex.DecodeString(digest); err != nil {
-		return "", fmt.Errorf("invalid attachment id")
-	}
-	if home == "" {
-		userHome, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		home = filepath.Join(userHome, ".dsh-go")
-	}
-	return filepath.Join(home, "attachments", "v1", "objects", digest[:2], digest), nil
+	return sessiontransfer.AttachmentPath(home, attachmentID)
 }
 
 // imageConfig reads only the dimensions/type needed to answer attachment RPCs.

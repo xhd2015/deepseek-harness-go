@@ -194,8 +194,8 @@ func TestCreateWritesHarnessLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decoder: %v", err)
 	}
-	defer decoder.release()
-	headerFrame, err := decoder.decompressFrame(raw[frames[0].start:frames[0].end])
+	defer decoder.Close()
+	headerFrame, err := decoder.DecompressFrame(raw[frames[0].Start:frames[0].End])
 	if err != nil {
 		t.Fatalf("header frame: %v", err)
 	}

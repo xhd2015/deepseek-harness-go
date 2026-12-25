@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	core "github.com/xhd2015/agent-pro/agent/sessiontransfer"
 )
 
 // newTransferStore opens a store over a fresh root for one transfer test.
@@ -50,7 +53,39 @@ func transferSeed(t *testing.T, store *Store) (opened *Session, creationCwd, cur
 	return opened, creationCwd, currentCwd
 }
 
-func TestExportSnapshotCarriesTheLogAndCurrentCwd(t *testing.T) {
+// importedLog builds complete log bytes for one header and event lines in the
+// given encoding, the shape the shared transfer core publishes.
+func importedLog(t *testing.T, encoding Compression, header Header, eventLines ...string) []byte {
+	t.Helper()
+	headerLine, err := EncodeHeader(header)
+	if err != nil {
+		t.Fatalf("EncodeHeader: %v", err)
+	}
+	var events bytes.Buffer
+	for _, line := range eventLines {
+		events.WriteString(line)
+		events.WriteByte('\n')
+	}
+	if encoding == CompressionZstd {
+		encoder, err := core.NewFrameEncoder()
+		if err != nil {
+			t.Fatalf("NewFrameEncoder: %v", err)
+		}
+		defer encoder.Close()
+		out := encoder.CompressFrame(append(append([]byte(nil), headerLine...), '\n'))
+		if events.Len() > 0 {
+			out = append(out, encoder.CompressFrame(events.Bytes())...)
+		}
+		return out
+	}
+	var out bytes.Buffer
+	out.Write(headerLine)
+	out.WriteByte('\n')
+	out.Write(events.Bytes())
+	return out.Bytes()
+}
+
+func TestExportSnapshotReturnsTheRawLogAndEncoding(t *testing.T) {
 	store, _ := newTransferStore(t, CompressionZstd)
 	opened, _, currentCwd := transferSeed(t, store)
 
@@ -61,17 +96,11 @@ func TestExportSnapshotCarriesTheLogAndCurrentCwd(t *testing.T) {
 	if snapshot.ID != opened.ID() {
 		t.Fatalf("snapshot id = %q, want %q", snapshot.ID, opened.ID())
 	}
-	if normalizeCwd(snapshot.Cwd) != normalizeCwd(currentCwd) {
-		t.Fatalf("snapshot cwd = %q, want the moved-to %q", snapshot.Cwd, currentCwd)
-	}
-	if snapshot.LastSeq != opened.LastSeq() {
-		t.Fatalf("snapshot lastSeq = %d, want %d", snapshot.LastSeq, opened.LastSeq())
-	}
 	if snapshot.Encoding != CompressionZstd {
 		t.Fatalf("snapshot encoding = %q", snapshot.Encoding)
 	}
-	if len(snapshot.Events) == 0 || len(snapshot.Log) == 0 {
-		t.Fatalf("snapshot has no log (events=%d, bytes=%d)", len(snapshot.Events), len(snapshot.Log))
+	if len(snapshot.Log) == 0 {
+		t.Fatal("snapshot has no log bytes")
 	}
 	header, events, _, err := decodeArtifact(snapshot.Log, snapshot.Encoding)
 	if err != nil {
@@ -80,8 +109,50 @@ func TestExportSnapshotCarriesTheLogAndCurrentCwd(t *testing.T) {
 	if NormalizeSessionID(header.ID) != opened.ID() {
 		t.Fatalf("decoded header id = %q", header.ID)
 	}
-	if len(events) != len(snapshot.Events) {
-		t.Fatalf("decoded %d events, snapshot carries %d", len(events), len(snapshot.Events))
+	if got := events[len(events)-1].Seq; got != opened.LastSeq() {
+		t.Fatalf("decoded last seq = %d, want %d", got, opened.LastSeq())
+	}
+	// The raw bytes are the artifact as stored (not re-encoded).
+	onDisk, err := os.ReadFile(opened.Path())
+	if err != nil {
+		t.Fatalf("read artifact: %v", err)
+	}
+	if !bytes.Equal(onDisk, snapshot.Log) {
+		t.Fatal("ExportSnapshot returned bytes other than the stored artifact")
+	}
+	var cwd string
+	for _, event := range events {
+		if event.Type != EventWorkingDirectoryChange {
+			continue
+		}
+		var payload struct {
+			Cwd string `json:"cwd"`
+		}
+		if err := json.Unmarshal(event.Data, &payload); err == nil && payload.Cwd != "" {
+			cwd = payload.Cwd
+		}
+	}
+	if cwd != currentCwd {
+		t.Fatalf("log's newest cwd = %q, want %q", cwd, currentCwd)
+	}
+
+	plainStore, _ := newTransferStore(t, CompressionNone)
+	plain, err := plainStore.Create(t.TempDir(), "std-no-subagent")
+	if err != nil {
+		t.Fatalf("Create plain: %v", err)
+	}
+	if _, err := plain.AppendSurface(EventTurnStart, map[string]any{"turn": 1}); err != nil {
+		t.Fatalf("append turn/start: %v", err)
+	}
+	plainSnapshot, err := plainStore.ExportSnapshot(context.Background(), plain.ID())
+	if err != nil {
+		t.Fatalf("ExportSnapshot plain: %v", err)
+	}
+	if plainSnapshot.Encoding != CompressionNone {
+		t.Fatalf("plain snapshot encoding = %q", plainSnapshot.Encoding)
+	}
+	if !bytes.HasPrefix(plainSnapshot.Log, []byte("{")) {
+		t.Fatal("plain artifact is not plain jsonl")
 	}
 }
 
@@ -102,400 +173,98 @@ func TestExportSnapshotRefusesUnknownAndLeased(t *testing.T) {
 	}
 }
 
-func TestRewriteLogIdentityRewritesOnlyTheSourceCwd(t *testing.T) {
-	store, _ := newTransferStore(t, CompressionZstd)
-	opened, creationCwd, currentCwd := transferSeed(t, store)
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	newID := NormalizeSessionID(NewID())
-	newCwd := t.TempDir()
-	rewritten, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, newID, newCwd)
-	if err != nil {
-		t.Fatalf("RewriteLogIdentity: %v", err)
-	}
-	if !rewritten.CwdChanged {
-		t.Fatal("cwd changed, but RewriteLogIdentity says it did not")
-	}
-	if normalizeCwd(rewritten.SourceCwd) != normalizeCwd(currentCwd) {
-		t.Fatalf("source cwd = %q, want %q", rewritten.SourceCwd, currentCwd)
-	}
-	header, events, _, err := decodeArtifact(rewritten.Log, snapshot.Encoding)
-	if err != nil {
-		t.Fatalf("decode rewritten log: %v", err)
-	}
-	if header.ID != newID {
-		t.Fatalf("header id = %q, want %q", header.ID, newID)
-	}
-	// The header cwd is the creation directory, not the moved-to path: it is
-	// history and stays.
-	if normalizeCwd(header.Cwd) != normalizeCwd(creationCwd) {
-		t.Fatalf("header cwd = %q, want the creation cwd %q", header.Cwd, creationCwd)
-	}
-	if len(events) != len(snapshot.Events) {
-		t.Fatalf("event count = %d, want %d", len(events), len(snapshot.Events))
-	}
-	for index := range events {
-		if events[index].Seq != snapshot.Events[index].Seq {
-			t.Fatalf("event %d seq = %d, want %d", index, events[index].Seq, snapshot.Events[index].Seq)
-		}
-		if events[index].Type != EventWorkingDirectoryChange {
-			if !bytes.Equal(events[index].Data, snapshot.Events[index].Data) {
-				t.Fatalf("event %d data changed: %s -> %s", index, snapshot.Events[index].Data, events[index].Data)
-			}
-			continue
-		}
-		var payload struct {
-			Cwd string `json:"cwd"`
-		}
-		if err := json.Unmarshal(events[index].Data, &payload); err != nil {
-			t.Fatalf("event %d data: %v", index, err)
-		}
-		if normalizeCwd(payload.Cwd) != normalizeCwd(newCwd) {
-			t.Fatalf("cwd change event = %q, want %q", payload.Cwd, newCwd)
-		}
-	}
-
-	// The same rewrite run again produces the same bytes.
-	again, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, newID, newCwd)
-	if err != nil {
-		t.Fatalf("second RewriteLogIdentity: %v", err)
-	}
-	if !bytes.Equal(again.Log, rewritten.Log) {
-		t.Fatal("rewriting the same snapshot twice produced different bytes")
-	}
-}
-
-func TestRewriteLogIdentityRewritesHeaderCwdWhenItIsTheSource(t *testing.T) {
+func TestPublishImportedWritesTheSessionAtCwd(t *testing.T) {
 	store, _ := newTransferStore(t, CompressionZstd)
 	cwd := t.TempDir()
-	opened, err := store.Create(cwd, "std-no-subagent")
-	if err != nil {
-		t.Fatalf("Create: %v", err)
+	newID := NormalizeSessionID(NewID())
+	header := Header{
+		Type: "session", Version: FormatVersion, ID: newID,
+		CreatedAt: time.Now().UnixMilli(), Cwd: cwd, IsSeeded: true,
 	}
-	if _, err := opened.AppendSurface(EventUserMessage, map[string]any{
-		"turn": 1, "step": 1,
-		"message": map[string]any{"role": "user", "content": []any{}},
+	logBytes := importedLog(t, CompressionZstd, header,
+		`{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}`,
+		`{"type":"system/message","seq":1,"time":2,"data":{"turn":1,"step":1,"message":{"role":"system","id":"m1","content":[{"type":"text","text":"hello"}]}},"surfaceOp":"append"}`,
+	)
+	if err := store.PublishImported(context.Background(), ImportedSpec{
+		ID: newID, Cwd: cwd, Encoding: CompressionZstd, Log: logBytes,
 	}); err != nil {
-		t.Fatalf("append: %v", err)
+		t.Fatalf("PublishImported: %v", err)
 	}
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
+	opened, err := store.Open(newID)
 	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
+		t.Fatalf("open published session: %v", err)
 	}
-	newCwd := t.TempDir()
-	rewritten, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, NormalizeSessionID(NewID()), newCwd)
-	if err != nil {
-		t.Fatalf("RewriteLogIdentity: %v", err)
+	if opened.ID() != newID || opened.Header().ID != newID {
+		t.Fatalf("published id = %q / %q, want %q", opened.ID(), opened.Header().ID, newID)
 	}
-	if !rewritten.CwdChanged {
-		t.Fatal("cwd changed, but RewriteLogIdentity says it did not")
+	if normalizeCwd(opened.Header().Cwd) != normalizeCwd(cwd) {
+		t.Fatalf("published cwd = %q, want %q", opened.Header().Cwd, cwd)
 	}
-	if normalizeCwd(rewritten.Header.Cwd) != normalizeCwd(newCwd) {
-		t.Fatalf("header cwd = %q, want %q", rewritten.Header.Cwd, newCwd)
+	if opened.LastSeq() != 1 {
+		t.Fatalf("lastSeq = %d, want 1", opened.LastSeq())
 	}
-}
-
-func TestRewriteLogIdentityKeepsSameCwdUntouched(t *testing.T) {
-	store, _ := newTransferStore(t, CompressionZstd)
-	opened, creationCwd, _ := transferSeed(t, store)
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
+	if events := opened.Events(); len(events) != 2 || events[1].Type != EventSystemMessage {
+		t.Fatalf("events = %+v", events)
 	}
-	newID := NormalizeSessionID(NewID())
-	rewritten, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, newID, snapshot.Cwd)
-	if err != nil {
-		t.Fatalf("RewriteLogIdentity: %v", err)
+	// The published bytes are the bytes handed in (the store does not re-encode).
+	if onDisk, err := os.ReadFile(opened.Path()); err != nil || !bytes.Equal(onDisk, logBytes) {
+		t.Fatalf("published artifact differs: %v", err)
 	}
-	if rewritten.CwdChanged {
-		t.Fatal("same cwd, but RewriteLogIdentity says it changed")
-	}
-	if normalizeCwd(rewritten.Header.Cwd) != normalizeCwd(creationCwd) {
-		t.Fatalf("header cwd = %q, want %q", rewritten.Header.Cwd, creationCwd)
-	}
-	_, events, _, err := decodeArtifact(rewritten.Log, snapshot.Encoding)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	for index := range events {
-		if !bytes.Equal(events[index].Data, snapshot.Events[index].Data) {
-			t.Fatalf("event %d data changed with the cwd unchanged: %s -> %s", index, snapshot.Events[index].Data, events[index].Data)
-		}
-	}
-}
-
-func TestRewriteLogIdentityRejectsBadInput(t *testing.T) {
-	store, _ := newTransferStore(t, CompressionZstd)
-	opened, _, _ := transferSeed(t, store)
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	input := RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}
-	if _, err := RewriteLogIdentity(input, "", t.TempDir()); err == nil {
-		t.Fatal("empty new id was accepted")
-	}
-	if _, err := RewriteLogIdentity(input, NormalizeSessionID(NewID()), "relative/cwd"); !errors.Is(err, ErrCwdInvalid) {
-		t.Fatalf("relative cwd = %v, want ErrCwdInvalid", err)
-	}
-	bad := input
-	bad.Encoding = Compression("gzip")
-	if _, err := RewriteLogIdentity(bad, NormalizeSessionID(NewID()), t.TempDir()); err == nil {
-		t.Fatal("unknown encoding was accepted")
-	}
-}
-
-func TestRewriteLogIdentityPreservesPlainJSONL(t *testing.T) {
-	store, _ := newTransferStore(t, CompressionNone)
-	opened, _, _ := transferSeed(t, store)
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	if snapshot.Encoding != CompressionNone {
-		t.Fatalf("snapshot encoding = %q, want %q", snapshot.Encoding, CompressionNone)
-	}
-	newCwd := t.TempDir()
-	rewritten, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, NormalizeSessionID(NewID()), newCwd)
-	if err != nil {
-		t.Fatalf("RewriteLogIdentity: %v", err)
-	}
-	if bytes.HasPrefix(rewritten.Log, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
-		t.Fatal("plain jsonl was re-encoded as zstd")
-	}
-	if !bytes.HasPrefix(rewritten.Log, []byte("{")) {
-		t.Fatalf("rewritten log does not start with a JSON object: %q", rewritten.Log[:min(len(rewritten.Log), 32)])
-	}
-}
-
-func TestCreateImportedWritesTheSessionAndContextMessage(t *testing.T) {
-	store, root := newTransferStore(t, CompressionZstd)
-	opened, _, _ := transferSeed(t, store)
-	snapshot, err := store.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	newID := NormalizeSessionID(NewID())
-	newCwd := t.TempDir()
-	rewritten, err := RewriteLogIdentity(RewriteInput{
-		Encoding: snapshot.Encoding,
-		Header:   snapshot.Header,
-		Cwd:      snapshot.Cwd,
-		Log:      snapshot.Log,
-		LastSeq:  snapshot.LastSeq,
-	}, newID, newCwd)
-	if err != nil {
-		t.Fatalf("RewriteLogIdentity: %v", err)
-	}
-	const note = "session transferred, cwd changed from a to b"
-	imported, err := store.CreateImported(context.Background(), ImportSpec{
-		ID:             newID,
-		Cwd:            newCwd,
-		Encoding:       snapshot.Encoding,
-		Header:         rewritten.Header,
-		Log:            rewritten.Log,
-		ContextMessage: note,
-	})
-	if err != nil {
-		t.Fatalf("CreateImported: %v", err)
-	}
-	if imported.ID() != newID {
-		t.Fatalf("imported id = %q, want %q", imported.ID(), newID)
-	}
-	if normalizeCwd(imported.Cwd()) != normalizeCwd(newCwd) {
-		t.Fatalf("imported current cwd = %q, want %q", imported.Cwd(), newCwd)
-	}
-	// The header cwd is the session's creation directory: it names a directory
-	// that is not the current one, so it is history and stays as it was.
-	if normalizeCwd(imported.Header().Cwd) == normalizeCwd(newCwd) {
-		t.Fatalf("imported header cwd = %q, want the creation cwd", imported.Header().Cwd)
-	}
-	if imported.LastSeq() != snapshot.LastSeq+1 {
-		t.Fatalf("lastSeq = %d, want %d (one context event appended)", imported.LastSeq(), snapshot.LastSeq+1)
-	}
-	if imported.Header().AgentPreset != "std-no-subagent" {
-		t.Fatalf("agent preset = %q", imported.Header().AgentPreset)
-	}
-	systemEvents := imported.Events(EventSystemMessage)
-	if len(systemEvents) != 1 {
-		t.Fatalf("system/message events = %d, want 1", len(systemEvents))
-	}
-	var payload struct {
-		Turn    int `json:"turn"`
-		Step    int `json:"step"`
-		Message struct {
-			Role    string `json:"role"`
-			ID      string `json:"id"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-			Source struct {
-				Kind string `json:"kind"`
-			} `json:"source"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(systemEvents[0].Data, &payload); err != nil {
-		t.Fatalf("decode context message: %v", err)
-	}
-	if payload.Turn != 1 || payload.Step != 1 {
-		t.Fatalf("turn/step = %d/%d, want 1/1", payload.Turn, payload.Step)
-	}
-	if payload.Message.Role != "system" || payload.Message.ID == "" {
-		t.Fatalf("message = %+v", payload.Message)
-	}
-	if len(payload.Message.Content) != 1 || payload.Message.Content[0].Type != "text" || payload.Message.Content[0].Text != note {
-		t.Fatalf("content = %+v", payload.Message.Content)
-	}
-	if payload.Message.Source.Kind != "session-transfer" {
-		t.Fatalf("source.kind = %q", payload.Message.Source.Kind)
-	}
-	if systemEvents[0].SurfaceOp == nil {
-		t.Fatal("context message has no surface op")
-	}
-	if err := imported.Close(); err != nil {
-		t.Fatalf("close imported: %v", err)
-	}
+	_ = opened.Close()
 	store.Forget(newID)
 
-	// A second store over the same root sees the same session on disk.
-	fresh, err := NewStoreWithConfig(Config{Root: root, Compression: CompressionZstd})
-	if err != nil {
-		t.Fatalf("fresh store: %v", err)
+	// The same id again is refused.
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: newID, Cwd: cwd, Encoding: CompressionZstd, Log: logBytes}); !errors.Is(err, ErrSessionExists) {
+		t.Fatalf("duplicate publish = %v, want ErrSessionExists", err)
 	}
-	t.Cleanup(func() { _ = fresh.Close() })
-	reopened, err := fresh.Open(newID)
-	if err != nil {
-		t.Fatalf("reopen imported session: %v", err)
+	// A missing cwd is ErrCwdMissing; a non-directory or relative cwd is ErrCwdInvalid.
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: NormalizeSessionID(NewID()), Cwd: filepath.Join(t.TempDir(), "missing"), Encoding: CompressionZstd, Log: logBytes}); !errors.Is(err, ErrCwdMissing) {
+		t.Fatalf("publish missing cwd = %v, want ErrCwdMissing", err)
 	}
-	if normalizeCwd(reopened.Cwd()) != normalizeCwd(newCwd) {
-		t.Fatalf("reopened cwd = %q, want %q", reopened.Cwd(), newCwd)
+	fileNotDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(fileNotDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
 	}
-	if first := reopened.Events()[0]; first.Type != EventTurnStart {
-		t.Fatalf("first event = %q, want turn/start", first.Type)
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: NormalizeSessionID(NewID()), Cwd: fileNotDir, Encoding: CompressionZstd, Log: logBytes}); !errors.Is(err, ErrCwdInvalid) {
+		t.Fatalf("publish file cwd = %v, want ErrCwdInvalid", err)
 	}
-
-	// Creating the same id again is refused.
-	if _, err := store.CreateImported(context.Background(), ImportSpec{
-		ID: newID, Cwd: newCwd, Encoding: snapshot.Encoding,
-		Header: rewritten.Header, Log: rewritten.Log,
-	}); !errors.Is(err, ErrSessionExists) {
-		t.Fatalf("duplicate id = %v, want ErrSessionExists", err)
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: NormalizeSessionID(NewID()), Cwd: "relative/cwd", Encoding: CompressionZstd, Log: logBytes}); !errors.Is(err, ErrCwdInvalid) {
+		t.Fatalf("publish relative cwd = %v, want ErrCwdInvalid", err)
 	}
-}
-
-func TestCreateImportedCwdRulesAndEncoding(t *testing.T) {
-	store, _ := newTransferStore(t, CompressionZstd)
-	source, _ := newTransferStore(t, CompressionNone)
-	opened, _, _ := transferSeed(t, source)
-	snapshot, err := source.ExportSnapshot(context.Background(), opened.ID())
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	specFor := func(id, cwd string, createCwd bool) ImportSpec {
-		t.Helper()
-		rewritten, err := RewriteLogIdentity(RewriteInput{
-			Encoding: snapshot.Encoding,
-			Header:   snapshot.Header,
-			Cwd:      snapshot.Cwd,
-			Log:      snapshot.Log,
-			LastSeq:  snapshot.LastSeq,
-		}, id, cwd)
-		if err != nil {
-			t.Fatalf("RewriteLogIdentity: %v", err)
-		}
-		return ImportSpec{
-			ID:        id,
-			Cwd:       cwd,
-			CreateCwd: createCwd,
-			Encoding:  snapshot.Encoding,
-			Header:    rewritten.Header,
-			Log:       rewritten.Log,
-		}
-	}
-	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	spec := specFor(NormalizeSessionID(NewID()), missing, false)
-	if _, err := store.CreateImported(context.Background(), spec); !errors.Is(err, ErrCwdMissing) {
-		t.Fatalf("missing cwd = %v, want ErrCwdMissing", err)
-	}
-	if _, err := os.Stat(missing); !os.IsNotExist(err) {
-		t.Fatalf("a refused import created the cwd: %v", err)
-	}
-	spec.CreateCwd = true
-	imported, err := store.CreateImported(context.Background(), spec)
-	if err != nil {
-		t.Fatalf("CreateImported with CreateCwd: %v", err)
-	}
-	if info, err := os.Stat(missing); err != nil || !info.IsDir() {
-		t.Fatalf("cwd was not created: %v", err)
-	}
-	if filepath.Base(imported.Path()) != "session.v4.jsonl" {
-		t.Fatalf("artifact name = %q, want a plain jsonl generation", filepath.Base(imported.Path()))
-	}
-	if imported.LastSeq() != snapshot.LastSeq {
-		t.Fatalf("lastSeq = %d, want %d (no context message)", imported.LastSeq(), snapshot.LastSeq)
-	}
-	raw, err := os.ReadFile(imported.Path())
-	if err != nil {
-		t.Fatalf("read artifact: %v", err)
-	}
-	if !bytes.HasPrefix(raw, []byte("{")) {
-		t.Fatal("plain jsonl was stored framed")
-	}
-	// Same bytes as the rewrite: storing an imported log does not re-encode it.
-	if len(raw) == 0 {
-		t.Fatal("empty artifact")
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: "", Cwd: cwd, Encoding: CompressionZstd, Log: logBytes}); err == nil {
+		t.Fatal("publish without an id accepted")
 	}
 
-	relative := specFor(NormalizeSessionID(NewID()), filepath.Join(t.TempDir(), "relative-target"), false)
-	relative.Cwd = "relative/cwd"
-	if _, err := store.CreateImported(context.Background(), relative); !errors.Is(err, ErrCwdInvalid) {
-		t.Fatalf("relative cwd = %v, want ErrCwdInvalid", err)
+	// A log whose header id names another session is refused by the open.
+	otherID := NormalizeSessionID(NewID())
+	otherCwd := t.TempDir()
+	mismatch := importedLog(t, CompressionZstd, Header{
+		Type: "session", Version: FormatVersion, ID: newID,
+		CreatedAt: time.Now().UnixMilli(), Cwd: otherCwd, IsSeeded: true,
+	}, `{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}`)
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: otherID, Cwd: otherCwd, Encoding: CompressionZstd, Log: mismatch}); err == nil {
+		t.Fatal("publish with a mismatched header id accepted")
 	}
 
-	mismatched := specFor(NormalizeSessionID(NewID()), filepath.Join(t.TempDir(), "mismatch-target"), true)
-	mismatched.ID = NormalizeSessionID(NewID())
-	if _, err := store.CreateImported(context.Background(), mismatched); err == nil {
-		t.Fatal("import with a header id that differs from the session id was accepted")
+	// A plain-jsonl log is published under the canonical jsonl generation name.
+	plainID := NormalizeSessionID(NewID())
+	plainCwd := t.TempDir()
+	plainLog := importedLog(t, CompressionNone, Header{
+		Type: "session", Version: FormatVersion, ID: plainID,
+		CreatedAt: time.Now().UnixMilli(), Cwd: plainCwd, IsSeeded: true,
+	}, `{"type":"turn/start","seq":0,"time":1,"data":{"turn":1}}`)
+	if err := store.PublishImported(context.Background(), ImportedSpec{ID: plainID, Cwd: plainCwd, Encoding: CompressionNone, Log: plainLog}); err != nil {
+		t.Fatalf("publish plain: %v", err)
 	}
+	plainOpened, err := store.Open(plainID)
+	if err != nil {
+		t.Fatalf("open plain published session: %v", err)
+	}
+	if filepath.Base(plainOpened.Path()) != "session.v4.jsonl" {
+		t.Fatalf("plain artifact name = %q", filepath.Base(plainOpened.Path()))
+	}
+	_ = plainOpened.Close()
+	store.Forget(plainID)
 }
 
 func TestDeleteSessionRemovesTheDirectoryOrReportsAbsent(t *testing.T) {

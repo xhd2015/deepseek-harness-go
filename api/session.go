@@ -477,7 +477,7 @@ func (s *Service) follow(ctx context.Context, args json.RawMessage) (mux.Stream,
 	cursor := baseline.AsOfSeq
 	snapshotData := map[string]any{
 		"type":        "snapshot",
-		"header":      opened.Header().Wire(),
+		"header":      session.WireHeaderOf(opened.Header()),
 		"cursor":      cursor,
 		"records":     recordsOf(window.Records),
 		"hasMore":     window.HasMore,

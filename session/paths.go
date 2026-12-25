@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
+	"github.com/xhd2015/agent-pro/agent/sessiontransfer"
 	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
@@ -29,7 +30,7 @@ const (
 	// MinReadableVersion is the oldest generation this store reads.
 	MinReadableVersion = 3
 	// SessionPrefix starts every canonical DeepSeek Harness session id.
-	SessionPrefix = "session-"
+	SessionPrefix = sessiontransfer.SessionPrefix
 	// NoCwdDir groups sessions whose header has no working directory.
 	NoCwdDir = "_no-cwd"
 	// MaxProjectSlug bounds the readable project directory component.
@@ -191,13 +192,4 @@ func ParseGenerationName(name string) (version int, compression Compression, ok 
 
 // NormalizeSessionID prefixes a bare UUID the way DSH mints ids. Ids that
 // already carry the canonical prefix are returned unchanged.
-func NormalizeSessionID(id string) string {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return ""
-	}
-	if strings.HasPrefix(id, SessionPrefix) {
-		return id
-	}
-	return SessionPrefix + id
-}
+func NormalizeSessionID(id string) string { return sessiontransfer.NormalizeSessionID(id) }

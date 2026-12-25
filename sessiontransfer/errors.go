@@ -1,65 +1,63 @@
-// Package sessiontransfer implements dsh-go's file-level session transfer
-// operations: export a session into one complete tar.gz archive file, import a
-// session from one complete archive file, and delete a session.
+// Package sessiontransfer is dsh-go's thin file-level session transfer entry:
+// it adapts *session.Store to the shared transfer core
+// (agent-pro/agent/sessiontransfer), keeps dsh-go's data-dir sidecar records in
+// step on delete, and re-exports the request/result types and error sentinels
+// the HTTP handlers (api/session_transfer.go) and the `dsh-go session` command
+// line (run/session.go) speak.
 //
-// It is the single implementation behind both entry points — the HTTP unary
-// methods (api/session_transfer.go) and the `dsh-go session` command line
-// (run/session.go). Neither entry re-implements a rule: the archive format, cwd
-// rewriting, the context message, attachment placement, path validation and
-// error classification all live here.
-//
-// Deliberately NOT in this package: chunking, progress, cross-server transfer
-// state and idempotent retry. dsh-go's unit is the complete .tar.gz file; the
-// agent-pro adapter turns it into a stream, chunks it, records progress and
-// retries by its own operation id.
+// The rules — the deterministic dsh-session-archive/v1 container, the DSH log
+// identity/cwd rewrite, the context system/message, attachment placement, path
+// validation — live in the shared core, so a Node deepseek-harness adapter can
+// reuse them with its own Store implementation.
 package sessiontransfer
 
 import (
 	"errors"
 	"fmt"
 
+	core "github.com/xhd2015/agent-pro/agent/sessiontransfer"
 	"github.com/xhd2015/deepseek-harness-go/session"
 )
 
 var (
 	// ErrNotFound reports a session id the store does not hold.
-	ErrNotFound = errors.New("sessiontransfer: session not found")
+	ErrNotFound = core.ErrNotFound
 	// ErrSessionActive reports a session that is running or whose write lease
 	// another process holds.
-	ErrSessionActive = errors.New("sessiontransfer: session is running or in use")
+	ErrSessionActive = core.ErrSessionActive
 	// ErrSessionExists reports an import target id that is already taken.
-	ErrSessionExists = errors.New("sessiontransfer: session already exists")
+	ErrSessionExists = core.ErrSessionExists
 	// ErrArchiveInvalid reports an archive that is incomplete, unreadable or
 	// whose content does not match its manifest.
-	ErrArchiveInvalid = errors.New("sessiontransfer: archive is invalid")
+	ErrArchiveInvalid = core.ErrArchiveInvalid
 	// ErrCwdMissing reports an import target directory that does not exist and
 	// was not asked to be created.
-	ErrCwdMissing = errors.New("sessiontransfer: cwd does not exist")
+	ErrCwdMissing = core.ErrCwdMissing
 	// ErrCwdInvalid reports an import target cwd that is not an absolute path.
-	ErrCwdInvalid = errors.New("sessiontransfer: cwd must be an absolute path")
+	ErrCwdInvalid = core.ErrCwdInvalid
 	// ErrPathInvalid reports an archive or export path that is not usable.
-	ErrPathInvalid = errors.New("sessiontransfer: path is invalid")
+	ErrPathInvalid = core.ErrPathInvalid
 	// ErrInvalidRequest reports a missing or malformed request field.
-	ErrInvalidRequest = errors.New("sessiontransfer: invalid request")
+	ErrInvalidRequest = core.ErrInvalidRequest
 )
 
-// mapStoreError translates the session store's sentinels into this package's
-// vocabulary, so an entry layer maps one set of errors.
+// mapStoreError translates the session store's sentinels into the transfer
+// core's vocabulary, so an entry layer maps one set of errors.
 func mapStoreError(err error) error {
 	if err == nil {
 		return nil
 	}
 	switch {
 	case errors.Is(err, session.ErrNotFound):
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+		return fmt.Errorf("%w: %v", core.ErrNotFound, err)
 	case errors.Is(err, session.ErrAlreadyOwned):
-		return fmt.Errorf("%w: %v", ErrSessionActive, err)
+		return fmt.Errorf("%w: %v", core.ErrSessionActive, err)
 	case errors.Is(err, session.ErrSessionExists):
-		return fmt.Errorf("%w: %v", ErrSessionExists, err)
+		return fmt.Errorf("%w: %v", core.ErrSessionExists, err)
 	case errors.Is(err, session.ErrCwdMissing):
-		return fmt.Errorf("%w: %v", ErrCwdMissing, err)
+		return fmt.Errorf("%w: %v", core.ErrCwdMissing, err)
 	case errors.Is(err, session.ErrCwdInvalid):
-		return fmt.Errorf("%w: %v", ErrCwdInvalid, err)
+		return fmt.Errorf("%w: %v", core.ErrCwdInvalid, err)
 	default:
 		return err
 	}

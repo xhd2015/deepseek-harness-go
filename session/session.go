@@ -24,22 +24,8 @@ import (
 	"time"
 )
 
-// Header is the first line of a session log.
-type Header struct {
-	Type            string `json:"type"`
-	Version         int    `json:"version"`
-	ID              string `json:"id"`
-	CreatedAt       int64  `json:"createdAt"`
-	Cwd             string `json:"cwd,omitempty"`
-	ParentSession   string `json:"parentSession,omitempty"`
-	IsSeeded        bool   `json:"isSeeded"`
-	DelegationDepth int    `json:"delegationDepth"`
-	AgentPreset     string `json:"agentPreset,omitempty"`
-	Origin          string `json:"origin,omitempty"`
-}
-
-// Wire returns the browser-safe header the follow snapshot carries.
-func (h Header) Wire() WireHeader {
+// WireHeaderOf returns the browser-safe header the follow snapshot carries.
+func WireHeaderOf(h Header) WireHeader {
 	return WireHeader{
 		Version:         h.Version,
 		ID:              h.ID,
@@ -64,19 +50,6 @@ type WireHeader struct {
 	Origin          string `json:"origin,omitempty"`
 	DelegationDepth int    `json:"delegationDepth,omitempty"`
 	AgentPreset     string `json:"agentPreset,omitempty"`
-}
-
-// Event is one durable session event in wire form. The envelope is fixed:
-// type, seq, time, data, and the optional surfaceOp, sourceEventSeqs and
-// ignorable fields.
-type Event struct {
-	Type            string          `json:"type"`
-	Seq             int64           `json:"seq"`
-	Time            int64           `json:"time"`
-	Data            json.RawMessage `json:"data"`
-	SurfaceOp       *SurfaceOp      `json:"surfaceOp,omitempty"`
-	SourceEventSeqs []int64         `json:"sourceEventSeqs,omitempty"`
-	Ignorable       bool            `json:"ignorable,omitempty"`
 }
 
 // EncodeData marshals an event payload.
@@ -312,7 +285,7 @@ func (s *Session) append(event Event) (Event, error) {
 func (s *Session) writeFrameLocked(lines []byte) error {
 	var payload []byte
 	if s.compression == CompressionZstd {
-		payload = s.encoder.compressFrame(lines)
+		payload = s.encoder.CompressFrame(lines)
 	} else {
 		payload = lines
 	}
@@ -466,7 +439,7 @@ func (s *Session) closeLocked() error {
 		s.file = nil
 	}
 	if s.encoder != nil {
-		s.encoder.release()
+		s.encoder.Close()
 		s.encoder = nil
 	}
 	if err := s.hold.release(); err != nil && firstErr == nil {
@@ -495,8 +468,8 @@ func readHeaderPrefix(compression Compression, raw []byte) (Header, int, error) 
 		if err != nil {
 			return Header{}, 0, err
 		}
-		defer decoder.release()
-		plain, err := decoder.decompressFrame(raw[frames[0].start:frames[0].end])
+		defer decoder.Close()
+		plain, err := decoder.DecompressFrame(raw[frames[0].Start:frames[0].End])
 		if err != nil {
 			return Header{}, 0, err
 		}
@@ -508,7 +481,7 @@ func readHeaderPrefix(compression Compression, raw []byte) (Header, int, error) 
 		// artifact written by an earlier host may carry the header and its
 		// first batch together; only the first line is the header either way.
 		header, err := DecodeHeader(line)
-		return header, frames[0].end, err
+		return header, frames[0].End, err
 	}
 	line, _, err := splitLine(raw)
 	if err != nil {

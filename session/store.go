@@ -268,18 +268,18 @@ func (s *Store) create(cwd, agentPreset, forcedID string) (*Session, error) {
 	}
 	var first []byte
 	if s.compression == CompressionZstd {
-		first = encoder.compressFrame(append(line, '\n'))
+		first = encoder.CompressFrame(append(line, '\n'))
 	} else {
 		first = append(line, '\n')
 	}
 	if _, err := file.Write(first); err != nil {
-		encoder.release()
+		encoder.Close()
 		file.Close()
 		_ = hold.release()
 		return nil, fmt.Errorf("session: write header: %w", err)
 	}
 	if err := file.Sync(); err != nil {
-		encoder.release()
+		encoder.Close()
 		file.Close()
 		_ = hold.release()
 		return nil, fmt.Errorf("session: sync log: %w", err)
@@ -388,19 +388,19 @@ func (s *Store) createSeeded(cwd string, parent Header, appendSeed func(*Session
 	}
 	headerLine, err := EncodeHeader(header)
 	if err != nil {
-		encoder.release()
+		encoder.Close()
 		file.Close()
 		_ = hold.release()
 		return nil, err
 	}
 	var payload []byte
 	if s.compression == CompressionZstd {
-		payload = encoder.compressFrame(append(headerLine, '\n'))
+		payload = encoder.CompressFrame(append(headerLine, '\n'))
 	} else {
 		payload = append(headerLine, '\n')
 	}
 	if _, err := file.Write(payload); err != nil {
-		encoder.release()
+		encoder.Close()
 		file.Close()
 		_ = hold.release()
 		return nil, fmt.Errorf("session: write header: %w", err)
@@ -952,10 +952,10 @@ func decodePartial(raw []byte, compression Compression, fromTail bool) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	defer decoder.release()
+	defer decoder.Close()
 	var plain []byte
 	for _, frame := range frames {
-		part, err := decoder.decompressFrame(raw[frame.start:frame.end])
+		part, err := decoder.DecompressFrame(raw[frame.Start:frame.End])
 		if err != nil {
 			return nil, err
 		}

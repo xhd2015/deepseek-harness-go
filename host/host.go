@@ -288,19 +288,35 @@ func (opts *Options) applyModelListingDefaults() {
 	}
 }
 
+// OpenStore opens the session store a data directory holds, configured exactly
+// as NewServer configures it, for a command line that reads or writes sessions
+// without starting a server.
+func OpenStore(opts Options) (*session.Store, error) {
+	if err := opts.ApplyDefaults(); err != nil {
+		return nil, err
+	}
+	return openStore(opts)
+}
+
+// openStore turns the options' store settings into a Store. One function so a
+// command line and the server can never open the same directory differently.
+func openStore(opts Options) (*session.Store, error) {
+	if opts.SessionReadMiB < 0 || opts.SessionReadMiB > int(^uint(0)>>1)/(1<<20) {
+		return nil, fmt.Errorf("session read budget is out of range")
+	}
+	return session.NewStoreWithConfig(session.Config{
+		Root:         opts.SessionsRoot,
+		Compression:  session.Compression(opts.Compression),
+		SessionBytes: opts.SessionReadMiB * (1 << 20),
+	})
+}
+
 // NewServer builds a server and its cleanup function.
 func NewServer(opts Options) (*server.Server, func(), error) {
 	if err := opts.ApplyDefaults(); err != nil {
 		return nil, nil, err
 	}
-	if opts.SessionReadMiB < 0 || opts.SessionReadMiB > int(^uint(0)>>1)/(1<<20) {
-		return nil, nil, fmt.Errorf("session read budget is out of range")
-	}
-	store, err := session.NewStoreWithConfig(session.Config{
-		Root:         opts.SessionsRoot,
-		Compression:  session.Compression(opts.Compression),
-		SessionBytes: opts.SessionReadMiB * (1 << 20),
-	})
+	store, err := openStore(opts)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -221,6 +221,12 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.list(args)
 	case "session/create":
 		return s.create(args)
+	case "session/export":
+		return s.exportSession(args)
+	case "session/import":
+		return s.importSession(args)
+	case "session/delete":
+		return s.deleteSession(args)
 	case "session/createWithInput":
 		return s.createWithInput(args)
 	case "session/rename":

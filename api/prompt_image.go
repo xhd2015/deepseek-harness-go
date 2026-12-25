@@ -11,15 +11,10 @@ package api
 // the history is rebuilt from these same events.
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/xhd2015/deepseek-harness-go/agent"
@@ -115,42 +110,8 @@ func (s *Service) storeAttachment(data []byte) (string, error) {
 	if home == "" {
 		home = strings.TrimSpace(s.cfg.DataDir)
 	}
-	if home == "" {
-		userHome, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		home = filepath.Join(userHome, ".dsh-go")
-	}
-	digest := sha256.Sum256(data)
-	encoded := hex.EncodeToString(digest[:])
-	dir := filepath.Join(home, "attachments", "v1", "objects", encoded[:2])
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, encoded)
-	// Content addressing makes a repeat write a no-op, which is the dedup the
-	// store is for: the same screenshot sent twice is one object.
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
-		return "sha256:" + encoded, nil
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return "", err
-	}
-	return "sha256:" + encoded, nil
+	id, _, err := agent.SaveStoredAttachment(home, data)
+	return id, err
 }
 
 // sniffImageMediaType reports the image type of a blob, or "" when it is not an

@@ -153,6 +153,8 @@ Commands:
   serve                    run the web server (default)
   server pprof             manage runtime profiling on a running server
   models sync              regenerate the model route patch from llm-proxy
+  session export|import|delete
+                           move a session between data directories as one archive
   version                  print the version
 `
 
@@ -179,7 +181,7 @@ var valueFlags = map[string]bool{
 // ownParser names the subcommands that parse their own flags. `serve` is not
 // one of them: its flags are the serve flags, so splitting there would drop
 // `serve --port 8399` on the floor.
-var ownParser = map[string]bool{"models": true, "parity-side": true, "server": true}
+var ownParser = map[string]bool{"models": true, "parity-side": true, "server": true, "session": true}
 
 func splitCommand(args []string) (head []string, command string, tail []string) {
 	for index := 0; index < len(args); index++ {
@@ -304,6 +306,8 @@ func Main(args []string) {
 		}
 	case "models":
 		runModels(subArgs, opts)
+	case "session":
+		os.Exit(runSession(subArgs, opts, os.Stdout, os.Stderr))
 	case "parity-side":
 		// The native parity driver's Go side: drive the shared case list and report the facts.
 		runParitySide(subArgs)

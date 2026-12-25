@@ -58,6 +58,21 @@ func OpenDrafts(storagesDir string) (*Drafts, error) {
 // Dir returns the record directory, or "" for an in-memory store.
 func (d *Drafts) Dir() string { return d.dir }
 
+// Delete removes one session's saved draft from memory and disk. A session that
+// has no draft is a no-op; deleting a session calls this so a reused id cannot
+// open onto the old conversation's draft.
+func (d *Drafts) Delete(sessionID string) {
+	if d == nil || sessionID == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.texts, sessionID)
+	if d.dir != "" {
+		_ = os.Remove(d.path(sessionID))
+	}
+}
+
 func (d *Drafts) path(sessionID string) string {
 	return filepath.Join(d.dir, sessionID+".json")
 }

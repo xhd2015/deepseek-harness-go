@@ -3,7 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"image"
@@ -251,41 +250,8 @@ func imageIsOpaque(img image.Image) bool {
 }
 
 func (e *ToolExecutor) storeAttachment(data []byte) (string, error) {
-	home := e.dshHome
-	if home == "" {
-		userHome, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		home = filepath.Join(userHome, ".dsh-go")
-	}
-	digest := sha256.Sum256(data)
-	encoded := hex.EncodeToString(digest[:])
-	dir := filepath.Join(home, "attachments", "v1", "objects", encoded[:2])
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, encoded)
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
-		return "sha256:" + encoded, nil
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return "", err
-	}
-	return "sha256:" + encoded, nil
+	id, _, err := SaveStoredAttachment(e.dshHome, data)
+	return id, err
 }
 
 // loadAttachment reads one stored attachment from this executor's DSH home.

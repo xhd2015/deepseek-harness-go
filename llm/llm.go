@@ -333,9 +333,14 @@ func normalizeFinishReason(reason string) string {
 
 // Failure describes a failed call in the shape the session log records.
 type Failure struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	StatusCode int    `json:"-"`
+	Code string `json:"code"`
+	// ProviderCode is the provider's own error code when it named one. It is
+	// diagnostic only: Code is the canonical failure code the runtime acts on, so
+	// a gateway's private spelling cannot change retryability. A provider code is
+	// promoted into Code only when it names a condition this package recognizes.
+	ProviderCode string `json:"providerCode,omitempty"`
+	Message      string `json:"message"`
+	StatusCode   int    `json:"-"`
 	// RetryAfterMs is the wait the provider itself asked for (a Retry-After
 	// header), or zero when it named none. The retry policy honours it up to its
 	// own ceiling.
@@ -408,7 +413,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Completion, error) 
 			return completion, err
 		}
 		failure, ok := err.(*Failure)
-		if !ok || !policy.Retryable(failure.Code) || !policy.Allowed(retry+1) {
+		if !ok || !failure.Retryable(policy) || !policy.Allowed(retry+1) {
 			return completion, err
 		}
 		delay, wait := policy.Delay(retry+1, failure.RetryAfterMs, SampleJitter())

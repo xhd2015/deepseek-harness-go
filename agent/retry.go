@@ -147,7 +147,7 @@ func (r *Runner) streamWithRetry(
 			}
 			continue
 		}
-		if !policy.Retryable(code) || !policy.Allowed(retry+1) {
+		if !failureRetryable(policy, err) || !policy.Allowed(retry+1) {
 			return completion, attempt, prepared.digest, err
 		}
 		delay, ok := policy.Delay(retry+1, providerRetryAfterMs(err), llm.SampleJitter())
@@ -158,6 +158,10 @@ func (r *Runner) streamWithRetry(
 		// DSH writes assistant/attempt ahead of the next request.
 		settle(attempt)
 		retryID := retryIDOf(sess)
+		failureRecord := map[string]any{"code": code, "message": failureMessageOf(err)}
+		if providerCode := failureProviderCodeOf(err); providerCode != "" {
+			failureRecord["providerCode"] = providerCode
+		}
 		if _, logErr := sess.Append(session.EventLlmRetry, map[string]any{
 			"retryId":    retryID,
 			"turn":       turn,
@@ -168,7 +172,7 @@ func (r *Runner) streamWithRetry(
 			"retry":      retry + 1,
 			"maxRetries": policy.MaxRetries,
 			"delayMs":    delay.Milliseconds(),
-			"failure":    map[string]any{"code": code, "message": failureMessageOf(err)},
+			"failure":    failureRecord,
 		}); logErr != nil {
 			r.logf("session %s: retry record: %v", sess.ID(), logErr)
 			return completion, attempt, prepared.digest, err
@@ -241,6 +245,29 @@ func failureMessageOf(err error) string {
 		return failure.Message
 	}
 	return err.Error()
+}
+
+func failureRetryable(policy llm.RetryPolicy, err error) bool {
+	var failure *llm.Failure
+	if errors.As(err, &failure) && failure != nil {
+		return failure.Retryable(policy)
+	}
+	return false
+}
+
+func failureProviderCodeOf(err error) string {
+	var failure *llm.Failure
+	if errors.As(err, &failure) && failure != nil {
+		return failure.ProviderCode
+	}
+	return ""
+}
+
+func failureDiagnosticCodeOf(err error) string {
+	if providerCode := failureProviderCodeOf(err); providerCode != "" {
+		return providerCode
+	}
+	return failureCodeOf(err)
 }
 
 func providerRetryAfterMs(err error) int64 {

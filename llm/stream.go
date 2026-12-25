@@ -141,11 +141,17 @@ func (c *Client) streamOnce(ctx context.Context, body io.Reader, sessionID, purp
 			StatusCode:   response.StatusCode,
 			RetryAfterMs: retryAfterMs(response.Header.Get("Retry-After")),
 		}
-		// A provider that names its own condition keeps that name: the code is what
-		// the caller acts on, and "INVALID_REQUEST" would hide a demand it can satisfy.
+		// A provider that names a condition this runtime knows keeps that canonical
+		// name; any other code is diagnostic. A gateway's private spelling must not
+		// hide the retryability the HTTP status already expresses: llm-proxy answers
+		// a reset with 502 and "upstream_reset", which is a SERVER failure (and
+		// retryable), not a condition the caller can satisfy.
 		if providerCode, offloadImages := providerFailure(payload); providerCode != "" {
-			failure.Code = providerCode
+			failure.ProviderCode = providerCode
 			failure.OffloadImages = offloadImages
+			if code, ok := canonicalProviderCode(providerCode); ok {
+				failure.Code = code
+			}
 		}
 		// The overflow condition outranks the provider's own spelling: it is the
 		// one 4xx the turn loop can answer by compacting.
@@ -2307,6 +2313,34 @@ func failureCodeForStatus(status int) string {
 	}
 }
 
+// canonicalProviderCode recognizes a provider error code that names a condition
+// this package acts on. Unknown codes are diagnostic only: classifying a 502 by
+// a proxy's private "upstream_reset" would turn a retryable status into a code
+// the retry policy has never heard of, while DSH classifies the same answer as
+// SERVER from its HTTP status.
+func canonicalProviderCode(providerCode string) (string, bool) {
+	code := strings.ToUpper(strings.TrimSpace(providerCode))
+	switch code {
+	case "ABORTED",
+		"AUTH",
+		"CONTEXT_WINDOW_EXCEEDED",
+		"EMPTY_RESPONSE",
+		"IMAGE_OFFLOAD_REQUIRED",
+		"INVALID_REQUEST",
+		"INVALID_TOOL_ARGUMENTS",
+		"MALFORMED_RESPONSE",
+		"PI_AI_ERROR",
+		"QUOTA",
+		"RATE_LIMIT",
+		"SERVER",
+		"STREAM_CLOSED",
+		"TIMEOUT",
+		"TRANSPORT":
+		return code, true
+	}
+	return "", false
+}
+
 // contextWindowExceeded reports whether a provider's failure says the prompt is
 // larger than the model's window.
 //
@@ -2409,7 +2443,8 @@ func retryAfterMs(value string) int64 {
 }
 
 // providerFailure reads the code and image demand a provider named in its error
-// body. Both are optional: an ordinary 4xx has neither.
+// body. Both are optional: an ordinary 4xx has neither. The code is diagnostic
+// unless canonicalProviderCode recognizes it.
 func providerFailure(payload []byte) (string, int) {
 	var parsed struct {
 		Error struct {

@@ -108,6 +108,18 @@ func (p RetryPolicy) Retryable(code string) bool {
 	return false
 }
 
+// Retryable reports whether the policy admits this failure, by its canonical
+// code or by the provider's own code when a policy names that explicitly.
+func (f *Failure) Retryable(p RetryPolicy) bool {
+	if f == nil {
+		return false
+	}
+	if p.Retryable(f.Code) {
+		return true
+	}
+	return f.ProviderCode != "" && p.Retryable(f.ProviderCode)
+}
+
 // Allowed reports whether retry number `retry` (1 for the first retry) is within
 // the policy's budget.
 func (p RetryPolicy) Allowed(retry int) bool {

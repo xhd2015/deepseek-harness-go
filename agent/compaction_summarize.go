@@ -205,7 +205,7 @@ func (r *Runner) summarizeSpanCallWithRoute(ctx context.Context, opened *session
 		return SummaryCall{}, &summarizerFailure{
 			provider: route.Provider,
 			model:    route.Model,
-			code:     failureCodeOf(err),
+			code:     failureDiagnosticCodeOf(err),
 			raw:      summarizerRawResponse(seen, completion),
 			err:      err,
 		}

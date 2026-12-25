@@ -1064,7 +1064,11 @@ func failureOf(err error) map[string]any {
 		if code == "" {
 			code = "UNKNOWN"
 		}
-		return map[string]any{"code": code, "message": failure.Message}
+		record := map[string]any{"code": code, "message": failure.Message}
+		if failure.ProviderCode != "" {
+			record["providerCode"] = failure.ProviderCode
+		}
+		return record
 	}
 	return map[string]any{"code": "UNKNOWN", "message": err.Error()}
 }

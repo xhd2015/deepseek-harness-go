@@ -24,15 +24,15 @@ var coreToolNames = []string{
 
 // outOfScopeToolNames are the DSH tools this backend deliberately does not offer.
 //
-// Decision 6 keeps subagents, schedules, terminals, skills, goals, plugins,
-// workflows and the Cordis inspector out of scope. Naming them here is what stops
-// a half-built one from appearing: the model must not see a tool the backend
+// Decision 6 keeps subagents, schedules, terminals, skills, goals, plugins and
+// the Cordis inspector out of scope. Naming them here is what stops a
+// half-built one from appearing: the model must not see a tool the backend
 // cannot honour, because a plausible empty answer is worse than an absent tool.
 var outOfScopeToolNames = []string{
 	"cordis_define", "cordis_inspect_list", "cordis_inspect_query", "cordis_inspect_self",
 	"cordis_run", "cordis_stop", "cordis_undefine",
 	"exit_plan_mode", "interrupt_agent", "list_agents", "send_message",
-	"subagent", "subagent_fork", "workflow",
+	"subagent", "subagent_fork",
 }
 
 // addedToolProperties are the model-facing fields this backend offers that the

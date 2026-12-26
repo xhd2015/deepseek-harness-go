@@ -286,6 +286,8 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.edit(args)
 	case "session/fork":
 		return s.fork(args)
+	case "sidechat/fork":
+		return s.sideChatFork(args)
 	case "userQuestions/answer":
 		return s.answerQuestion(args)
 	case "session/compact":

@@ -309,7 +309,34 @@ func (s *Store) CreateSeeded(cwd string, parent Header, events []Event) (*Sessio
 
 // Fork copies an inclusive durable prefix in bounded batches.
 func (s *Store) Fork(ctx context.Context, cwd string, source *Session, through int64) (*Session, error) {
-	return s.createSeeded(cwd, source.Header(), func(child *Session) error {
+	return s.createSeeded(cwd, source.Header(), forkSeed(ctx, source, through, nil))
+}
+
+// ForkSideChat creates a side-chat child seeded at through. It uses the DSH
+// side origin and inherits the source's workspace and agent preset without
+// carrying its delegation depth. after runs once the seed marker and fork
+// closers are written, before the child is published, so a caller can append
+// the child's own cleanup and title events without exposing a half-ready child.
+func (s *Store) ForkSideChat(ctx context.Context, cwd string, source *Session, through int64, after func(*Session) error) (*Session, error) {
+	parent := source.Header()
+	return s.createSeededWithHeader(cwd, func(id, cwd string) Header {
+		return Header{
+			Type:            "session",
+			Version:         FormatVersion,
+			ID:              id,
+			CreatedAt:       time.Now().UnixMilli(),
+			Cwd:             cwd,
+			ParentSession:   parent.ID,
+			IsSeeded:        true,
+			DelegationDepth: 0,
+			AgentPreset:     parent.AgentPreset,
+			Origin:          "side",
+		}
+	}, forkSeed(ctx, source, through, after))
+}
+
+func forkSeed(ctx context.Context, source *Session, through int64, after func(*Session) error) func(*Session) error {
+	return func(child *Session) error {
 		recovery := newTurnRecovery(CloseCauseForked)
 		var pending []Event
 		size := 0
@@ -343,12 +370,34 @@ func (s *Store) Fork(ctx context.Context, cwd string, source *Session, through i
 		marker := Event{Type: EventSessionEndSeed, Seq: recovery.last.Seq + 1, Time: recovery.last.Time,
 			Data: json.RawMessage(`{"inherited":true}`)}
 		recovery.observe(marker)
-		_, err = child.AppendEvents(append([]Event{marker}, recovery.closers()...))
-		return err
-	})
+		if _, err := child.AppendEvents(append([]Event{marker}, recovery.closers()...)); err != nil {
+			return err
+		}
+		if after != nil {
+			return after(child)
+		}
+		return nil
+	}
 }
 
 func (s *Store) createSeeded(cwd string, parent Header, appendSeed func(*Session) error) (*Session, error) {
+	return s.createSeededWithHeader(cwd, func(id, cwd string) Header {
+		return Header{
+			Type:            "session",
+			Version:         FormatVersion,
+			ID:              id,
+			CreatedAt:       time.Now().UnixMilli(),
+			Cwd:             cwd,
+			ParentSession:   parent.ID,
+			IsSeeded:        true,
+			DelegationDepth: parent.DelegationDepth + 1,
+			AgentPreset:     parent.AgentPreset,
+			Origin:          "subagent",
+		}
+	}, appendSeed)
+}
+
+func (s *Store) createSeededWithHeader(cwd string, buildHeader func(id, cwd string) Header, appendSeed func(*Session) error) (*Session, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
 
@@ -358,18 +407,7 @@ func (s *Store) createSeeded(cwd string, parent Header, appendSeed func(*Session
 	if err != nil {
 		return nil, err
 	}
-	header := Header{
-		Type:            "session",
-		Version:         FormatVersion,
-		ID:              id,
-		CreatedAt:       time.Now().UnixMilli(),
-		Cwd:             cwd,
-		ParentSession:   parent.ID,
-		IsSeeded:        true,
-		DelegationDepth: parent.DelegationDepth + 1,
-		AgentPreset:     parent.AgentPreset,
-		Origin:          "subagent",
-	}
+	header := buildHeader(id, cwd)
 	hold, err := acquireLease(dir, id)
 	if err != nil {
 		return nil, err

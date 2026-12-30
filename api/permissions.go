@@ -29,11 +29,23 @@ func (s *Service) permissionPresetsCatalog(args json.RawMessage) (any, error) {
 			"approval":    preset.Approval,
 		})
 	}
-	defaults := make([]string, 0, len(session.PermissionPresets()))
+	// The presets a default may name, as option objects: DSH's PermissionCatalog
+	// declares `defaultOptions: PresetOption[]`, and the settings row maps its
+	// choices out of them, so a bare list of names would leave that row empty.
+	defaults := make([]map[string]any, 0, len(session.PermissionPresets()))
 	for _, preset := range session.PermissionPresets() {
-		defaults = append(defaults, preset.Name)
+		defaults = append(defaults, map[string]any{
+			"value":       preset.Name,
+			"name":        preset.Name,
+			"description": preset.Description,
+		})
 	}
-	current := session.DefaultPermission().Preset
+	// The default new sessions start in is the deployment's setting when one is
+	// stored, not the composed constant: a page that offers "the default" would
+	// otherwise offer the wrong preset, and the settings row would mark the
+	// wrong choice as current.
+	defaultPreset := s.defaultPermission()
+	current := defaultPreset.Preset
 	if request.SessionID != "" {
 		if opened, err := s.openSession(request.SessionID); err == nil {
 			current = session.FoldPermission(opened.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy)).Preset
@@ -42,7 +54,7 @@ func (s *Service) permissionPresetsCatalog(args json.RawMessage) (any, error) {
 	return map[string]any{
 		"options":        options,
 		"defaultOptions": defaults,
-		"defaultPreset":  session.DefaultPermission().Preset,
+		"defaultPreset":  defaultPreset.Preset,
 		"currentValue":   current,
 	}, nil
 }

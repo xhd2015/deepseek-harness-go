@@ -93,7 +93,11 @@ func (r *Runner) runtimeSectionsFor(sess *session.Session) []runtimeSection {
 			Text: "Current working directory: " + jsonText(cwd) + ".",
 		})
 	}
-	permission := session.DefaultPermission()
+	// A session that recorded its gear is described by that gear; one that has
+	// not recorded one yet is described by what its preamble will record, the
+	// deployment default, rather than the composed constant a stored default
+	// overrides.
+	permission := r.DefaultPermission()
 	if sess != nil {
 		if recorded := session.FoldPermission(sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy)); recorded.Recorded {
 			permission = recorded

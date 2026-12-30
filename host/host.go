@@ -383,6 +383,15 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
+	// The settings document is the deployment configuration the page edits: the
+	// default permission a new session starts in. A corrupt file, an unknown
+	// version or a preset this build does not offer fails boot rather than
+	// quietly starting sessions in some other gear.
+	settings, err := api.LoadSettings(opts.DataDir)
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
 	var live *liveSurface
 	// The session store is handed to the runner as well: compaction and the
 	// manual /compact path open a session by id, with no handle in hand.
@@ -396,6 +405,9 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		QuestionMode:    opts.QuestionMode,
 		QuestionTimeout: questionTimeoutFrom(opts.QuestionTimeout),
 		DSHHome:         opts.DataDir,
+		// A new session starts in the stored default; the composed default is
+		// the fallback when the document carries none.
+		PermissionPreset: settings.PermissionDefaultPreset,
 		// The two deployment facts the runtime context names. Both come from the
 		// launcher; nothing here derives them, because a guessed checkout or URL
 		// would point the model at something that may not exist.
@@ -524,6 +536,15 @@ func NewServer(opts Options) (*server.Server, func(), error) {
 		},
 		SaveApprovalTimeout: func(policy agent.ApprovalTimeout) error {
 			return api.SaveApprovalTimeout(opts.DataDir, policy)
+		},
+		Settings: &settings,
+		SaveSettings: func(next api.Settings) error {
+			return api.SaveSettings(opts.DataDir, next)
+		},
+		// The stored default reaches the runner that seeds new sessions, so a
+		// write applies to the next session without a restart.
+		SetDefaultPermission: func(preset string) {
+			runner.SetDefaultPermissionPreset(preset)
 		},
 		ReloadModels: func(path string) (*modelconfig.Catalog, map[string]*llm.Client, error) {
 			return buildModelSurface(Options{

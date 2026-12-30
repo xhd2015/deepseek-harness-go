@@ -74,6 +74,15 @@ type Config struct {
 	// SaveApprovalTimeout persists approval/timeout/set. Nil keeps the policy in
 	// memory for this process only, like SaveCompactionRules.
 	SaveApprovalTimeout func(policy agent.ApprovalTimeout) error
+	// Settings is the settings document the host loaded from its data
+	// directory. Nil means no user override: the composed defaults are in force.
+	Settings *Settings
+	// SaveSettings persists a settings write. Nil keeps the values in memory for
+	// this process only, like the other save hooks.
+	SaveSettings func(settings Settings) error
+	// SetDefaultPermission applies a new deployment default permission preset
+	// for sessions created after this call.
+	SetDefaultPermission func(preset string)
 	// SetDefaultModel applies a new deployment default for sessions created
 	// after this call.
 	SetDefaultModel func(selection modelconfig.Selection)
@@ -105,6 +114,8 @@ type Service struct {
 	archived *archiveStore
 	// approvalFrames maps a waterfall frame to the approval it asks about.
 	approvalFrames *approvalFrames
+	// settings is this process's copy of the settings document the page edits.
+	settings settingsStore
 }
 
 // New builds the endpoint service.
@@ -136,6 +147,9 @@ func New(cfg Config) *Service {
 		questionFrames: newQuestionFrames(),
 		archived:       archiveOrNil(cfg.DataDir),
 		drafts:         cfg.Drafts,
+	}
+	if cfg.Settings != nil {
+		service.settings.set(cfg.Settings.PermissionDefaultPreset, cfg.Settings.Revision)
 	}
 	if cfg.Runner != nil {
 		cfg.Runner.SetOnStatus(func(sessionID string, running bool) {
@@ -340,6 +354,14 @@ func (s *Service) unary(endpoint string, args json.RawMessage) (any, error) {
 		return s.commandsList(args)
 	case "commands/execute":
 		return s.commandsExecute(args)
+	case "settings/describe":
+		return s.settingsDescribe(args)
+	case "settings/update":
+		return s.settingsUpdate(args)
+	case "settings/replace":
+		return s.settingsReplace(args)
+	case "settings/mutate":
+		return s.settingsMutate(args)
 	}
 	return nil, s.unimplemented(endpoint)
 }

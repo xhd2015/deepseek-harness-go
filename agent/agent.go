@@ -71,10 +71,14 @@ type Config struct {
 	// begins during boot resolves against the static snapshot and can name a model
 	// whose client does not exist yet. A nil hook means the catalog is already
 	// final, which is the static-only case.
-	AwaitCatalog     func(ctx context.Context) error
-	Provider         string
-	Model            string
-	ReasoningEffort  string
+	AwaitCatalog    func(ctx context.Context) error
+	Provider        string
+	Model           string
+	ReasoningEffort string
+	// PermissionPreset is the gear a new session starts in. Empty keeps the
+	// composed default (session.DefaultPermission()). A host seeds it from the
+	// deployment's stored default, and SetDefaultPermissionPreset replaces it
+	// when the page changes that default.
 	PermissionPreset string
 	SandboxMode      string
 	ApprovalPolicy   string
@@ -214,7 +218,11 @@ type Runner struct {
 	// compactionRules is the caller-configured rule pair, swapped atomically so a
 	// running turn measures one consistent policy.
 	compactionRules atomic.Pointer[CompactionRules]
-	tools           *ToolExecutor
+	// defaultPermission is the gear a session with no permission records starts
+	// in, swapped atomically because the page can change it while turns run. Nil
+	// means the composed default (session.DefaultPermission()).
+	defaultPermission atomic.Pointer[session.PermissionState]
+	tools             *ToolExecutor
 	// appendToolCallEvent writes one tool/call row. Nil appends directly to the
 	// session; a test replaces it to make the write fail at a chosen call, which
 	// is the state a disk-full append leaves behind.
@@ -310,6 +318,11 @@ func New(cfg Config) *Runner {
 	tools := NewToolExecutor(cfg.ToolRoot)
 	tools.SetPolicy(cfg.PermissionPreset, cfg.SandboxMode)
 	tools.SetApproval(cfg.ApprovalPolicy)
+	initialPermission := session.PermissionState{
+		Preset:   cfg.PermissionPreset,
+		Sandbox:  cfg.SandboxMode,
+		Approval: cfg.ApprovalPolicy,
+	}
 	// A widened retry is the one path that may reach outside the workspace, and it
 	// must be a user decision. The hook closes over the runner so the ask lands on
 	// the session's own log.
@@ -390,6 +403,7 @@ func New(cfg Config) *Runner {
 		waking:             map[string]bool{},
 	}
 	created.surface.Store(NewSurface(catalog, clients))
+	created.defaultPermission.Store(&initialPermission)
 	if cfg.Compaction != nil {
 		created.compactionRules.Store(&CompactionRules{
 			Percent:        cfg.Compaction.ThresholdRatio,
@@ -728,18 +742,55 @@ func (r *Runner) Close() {
 	r.tools.closeJobs()
 }
 
+// SetDefaultPermissionPreset is the deployment default a session with no
+// permission records starts in, as the settings page wrote it. An empty or
+// unknown name falls back to the composed default; a session that already
+// recorded a gear is never rewritten, so the next session is the one that
+// moves.
+func (r *Runner) SetDefaultPermissionPreset(preset string) {
+	preset = strings.TrimSpace(preset)
+	spec, ok := session.PresetNamed(preset)
+	if !ok {
+		r.defaultPermission.Store(nil)
+		return
+	}
+	state := session.PermissionState{
+		Preset:   spec.Name,
+		Sandbox:  spec.Sandbox,
+		Approval: spec.Approval,
+	}
+	r.defaultPermission.Store(&state)
+}
+
+// DefaultPermission is the gear a session with no permission records starts
+// in: the deployment default when one is set, otherwise the composed default.
+func (r *Runner) DefaultPermission() session.PermissionState {
+	if state := r.defaultPermission.Load(); state != nil {
+		return *state
+	}
+	return session.DefaultPermission()
+}
+
 func (r *Runner) ensurePreamble(sess *session.Session) error {
 	seen := map[string]bool{}
 	for _, event := range sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy, session.EventModelSelection) {
 		seen[event.Type] = true
 	}
+	// A session with no permission records starts in the deployment default. A
+	// session that recorded any of the three keeps that gear: the facts it is
+	// missing come from its own fold, never from the current default, or
+	// changing the default would move a session a reader already chose.
+	permission := r.DefaultPermission()
+	if seen[session.EventPermissionPreset] || seen[session.EventSandboxMode] || seen[session.EventApprovalPolicy] {
+		permission = session.FoldPermission(sess.Events(session.EventPermissionPreset, session.EventSandboxMode, session.EventApprovalPolicy))
+	}
 	steps := []struct {
 		typ  string
 		data any
 	}{
-		{session.EventPermissionPreset, map[string]any{"preset": session.DefaultPermission().Preset}},
-		{session.EventSandboxMode, map[string]any{"mode": session.DefaultPermission().Sandbox}},
-		{session.EventApprovalPolicy, map[string]any{"policy": session.DefaultPermission().Approval}},
+		{session.EventPermissionPreset, map[string]any{"preset": permission.Preset}},
+		{session.EventSandboxMode, map[string]any{"mode": permission.Sandbox}},
+		{session.EventApprovalPolicy, map[string]any{"policy": permission.Approval}},
 	}
 	for _, step := range steps {
 		if seen[step.typ] {

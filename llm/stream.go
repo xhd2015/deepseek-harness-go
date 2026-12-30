@@ -1790,7 +1790,7 @@ func responsesToolContentUsing(message Message, dataURL func(Image) any) []any {
 		parts = append(parts, map[string]any{"type": "input_text", "text": message.Content})
 	}
 	for _, image := range message.Images {
-		parts = append(parts, map[string]any{"type": "input_image", "image_url": dataURL(image)})
+		parts = append(parts, map[string]any{"type": "input_image", "detail": "auto", "image_url": dataURL(image)})
 	}
 	return parts
 }

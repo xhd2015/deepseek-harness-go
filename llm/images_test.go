@@ -165,7 +165,31 @@ func TestResponsesEncodesToolImages(t *testing.T) {
 		t.Fatalf("output = %#v", output)
 	}
 	image := output[1].(map[string]any)
-	if image["type"] != "input_image" || image["image_url"] != "data:image/png;base64,"+base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) {
+	// `detail` is optional in the OpenAI Responses schema, but strict
+	// implementations (e.g. vLLM's ResponseInputImageParam) reject an
+	// input_image in a function_call_output without it. Always send the default.
+	if image["type"] != "input_image" || image["detail"] != "auto" || image["image_url"] != "data:image/png;base64,"+base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) {
+		t.Fatalf("image block = %#v", image)
+	}
+}
+
+func TestResponsesEncodesUserImagesWithDetail(t *testing.T) {
+	body := encodeResponsesRequest(Request{Model: "m", Messages: []Message{{
+		Role:    "user",
+		Content: "look at this",
+		Images:  []Image{{MediaType: "image/png", Data: []byte{1, 2, 3}, Name: "pixel.png"}},
+	}}})
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	input := decoded["input"].([]any)
+	content := input[0].(map[string]any)["content"].([]any)
+	if len(content) != 2 {
+		t.Fatalf("content = %#v", content)
+	}
+	image := content[1].(map[string]any)
+	if image["type"] != "input_image" || image["detail"] != "auto" || image["image_url"] != "data:image/png;base64,"+base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) {
 		t.Fatalf("image block = %#v", image)
 	}
 }
